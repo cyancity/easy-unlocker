@@ -147,7 +147,7 @@ func queryWindowsUnixPeerPID(unixConn *net.UnixConn) (uint32, error) {
 	var ctlErr error
 	err = rawConn.Control(func(fd uintptr) {
 		var pid32 uint32
-		var bytesReturned uint32
+		var bytes32 uint32
 		werr := windows.WSAIoctl(
 			windows.Handle(fd),
 			sioAFUnixGetPeerPID,
@@ -155,38 +155,32 @@ func queryWindowsUnixPeerPID(unixConn *net.UnixConn) (uint32, error) {
 			0,
 			(*byte)(unsafe.Pointer(&pid32)),
 			uint32(unsafe.Sizeof(pid32)),
-			&bytesReturned,
+			&bytes32,
 			nil,
 			0,
 		)
-		if werr == nil && bytesReturned == uint32(unsafe.Sizeof(pid32)) && pid32 != 0 {
+		if werr == nil && pid32 != 0 && (bytes32 == 0 || bytes32 == uint32(unsafe.Sizeof(pid32))) {
 			peerPID = pid32
 			return
 		}
-		if errors.Is(werr, windows.WSAEFAULT) {
-			var pidPtr uintptr
-			bytesReturned = 0
-			werr = windows.WSAIoctl(
-				windows.Handle(fd),
-				sioAFUnixGetPeerPID,
-				nil,
-				0,
-				(*byte)(unsafe.Pointer(&pidPtr)),
-				uint32(unsafe.Sizeof(pidPtr)),
-				&bytesReturned,
-				nil,
-				0,
-			)
-			if werr == nil && bytesReturned == uint32(unsafe.Sizeof(pidPtr)) && pidPtr > 0 && pidPtr <= math.MaxUint32 {
-				peerPID = uint32(pidPtr)
-				return
-			}
-		}
-		if werr != nil {
-			ctlErr = werr
+		var pidPtr uintptr
+		var bytesPtr uint32
+		werrPtr := windows.WSAIoctl(
+			windows.Handle(fd),
+			sioAFUnixGetPeerPID,
+			nil,
+			0,
+			(*byte)(unsafe.Pointer(&pidPtr)),
+			uint32(unsafe.Sizeof(pidPtr)),
+			&bytesPtr,
+			nil,
+			0,
+		)
+		if werrPtr == nil && pidPtr > 0 && pidPtr <= math.MaxUint32 && (bytesPtr == 0 || bytesPtr == uint32(unsafe.Sizeof(pid32)) || bytesPtr == uint32(unsafe.Sizeof(pidPtr))) {
+			peerPID = uint32(pidPtr)
 			return
 		}
-		ctlErr = errors.New("invalid peer pid returned by WSAIoctl")
+		ctlErr = fmt.Errorf("WSAIoctl(SIO_AF_UNIX_GETPEERPID) failed (u32: err=%v pid=%d bytes=%d; ptr: err=%v pid=%d bytes=%d)", werr, pid32, bytes32, werrPtr, pidPtr, bytesPtr)
 	})
 	if err != nil {
 		return 0, err
