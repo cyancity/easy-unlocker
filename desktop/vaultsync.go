@@ -103,12 +103,24 @@ func (a *App) emitEvent(name string) {
 	}
 }
 
+func (a *App) emitPayload(name string, payload any) {
+	if a.emitData != nil {
+		a.emitData(name, payload)
+	}
+}
+
 // Unlock 先试 password.wrap（解锁密码），不对再试恢复码——同一个入口，
-// 用户不用管自己手上是哪把钥匙。
+// 用户不用管自己手上是哪把钥匙。若用户刚通过 RestorePickFile 选了加密备份，先尝试解该备份并在成功后采纳。
 func (a *App) Unlock(secret string) (int, error) {
 	a.mu.Lock()
 	cached := a.cached
+	pending := a.pendingRestore
 	a.mu.Unlock()
+	fromPending := false
+	if pending != nil && pending.cache.Blob != "" {
+		cached = pending.cache
+		fromPending = true
+	}
 	if cached.Blob == "" {
 		return 0, errors.New("还没有同步到 vault——在手机上开一次库让它推上来")
 	}
@@ -138,6 +150,13 @@ func (a *App) Unlock(secret string) (int, error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if fromPending {
+		a.cached = cached
+		a.pendingRestore = nil
+		if err := saveVaultCache(cached); err != nil {
+			log.Println("saveVaultCache:", err)
+		}
+	}
 	if a.vault != nil {
 		a.vault.clear()
 	}

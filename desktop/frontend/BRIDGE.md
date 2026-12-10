@@ -23,6 +23,7 @@
 | importLocations | `ImportEnvLocations` | 无 | `{locations:[{path,desc,checked,error,files,bad_files[]}], repos:{count,roots[]}}`；`bad_files` 是该位置里读不了的文件，有它时前端只跳过这些文件，没有时只能整个位置不扫 | 导入页显示「这个版本还不能智能导入」 |
 | importPickFolder | `ImportEnvPickFolder` | 无 | `{path,desc}` 或 null | 不显示「添加文件夹」 |
 | importScan | `ImportEnvScan` | paths[], skipFiles[]（用户选了跳过的文件） | 核对数据（见下），扫描完成才返回 | 同 importLocations |
+| importMore | `ImportEnvMore` | group（6 类名或 `"__config"`）, offset, limit | `{group, total, offset, rows[] \| config[]}`（只读分页拉回其余核对行，绝不含明文值） | 展开后只显示首次返回的行并说明其余去向 |
 | importCancel | `ImportEnvCancel` | 无 | 无 | 只在前端停止等待 |
 | importPayload | `ImportEnvPayload` | 无 | `{total, sample:{var, blocks:[{where, lines}]}, reply:{purpose, category}}` | 账本不显示「看原文」 |
 | importCommit | `ImportEnvCommit` | `{变量名: 分类 \| "none" \| "take"}` | `{read, stored, added, duplicate, by_cat, keys[]}`；`keys` 可选，是这次新增的条目名，凭据库列表给它们挂「刚导入」 | 同 importLocations |

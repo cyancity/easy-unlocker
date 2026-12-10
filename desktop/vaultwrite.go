@@ -18,6 +18,8 @@ import (
 
 const maxVaultPushAttempts = 3
 
+var errNoVaultChanges = errors.New("no vault changes")
+
 // itemInput 是 SaveItem 的入参。Aliases 为 nil 表示保留原别名，空数组表示清空。
 type itemInput struct {
 	Name    string   `json:"name"`
@@ -184,12 +186,7 @@ func (a *App) SaveItem(in itemInput) (itemMeta, error) {
 	if err != nil {
 		return itemMeta{}, err
 	}
-	return itemMeta{
-		Name:     saved.Name,
-		Aliases:  append([]string(nil), saved.Aliases...),
-		HasValue: saved.Secret != "",
-		HasNote:  saved.Note != "",
-	}, nil
+	return buildItemMeta(saved), nil
 }
 
 // DeleteItem 按主名删除一条凭据并留下墓碑，再上传。
@@ -256,6 +253,9 @@ func (a *App) commitVaultEdit(edit func(*vaultPlaintext) error) error {
 			return errors.New("网关上的库已换了密钥，请先同步再解锁")
 		}
 		if err := edit(&plain); err != nil {
+			if errors.Is(err, errNoVaultChanges) {
+				return nil
+			}
 			return err
 		}
 		blob, err := encryptVaultBlob(base.Blob, key, plain)

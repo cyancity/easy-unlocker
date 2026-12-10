@@ -116,24 +116,101 @@ test("导入第 1 步：后端只给得出整个位置的错时，按钮如实�
   await context.close();
 });
 
-test("待批准：多条请求时只有最先到期的那张是实心主按钮，批完后主按钮落到下一张", async () => {
+test("待批准：多条请求时只有最先到期的那张是实心主按钮，蓝色高亮边框跟着主卡走，批完后主按钮落到下一张", async () => {
   const { page, errors, context } = await openApp(browser, { mock: { fixture: "multipending" } });
-  await nav(page, "approve");
   await page.waitForFunction(() => document.querySelectorAll(".req-card").length === 3);
   const leads = () => page.evaluate(() => ({
     primary: [...document.querySelectorAll(".req-card")].filter((c) => c.querySelector(".approve-btn.primary")).map((c) => c.dataset.rid),
     soft: [...document.querySelectorAll(".req-card")].filter((c) => c.querySelector(".approve-btn.btn-soft")).map((c) => c.dataset.rid),
+    leadCards: [...document.querySelectorAll(".req-card.lead")].map((c) => c.dataset.rid),
+    focused: document.activeElement?.closest(".req-card")?.dataset.rid || "",
+    focusVisible: [...document.querySelectorAll(".req-card")].filter((c) => c.matches(":focus-visible")).map((c) => c.dataset.rid),
     solid: [...document.querySelectorAll("#page-approve .btn")].filter((b) => getComputedStyle(b).backgroundColor === getComputedStyle(document.querySelector(".approve-btn.primary")).backgroundColor).length,
   }));
-  assert.deepEqual(await leads(), { primary: ["r2"], soft: ["r1", "r3"], solid: 1 });
+  const first = await leads();
+  assert.deepEqual(first.primary, ["r2"]);
+  assert.deepEqual(first.soft, ["r1", "r3"]);
+  assert.deepEqual(first.leadCards, ["r2"]);
+  assert.equal(first.focused, "r2", "初始焦点应落在最早到期的 r2，不再固定在第一张 r1 上");
+  assert.deepEqual(first.focusVisible, ["r2"], "蓝色高亮边框应跟着主卡 r2 走，不能留在 r1 上");
+  assert.equal(first.solid, 1);
+
   await page.click('.req-card[data-rid="r2"] .approve-btn');
   await page.waitForFunction(() => document.querySelectorAll(".req-card").length === 2);
-  assert.deepEqual((await leads()).primary, ["r1"]);
+  const second = await leads();
+  assert.deepEqual(second.primary, ["r1"]);
+  assert.deepEqual(second.leadCards, ["r1"]);
   await page.click('.req-card[data-rid="r3"] .approve-btn');
   await page.waitForFunction(() => document.querySelectorAll(".req-card").length === 1);
   const log = await page.evaluate(() => window.__mockLog.filter((x) => x[0] === "approve").map((x) => x[1]));
   assert.deepEqual(log, ["r2", "r3"]);
-  assert.deepEqual((await leads()).primary, ["r1"]);
+  const third = await leads();
+  assert.deepEqual(third.primary, ["r1"]);
+  assert.deepEqual(third.leadCards, ["r1"]);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("待批准：消费后端 r.card 统一安全模型，不可批卡片不渲染批准按钮", async () => {
+  const { page, errors, context } = await openApp(browser, {});
+  await page.evaluate(async () => {
+    const exp = new Date(Date.now() + 180e3).toISOString();
+    window.go.main.App.Pending = async () => [
+      {
+        request_id: "c-malformed", item: "#ITEMS", mode: "write", delivery: "ephemeral", ttl: 300, expires_at: exp, requester: "cli",
+        card: { kind: "malformed", title: "#ITEMS", delivery_kind: "memory", approvable: false, block_reason: "保留条目名格式不规范，已拒绝批准", highlights: [] },
+      },
+      {
+        request_id: "c-ok", item: "OPENAI_API_KEY", mode: "write", delivery: "ephemeral", ttl: 300, expires_at: exp, requester: "cli",
+        card: { kind: "single", title: "OPENAI_API_KEY", delivery_kind: "memory", lease_ttl: 3600, approvable: true, highlights: [] },
+      },
+    ];
+    await refreshPending();
+  });
+  await page.waitForFunction(() => document.querySelectorAll(".req-card").length === 2);
+  assert.equal(await page.locator('.req-card[data-rid="c-malformed"] .approve-btn').count(), 0);
+  assert.match(await page.locator('.req-card[data-rid="c-malformed"]').innerText(), /保留条目名格式不规范，已拒绝批准/);
+  assert.equal(await page.locator('.req-card[data-rid="c-ok"] .approve-btn.primary').count(), 1);
+  assert.match(await page.locator('.req-card[data-rid="c-ok"]').innerText(), /1 小时/);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("核对页展开：后端提供 ImportEnvMore 时按需拉回其余行", async () => {
+  const { page, errors, context } = await openApp(browser, {});
+  await nav(page, "import");
+  await page.waitForSelector("[data-act=scan]");
+  await page.evaluate(() => {
+    window.go.main.App.ImportEnvMore = async (group, offset) => {
+      if (group === "api") {
+        return {
+          group, total: 5, offset,
+          rows: [{ var: "EXTRA_API_KEY_5", purpose: "按需拉回的第 5 条接口密钥", projects: 1, evidence: "proj/.env 第 9 行" }],
+        };
+      }
+      return { group, total: 0, offset, rows: [], config: [] };
+    };
+    window.go.main.App.ImportEnvScan = async () => ({
+      stats: { env_files: 1, key_files: 0, vars: 5, config: 0, sent: 0 },
+      unsure: [],
+      sorted: [{
+        cat: "api", count: 5, rows: [
+          { var: "API_1", purpose: "p1", projects: 1, evidence: "e1" },
+          { var: "API_2", purpose: "p2", projects: 1, evidence: "e2" },
+          { var: "API_3", purpose: "p3", projects: 1, evidence: "e3" },
+          { var: "API_4", purpose: "p4", projects: 1, evidence: "e4" },
+        ],
+      }],
+      config: { count: 0, rows: [] },
+    });
+  });
+  await page.click("[data-act=scan]");
+  await page.waitForSelector("#imp-seg");
+  await page.click('[data-imptab="sorted"]');
+  assert.equal(await page.locator('[data-more="api"]').innerText(), "展开其余 2 条");
+  await page.click('[data-more="api"]');
+  await page.waitForFunction(() => document.querySelector("#page-import").innerText.includes("EXTRA_API_KEY_5"));
+  assert.doesNotMatch(await page.locator("#page-import").innerText(), /没逐条列出/);
   assert.deepEqual(errors, []);
   await context.close();
 });

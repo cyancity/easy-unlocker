@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"log"
 	"os"
@@ -29,10 +30,24 @@ type App struct {
 	vault         *vault // nil = 未解锁
 	requester     *cli.Client
 	qrSession     *qrPairSession // 进行中的扫码配对，nil = 无
-	startupNotice string
-	clipboardSet  func(context.Context, string) error
-	emit          func(name string)
-	syncMu        sync.Mutex // 串行化 /v1/vault 往返，见 vaultsync.go
+	startupNotice  string
+	clipboardSet   func(context.Context, string) error
+	clipboardGet   func(context.Context) (string, error)
+	emit           func(name string)
+	emitData       func(name string, data ...any)
+	openFileDialog func(context.Context, wailsRuntime.OpenDialogOptions) (string, error)
+	openDirDialog  func(context.Context, wailsRuntime.OpenDialogOptions) (string, error)
+	syncMu         sync.Mutex // 串行化 /v1/vault 往返，见 vaultsync.go
+
+	clipMu       sync.Mutex
+	lastClipHash [32]byte
+	hasClipHash  bool
+
+	importMu       sync.Mutex
+	importCancelFn context.CancelFunc
+	importSeq      uint64
+	importSess     *importEnvSession
+	pendingRestore *pendingRestoreVault
 
 	windowHidden atomic.Bool         // 窗口被关到托盘
 	quitting     atomic.Bool         // 托盘「退出」= 真退出，绕过 hide-on-close
@@ -43,11 +58,19 @@ type App struct {
 
 func NewApp() *App {
 	app := &App{
-		clipboardSet: wailsRuntime.ClipboardSetText,
+		clipboardSet:   wailsRuntime.ClipboardSetText,
+		clipboardGet:   wailsRuntime.ClipboardGetText,
+		openFileDialog: wailsRuntime.OpenFileDialog,
+		openDirDialog:  wailsRuntime.OpenDirectoryDialog,
 	}
 	app.emit = func(name string) {
 		if app.ctx != nil {
 			wailsRuntime.EventsEmit(app.ctx, name)
+		}
+	}
+	app.emitData = func(name string, data ...any) {
+		if app.ctx != nil {
+			wailsRuntime.EventsEmit(app.ctx, name, data...)
 		}
 	}
 	var notices []string
@@ -204,7 +227,9 @@ func (a *App) Unpair() error {
 	}
 	a.vault = nil
 	a.cached = vaultCache{}
+	a.pendingRestore = nil
 	a.mu.Unlock()
+	a.resetImportState()
 	return wipeConfig()
 }
 
@@ -256,27 +281,13 @@ func (a *App) requireApprover() error {
 	return nil
 }
 
-// ---------- 条目浏览 ----------
-
-type itemMeta struct {
-	Name     string   `json:"name"`
-	Aliases  []string `json:"aliases"`
-	HasValue bool     `json:"has_value"`
-	HasNote  bool     `json:"has_note"`
-}
-
-// Items 只给名字与形状，不给值——值只在批准/复制时短暂经过内存。
+// Items 只给名字与形状，不给值——值只在批准/复制/按住查看时短暂经过内存。
 func (a *App) Items() ([]itemMeta, error) {
 	var out []itemMeta
 	err := a.withVault(func(v *vault) error {
 		out = make([]itemMeta, 0, len(v.plain.Items))
 		for _, item := range v.plain.Items {
-			out = append(out, itemMeta{
-				Name:     item.Name,
-				Aliases:  append([]string(nil), item.Aliases...),
-				HasValue: item.Secret != "",
-				HasNote:  item.Note != "",
-			})
+			out = append(out, buildItemMeta(item))
 		}
 		return nil
 	})
@@ -311,7 +322,15 @@ func (a *App) CopyItem(name, field string) error {
 	if setClip == nil {
 		setClip = wailsRuntime.ClipboardSetText
 	}
-	return setClip(a.ctx, value)
+	if err := setClip(a.ctx, value); err != nil {
+		return err
+	}
+	valBytes := []byte(value)
+	sum := sha256.Sum256(valBytes)
+	cli.ClearBytes(valBytes)
+	a.recordClipHash(sum)
+	cli.ClearBytes(sum[:])
+	return nil
 }
 
 // ---------- 发起请求（GUI 也能当 requester 用） ----------
@@ -365,6 +384,9 @@ func (a *App) RequestValue(item, purpose string, ttl int) (string, error) {
 	if err := setClip(a.ctx, string(value)); err != nil {
 		return "", errors.New("无法写入剪贴板")
 	}
+	sum := sha256.Sum256(value)
+	a.recordClipHash(sum)
+	cli.ClearBytes(sum[:])
 	return "已复制到剪贴板", nil
 }
 

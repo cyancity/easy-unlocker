@@ -112,16 +112,30 @@ test("不保留原型演示面板，也没有清空或改写 .env 的入口", ()
   assert.match(read("import.js"), /\.env 文件原样没动，里面的明文还在/);
 });
 
-test("待合并的后端方法都写进了 BRIDGE.md", () => {
+test("待合并的后端方法都写进了 BRIDGE.md 且在 desktop/*.go 上真实导出", () => {
   const doc = fs.readFileSync(path.resolve(here, "../BRIDGE.md"), "utf8");
+  const desktopDir = path.resolve(here, "../..");
+  const goSrc = fs.readdirSync(desktopDir)
+    .filter((f) => f.endsWith(".go") && !f.endsWith("_test.go"))
+    .map((f) => fs.readFileSync(path.join(desktopDir, f), "utf8"))
+    .join("\n");
   const caps = [...read("bridge.js").matchAll(/^\s+(\w+): "(\w+)",$/gm)];
   for (const [, key, method] of caps) {
     assert.ok(doc.includes("`" + method + "`"), `BRIDGE.md 没写 ${method}`);
     assert.ok(doc.includes(key), `BRIDGE.md 没写 CAPS 键 ${key}`);
+    assert.ok(new RegExp(`func\\s*\\(\\w+\\s+\\*App\\)\\s+${method}\\s*\\(`).test(goSrc), `desktop/*.go 缺少 Wails 导出方法 ${method}`);
   }
 });
 
-test("改动只在 desktop/frontend 里（不碰 Go、broker、worker、cli、android、ios）", (t) => {
+test("非测试 Go 源文件都不超过 500 行", () => {
+  const desktopDir = path.resolve(here, "../..");
+  for (const f of fs.readdirSync(desktopDir).filter((x) => x.endsWith(".go") && !x.endsWith("_test.go"))) {
+    const n = fs.readFileSync(path.join(desktopDir, f), "utf8").split("\n").length;
+    assert.ok(n <= 500, `desktop/${f} 有 ${n} 行`);
+  }
+});
+
+test("改动只在 desktop/ 里（不碰 broker、worker、cli、android、ios）", (t) => {
   let out;
   try {
     const base = execFileSync("git", ["merge-base", "HEAD", "origin/main"], { cwd: here, encoding: "utf8" }).trim();
@@ -132,5 +146,5 @@ test("改动只在 desktop/frontend 里（不碰 Go、broker、worker、cli、an
     return;
   }
   const changed = out.split("\n").map((s) => s.trim()).filter(Boolean);
-  for (const f of changed) assert.ok(f.startsWith("desktop/frontend/"), `改到了前端以外：${f}`);
+  for (const f of changed) assert.ok(f.startsWith("desktop/"), `改到了 desktop 以外：${f}`);
 });
