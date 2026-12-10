@@ -36,6 +36,7 @@ import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultField
@@ -191,7 +192,23 @@ class MainActivity : FragmentActivity() {
                     onOpenDevices = vm::openDevices,
                     onOpenHistory = vm::openHistory,
                     onRemember = vm::setRememberAlias,
-                    onApprove = { reqId -> confirmBiometric("批准这次请求") { vm.approveRequest(reqId) } },
+                    onApprove = { reqId ->
+                        val pending = vm.state.value.pending.firstOrNull { it.request_id == reqId }
+                            ?: vm.state.value.selectedPending
+                        if (pending == null) {
+                            vm.approveRequest(reqId)
+                        } else if (ApprovalPolicy.requiresBiometricConfirmation(pending)) {
+                            confirmBiometric(
+                                title = "指纹确认写入磁盘",
+                                subtitle = "目标：${ApprovalPolicy.diskTargetLabel(pending.target)} · 每次落盘都需指纹确认",
+                                requireBiometric = true,
+                            ) { vm.approveRequest(reqId, via = ApprovalPolicy.VIA_BIOMETRIC) }
+                        } else {
+                            confirmBiometric("批准这次请求") {
+                                vm.approveRequest(reqId, via = ApprovalPolicy.VIA_BIOMETRIC)
+                            }
+                        }
+                    },
                     onApprovePassword = { reqId, pw -> vm.approveRequestWithPassword(reqId, pw) },
                     onDeny = { reqId -> vm.denyRequest(reqId) },
                     onRetry = vm::retryPending,
@@ -365,10 +382,24 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun confirmBiometric(title: String, onOk: () -> Unit) {
+    private fun confirmBiometric(
+        title: String,
+        subtitle: String = "认证只在本机完成",
+        requireBiometric: Boolean = false,
+        onOk: () -> Unit,
+    ) {
         val manager = BiometricManager.from(this)
-        val can = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+        val authenticators = if (requireBiometric) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG
+        } else {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        }
+        val can = manager.canAuthenticate(authenticators)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {
+            if (requireBiometric) {
+                vm.toast("落盘请求必须通过指纹确认，请先在系统设置中录入指纹")
+                return
+            }
             onOk()
             return
         }
@@ -384,13 +415,14 @@ class MainActivity : FragmentActivity() {
                 skipUnlockVisual = false
             }
         })
-        prompt.authenticate(
-            BiometricPrompt.PromptInfo.Builder()
-                .setTitle(title)
-                .setSubtitle("认证只在本机完成")
-                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-                .build()
-        )
+        val infoBuilder = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(authenticators)
+        if (requireBiometric) {
+            infoBuilder.setNegativeButtonText("取消")
+        }
+        prompt.authenticate(infoBuilder.build())
     }
 
     companion object {

@@ -428,8 +428,12 @@ final class AppState: ObservableObject {
         approveValueRequest(req, via: via)
     }
 
-    /// 密码兜底：密码校验过才走正常批准。
+    /// 密码兜底：密码校验过才走正常批准。落盘请求不允许改用密码绕过生物识别。
     func approveWithPassword(_ password: String) {
+        if selectedPending?.writesToDisk == true {
+            showToast("落盘请求每次都必须通过 \(biometryName) 确认，不能使用密码批准")
+            return
+        }
         Task {
             let ok = await Task.detached { self.repo.verifyPassword(password) }.value
             if ok { approveSelected(via: "password") } else { showToast("密码不对") }
@@ -437,6 +441,10 @@ final class AppState: ObservableObject {
     }
 
     private func approveValueRequest(_ req: PendingRequest, via: String) {
+        if req.writesToDisk && !["faceid", "touchid", "opticid", "biometric"].contains(via) {
+            showToast("落盘请求每次都必须通过 \(biometryName) 确认，不能跳过或改用密码批准")
+            return
+        }
         guard let itemId = req.selectedItemId else { showToast("请先选一条凭据"); return }
         guard repo.isUnlocked() else { showToast("库已锁上，请先解锁再批准"); return }
         guard let item = repo.items().first(where: { $0.id == itemId }) else { showToast("找不到这条凭据"); return }

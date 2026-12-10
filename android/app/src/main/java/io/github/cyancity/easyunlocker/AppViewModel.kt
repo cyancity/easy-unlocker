@@ -8,6 +8,7 @@ import io.github.cyancity.easyunlocker.crypto.BoxPayload
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
 import io.github.cyancity.easyunlocker.crypto.SshCert
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
+import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.BundleApprovedItem
@@ -351,10 +352,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun approveRequestWithPassword(expectedRequestId: String, password: String) {
+        val pending = PendingSelection.verifyApprovalTarget(
+            _state.value.pending,
+            _state.value.selectedPending?.request_id,
+            expectedRequestId,
+        )
+        pending?.let { ApprovalPolicy.checkApprovalAllowed(it, ApprovalPolicy.VIA_PASSWORD) }?.let { reason ->
+            _state.value = _state.value.copy(toast = reason)
+            return
+        }
         bg {
             val ok = repo.verifyPassword(password)
             main.post {
-                if (ok) approveRequest(expectedRequestId, via = "password") else _state.value = _state.value.copy(toast = "密码不对")
+                if (ok) approveRequest(expectedRequestId, via = ApprovalPolicy.VIA_PASSWORD) else _state.value = _state.value.copy(toast = "密码不对")
             }
         }
     }
@@ -1110,8 +1120,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     emptyList()
                 }
-                val maxLease = BundleWire.clampLeaseTtl(req.lease_ttl)
-                val leaseChoice = (kept?.selectedLeaseTtl ?: maxLease).coerceIn(0, maxLease)
+                val maxLease = ApprovalPolicy.effectiveMaxLeaseTtl(req)
+                val leaseChoice = ApprovalPolicy.resolveApprovedLeaseTtl(req, kept?.selectedLeaseTtl ?: maxLease)
                 req.copy(
                     lease_ttl = maxLease,
                     selectedItemId = itemId,
@@ -1263,8 +1273,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectLeaseTtl(requestId: String, ttl: Int) {
         updatePending(requestId) { req ->
-            val maxLease = BundleWire.clampLeaseTtl(req.lease_ttl)
-            req.copy(selectedLeaseTtl = ttl.coerceIn(0, maxLease))
+            req.copy(selectedLeaseTtl = ApprovalPolicy.resolveApprovedLeaseTtl(req, ttl))
         }
     }
 
@@ -1497,6 +1506,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
             return
         }
+        ApprovalPolicy.checkApprovalAllowed(pending, via)?.let { reason ->
+            _state.value = _state.value.copy(toast = reason)
+            return
+        }
         if (ReservedItem.isListRequest(pending.item)) {
             approveListRequest(pending, via)
             return
@@ -1538,8 +1551,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 require(pending.seal_public_key.isNotBlank()) {
                     "这次请求没有传输公钥。用当前仓库重新编译的 ask 再发一次。"
                 }
-                val maxLease = BundleWire.clampLeaseTtl(pending.lease_ttl)
-                val approvedLease = pending.selectedLeaseTtl.coerceIn(0, maxLease)
+                val maxLease = ApprovalPolicy.effectiveMaxLeaseTtl(pending)
+                val approvedLease = ApprovalPolicy.resolveApprovedLeaseTtl(pending, pending.selectedLeaseTtl)
                 val payloadBytes = if (maxLease > 0) {
                     BundleWire.encode(
                         listOf(
@@ -1600,6 +1613,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 与 CLI 的 `easyGet list --refresh` 配对，见 `cli/items.go` 与 `data/ItemList.kt`。
      */
     private fun approveBundleRequest(pending: PendingRequest, via: String) {
+        if (!ApprovalPolicy.isBatchAllowed(pending)) {
+            _state.value = _state.value.copy(toast = "包含落盘标记的请求不允许批量批准，请拒绝或改用单条指纹确认")
+            return
+        }
         if (!repo.isUnlocked()) {
             _state.value = _state.value.copy(toast = "库已锁上，请先解锁再批准")
             return
@@ -1627,8 +1644,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             approvedEntries.add(BundleApprovedItem(env = row.env, item = item.name, field = row.selectedField, value = v))
         }
-        val maxLease = BundleWire.clampLeaseTtl(pending.lease_ttl)
-        val approvedLease = pending.selectedLeaseTtl.coerceIn(0, maxLease)
+        val approvedLease = ApprovalPolicy.resolveApprovedLeaseTtl(pending, pending.selectedLeaseTtl)
         holdVault()
         bg {
             try {

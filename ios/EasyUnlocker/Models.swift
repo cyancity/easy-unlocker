@@ -146,6 +146,8 @@ struct PendingRequest: Codable, Identifiable, Equatable {
     var sshUser: String = ""
     /// sign 请求才有：证书有效期（秒）；0 = 用默认 300。
     var certTtl: Int = 0
+    /// 请求方申请的本机租约时长（秒）；落盘请求始终按 0 处理。
+    var leaseTtl: Int = 0
     var selectedItemId: String? = nil
     /// 本地选择：这次放出密码（password）还是备注（note）。不来自网关。
     var selectedField: VaultField? = nil
@@ -163,6 +165,7 @@ struct PendingRequest: Codable, Identifiable, Equatable {
         case publicKey = "public_key"
         case sshUser = "ssh_user"
         case certTtl = "cert_ttl"
+        case leaseTtl = "lease_ttl"
     }
 
     init() {}
@@ -184,6 +187,13 @@ struct PendingRequest: Codable, Identifiable, Equatable {
         publicKey = try c.decodeIfPresent(String.self, forKey: .publicKey) ?? ""
         sshUser = try c.decodeIfPresent(String.self, forKey: .sshUser) ?? ""
         certTtl = try c.decodeIfPresent(Int.self, forKey: .certTtl) ?? 0
+        leaseTtl = try c.decodeIfPresent(Int.self, forKey: .leaseTtl) ?? 0
+    }
+
+    /// 带落盘标记（非 ephemeral 的 write 请求）必须每次生物识别确认，禁止租约或批量绕过。
+    var writesToDisk: Bool {
+        if mode == "sign" || ReservedItem.isListRequest(item) { return false }
+        return delivery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != Delivery.ephemeral.rawValue
     }
 
     func remainingSeconds(now: Date = Date()) -> Int {
@@ -202,7 +212,7 @@ struct PendingRequest: Codable, Identifiable, Equatable {
         if ReservedItem.isListRequest(item) { return "easyGet list --refresh" }
         if ReservedItem.isBundleRequest(item) { return "easyGet run -- …" }
         if mode == "sign" { return "easyGet ssh \(item)" }
-        if delivery == Delivery.ephemeral.rawValue { return "easyGet env \(item) --exec" }
+        if !writesToDisk { return "easyGet env \(item) --exec" }
         return "easyGet env \(item) --write-to \(target)"
     }
 }

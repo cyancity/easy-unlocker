@@ -41,6 +41,7 @@ final class BrokerClient {
             r.publicKey = o["public_key"] as? String ?? ""
             r.sshUser = o["ssh_user"] as? String ?? ""
             r.certTtl = (o["cert_ttl"] as? NSNumber)?.intValue ?? 0
+            r.leaseTtl = (o["lease_ttl"] as? NSNumber)?.intValue ?? 0
             return r
         }
     }

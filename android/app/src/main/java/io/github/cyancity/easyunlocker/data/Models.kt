@@ -183,7 +183,7 @@ data class PendingRequest(
             ReservedItem.isListRequest(item) -> "easyGet list --refresh"
             ReservedItem.isBundleRequest(item) -> "easyGet run -- … (${items.size} items)"
             mode == "sign" -> "easyGet ssh $item"
-            delivery == Delivery.EPHEMERAL -> "easyGet env $item --exec"
+            delivery.trim().lowercase() == Delivery.EPHEMERAL -> "easyGet env $item --exec"
             else -> "easyGet env $item --write-to $target"
         }
 
