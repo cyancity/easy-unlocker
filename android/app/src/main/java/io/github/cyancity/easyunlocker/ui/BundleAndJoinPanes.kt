@@ -324,6 +324,7 @@ fun JoinLinkCard(
             Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FieldPill("生成加入链接", selected = true) { onGenerate(false) }
                 FieldPill("轮换链接", selected = false) { onGenerate(true) }
+                FieldPill("作废现有链接", selected = false) { onDelete() }
             }
         }
     }
