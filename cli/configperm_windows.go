@@ -54,6 +54,14 @@ func currentUserSID() (*windows.SID, error) {
 }
 
 func hardenPrivateFile(path string) error {
+	return hardenPrivatePath(path, 0)
+}
+
+func hardenPrivateDir(path string) error {
+	return hardenPrivatePath(path, windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE)
+}
+
+func hardenPrivatePath(path string, inheritance uint32) error {
 	current, err := currentUserSID()
 	if err != nil {
 		return err
@@ -61,6 +69,7 @@ func hardenPrivateFile(path string) error {
 	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
 		AccessPermissions: windows.GENERIC_ALL,
 		AccessMode:        windows.SET_ACCESS,
+		Inheritance:       inheritance,
 		Trustee: windows.TRUSTEE{
 			TrusteeForm:  windows.TRUSTEE_IS_SID,
 			TrusteeType:  windows.TRUSTEE_IS_USER,

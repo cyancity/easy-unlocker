@@ -17,7 +17,10 @@ data class BundleApprovedItem(
 object BundleWire {
     const val VERSION = 1
     const val KIND = "bundle"
+    const val MAX_LEASE_TTL_SECONDS = 28800
     private const val JOIN_SAS_DOMAIN = "eu-join/v1"
+
+    fun clampLeaseTtl(seconds: Int): Int = seconds.coerceIn(0, MAX_LEASE_TTL_SECONDS)
 
     private val ALL_LEASE_CHOICES = listOf(
         0 to "仅这次",
@@ -26,12 +29,13 @@ object BundleWire {
         28800 to "8 小时",
     )
 
-    /** 只能选 <= 请求方要的时长，避免手机端拉长租约。 */
+    /** 只能选 <= 请求方要的时长，避免手机端拉长租约；同时钳制到 0..8 小时上限。 */
     fun leaseOptionsFor(requestedTtl: Int): List<Pair<Int, String>> {
-        if (requestedTtl <= 0) return emptyList()
-        val base = ALL_LEASE_CHOICES.filter { it.first <= requestedTtl }.toMutableList()
-        if (base.none { it.first == requestedTtl }) {
-            base.add(requestedTtl to formatLeaseDuration(requestedTtl))
+        val clamped = clampLeaseTtl(requestedTtl)
+        if (clamped <= 0) return emptyList()
+        val base = ALL_LEASE_CHOICES.filter { it.first <= clamped }.toMutableList()
+        if (base.none { it.first == clamped }) {
+            base.add(clamped to formatLeaseDuration(clamped))
             base.sortBy { it.first }
         }
         return base
@@ -64,7 +68,7 @@ object BundleWire {
             .put("v", VERSION)
             .put("kind", KIND)
             .put("items", arr)
-            .put("lease_ttl", leaseTtl.coerceAtLeast(0))
+            .put("lease_ttl", clampLeaseTtl(leaseTtl))
             .toString()
             .toByteArray(Charsets.UTF_8)
     }

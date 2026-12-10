@@ -11,7 +11,7 @@ import (
 	"github.com/cyancity/easy-unlocker/internal/protocol"
 )
 
-func runBatch(settings cli.Settings, configPath string, args []string) error {
+func runBatch(settings cli.Settings, configPath string, args []string) (bool, error) {
 	flagArgs, cmdArgv := splitDoubleDash(args)
 	flags := newCommonFlags("easyGet run", settings)
 	onlyFlag := flagsSetString(flags, "only", "", "comma-separated env or item names from .easyget")
@@ -20,26 +20,26 @@ func runBatch(settings cli.Settings, configPath string, args []string) error {
 	leaseScope := flagsSetString(flags, "lease-scope", "", "optional scope: \"here\" binds lease to manifest/current directory")
 	allowPartial := flags.Bool("allow-partial", false, "run command even if the phone unchecked some requested items")
 	if err := flags.Parse(flagArgs); err != nil {
-		return err
+		return false, err
 	}
 	flags.applyTo(&settings)
 	if len(cmdArgv) == 0 {
-		return errors.New("用法：easyGet run --for \"...\" [--lease 2h] -- <命令> [参数...]")
+		return false, errors.New("用法：easyGet run --for \"...\" [--lease 2h] -- <命令> [参数...]")
 	}
 	if strings.TrimSpace(flags.purpose) == "" {
-		return errors.New("--for 是必需的")
+		return false, errors.New("--for 是必需的")
 	}
 
 	cwd, _ := os.Getwd()
 	items, scopeRoot, err := resolveRunItems(*itemsFlag, *onlyFlag, cwd)
 	if err != nil {
-		return err
+		return false, err
 	}
 	leaseTTL := settings.LeaseTTL
 	if strings.TrimSpace(*leaseFlag) != "" {
 		leaseTTL, err = cli.ParseLeaseDuration(*leaseFlag)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	scopeDir := ""
@@ -48,7 +48,7 @@ func runBatch(settings cli.Settings, configPath string, args []string) error {
 	case "here":
 		scopeDir = scopeRoot
 	default:
-		return errors.New("--lease-scope 目前只支持 here")
+		return false, errors.New("--lease-scope 目前只支持 here")
 	}
 
 	return executeRunWithAgent(settings, configPath, flags, items, cmdArgv, cwd, leaseTTL, scopeDir, *allowPartial)
@@ -64,14 +64,14 @@ func executeRunWithAgent(
 	leaseTTL int,
 	scopeDir string,
 	allowPartial bool,
-) error {
+) (bool, error) {
 	agent := cli.NewAgentClient(configPath)
 	resolved := make(map[string]string, len(items))
-	envNames := make([]string, len(items))
+	queries := make([]cli.LeaseQuery, len(items))
 	for i, it := range items {
-		envNames[i] = it.Env
+		queries[i] = cli.LeaseQuery{Env: it.Env, Item: it.Item, Field: it.Field}
 	}
-	if cached, err := agent.Get(envNames, cwd); err == nil {
+	if cached, err := agent.Get(queries, cwd); err == nil {
 		for k, v := range cached {
 			resolved[k] = v
 		}
@@ -84,7 +84,9 @@ func executeRunWithAgent(
 		}
 	}
 
+	usedBroker := false
 	if len(missing) > 0 {
+		usedBroker = true
 		req := protocol.Request{
 			Item:      protocol.ReservedBundleItem,
 			Mode:      protocol.ModeWrite,
@@ -97,13 +99,13 @@ func executeRunWithAgent(
 		}
 		raw, err := release(settings, req)
 		if err != nil {
-			return err
+			return usedBroker, err
 		}
 		defer cli.ClearBytes(raw)
 
 		bundle, err := protocol.DecodeBundlePayload(raw, leaseTTL)
 		if err != nil {
-			return fmt.Errorf("手机回的载荷不是合法的批量载荷（%v）：已丢弃，没有落盘也没有打印。多半是 App 版本过旧，升级后重试", err)
+			return usedBroker, fmt.Errorf("手机回的载荷不是合法的批量载荷（%v）：已丢弃，没有落盘也没有打印。多半是 App 版本过旧，升级后重试", err)
 		}
 
 		approvedByEnv := make(map[string]protocol.BundlePayloadItem, len(bundle.Items))
@@ -112,37 +114,39 @@ func executeRunWithAgent(
 		}
 
 		var unapproved []string
+		// Only accept and cache entries that were explicitly requested in `missing`.
+		entriesToCache := make([]cli.LeaseEntryInput, 0, len(missing))
 		for _, want := range missing {
 			if bi, ok := approvedByEnv[want.Env]; ok {
 				resolved[want.Env] = bi.Value
+				entriesToCache = append(entriesToCache, cli.LeaseEntryInput{
+					Env:   want.Env,
+					Item:  want.Item,
+					Field: want.Field,
+					Value: bi.Value,
+				})
 			} else {
 				unapproved = append(unapproved, want.Env)
 			}
 		}
 		if len(unapproved) > 0 && !allowPartial {
 			fmt.Fprintf(os.Stderr, "手机端未放行以下变量：%s（使用 --allow-partial 可带着缺项运行）\n", strings.Join(unapproved, ", "))
-			return errors.New("部分条目未获批准，已取消执行")
+			return usedBroker, errors.New("部分条目未获批准，已取消执行")
 		}
 
-		if bundle.LeaseTTL > 0 && len(bundle.Items) > 0 {
-			entries := make([]cli.LeaseEntryInput, 0, len(bundle.Items))
-			for _, bi := range bundle.Items {
-				entries = append(entries, cli.LeaseEntryInput{Env: bi.Env, Item: bi.Item, Value: bi.Value})
-			}
-			if err := agent.EnsureRunning(configPath); err == nil {
-				_, _, _ = agent.Put(entries, bundle.LeaseTTL, flags.requester, scopeDir)
-			}
+		if bundle.LeaseTTL > 0 && len(entriesToCache) > 0 {
+			_, _, _ = agent.EnsureAndPut(configPath, entriesToCache, bundle.LeaseTTL, flags.requester, scopeDir)
 		}
 	}
 
 	code, err := cli.RunCommandWithEnv(cmdArgv, resolved)
 	if err != nil {
-		return err
+		return usedBroker, err
 	}
 	if code != 0 {
-		return exitError{code: code}
+		return usedBroker, exitError{code: code}
 	}
-	return nil
+	return usedBroker, nil
 }
 
 func resolveRunItems(itemsFlag, onlyFlag, cwd string) ([]protocol.BundleItem, string, error) {

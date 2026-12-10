@@ -668,6 +668,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         activePairingId = prefs.activePairingId,
                         pending = emptyList(),
                         selectedPending = null,
+                        joinRequests = emptyList(),
+                        joinLinkUrl = "",
+                        focusJoinRequestId = "",
                         loading = false,
                         formError = "",
                         toast = if (added) "已添加网关" else "已更新网关",
@@ -709,6 +712,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             activePairingId = id,
             pending = emptyList(),
             selectedPending = null,
+            joinRequests = emptyList(),
+            joinLinkUrl = "",
+            focusJoinRequestId = "",
             incoming = false,
             timedOut = false,
             offline = false,
@@ -763,6 +769,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             activePairingId = nextActive,
             pending = if (wasActive) emptyList() else _state.value.pending,
             selectedPending = if (wasActive) null else _state.value.selectedPending,
+            joinRequests = if (wasActive) emptyList() else _state.value.joinRequests,
+            joinLinkUrl = if (wasActive) "" else _state.value.joinLinkUrl,
+            focusJoinRequestId = if (wasActive) "" else _state.value.focusJoinRequestId,
             devicesByPairing = _state.value.devicesByPairing - id,
             devicesErrorByPairing = _state.value.devicesErrorByPairing - id,
             otherPending = _state.value.otherPending.filterNot { it.pairingId == id },
@@ -1086,8 +1095,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     emptyList()
                 }
-                val leaseChoice = kept?.selectedLeaseTtl?.coerceAtMost(req.lease_ttl) ?: req.lease_ttl
+                val maxLease = BundleWire.clampLeaseTtl(req.lease_ttl)
+                val leaseChoice = (kept?.selectedLeaseTtl ?: maxLease).coerceIn(0, maxLease)
                 req.copy(
+                    lease_ttl = maxLease,
                     selectedItemId = itemId,
                     selectedField = kept?.selectedField
                         ?: item?.let { VaultField.requestedOrDefault(req.field, it.secret, it.note) },
@@ -1222,7 +1233,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectLeaseTtl(requestId: String, ttl: Int) {
         updatePending(requestId) { req ->
-            req.copy(selectedLeaseTtl = ttl.coerceIn(0, req.lease_ttl))
+            val maxLease = BundleWire.clampLeaseTtl(req.lease_ttl)
+            req.copy(selectedLeaseTtl = ttl.coerceIn(0, maxLease))
         }
     }
 
@@ -1252,6 +1264,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         bg {
             val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).createJoinLink(rotate) }
             main.post {
+                if (_state.value.activePairingId != pairing.id) return@post
                 result.fold(
                     onSuccess = { (joinId, _) ->
                         val link = pairing.url.trimEnd('/') + "/j/" + joinId
@@ -1268,6 +1281,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         bg {
             val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).deleteJoinLink() }
             main.post {
+                if (_state.value.activePairingId != pairing.id) return@post
                 result.fold(
                     onSuccess = { _state.value = _state.value.copy(joinLinkUrl = "", toast = "加入链接已作废") },
                     onFailure = { e -> _state.value = _state.value.copy(toast = e.message ?: "作废失败") },
@@ -1470,8 +1484,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 require(pending.seal_public_key.isNotBlank()) {
                     "这次请求没有传输公钥。用当前仓库重新编译的 ask 再发一次。"
                 }
-                val approvedLease = pending.selectedLeaseTtl.coerceIn(0, pending.lease_ttl)
-                val payloadBytes = if (pending.lease_ttl > 0) {
+                val maxLease = BundleWire.clampLeaseTtl(pending.lease_ttl)
+                val approvedLease = pending.selectedLeaseTtl.coerceIn(0, maxLease)
+                val payloadBytes = if (maxLease > 0) {
                     BundleWire.encode(
                         listOf(
                             BundleApprovedItem(
@@ -1558,7 +1573,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             approvedEntries.add(BundleApprovedItem(env = row.env, item = item.name, field = row.selectedField, value = v))
         }
-        val approvedLease = pending.selectedLeaseTtl.coerceIn(0, pending.lease_ttl)
+        val maxLease = BundleWire.clampLeaseTtl(pending.lease_ttl)
+        val approvedLease = pending.selectedLeaseTtl.coerceIn(0, maxLease)
         holdVault()
         bg {
             try {

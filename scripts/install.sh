@@ -18,8 +18,12 @@ config_tmp=
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--join)
+			if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+				echo "--join 需要一个加入链接参数" >&2
+				exit 2
+			fi
 			shift
-			join_url=${1:-}
+			join_url=$1
 			;;
 		--join=*)
 			join_url=${1#--join=}
