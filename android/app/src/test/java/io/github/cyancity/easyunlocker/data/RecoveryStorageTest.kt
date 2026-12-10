@@ -174,4 +174,119 @@ class RecoveryStorageTest {
     fun formatExportContentNormalizesTrailingNewline() {
         assertEquals("abcd-ef01\n", RecoveryStorage.formatExportContent("  abcd-ef01 \n"))
     }
+
+    @Test
+    fun lockedVaultWithPasswordOrFingerprintRejectsLegacyRecoveryViewing() {
+        assertEquals(
+            LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK,
+            RecoveryStorage.evaluateLegacyAccess(isUnlocked = false, hasPassword = true, canFingerprint = false),
+        )
+        assertEquals(
+            LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK,
+            RecoveryStorage.evaluateLegacyAccess(isUnlocked = false, hasPassword = false, canFingerprint = true),
+        )
+        assertTrue(
+            RecoveryStorage.resolveLegacyMigrationDecision(
+                isUnlocked = false,
+                hasPassword = true,
+                canFingerprint = false,
+                authVia = RecoveryStorage.AUTH_BIOMETRIC,
+            ) is LegacyMigrationDecision.Reject,
+        )
+        assertTrue(
+            RecoveryStorage.resolveLegacyMigrationDecision(
+                isUnlocked = false,
+                hasPassword = true,
+                canFingerprint = false,
+                authVia = RecoveryStorage.AUTH_NONE,
+            ) is LegacyMigrationDecision.Reject,
+        )
+        assertTrue(
+            RecoveryStorage.resolveLegacyMigrationDecision(
+                isUnlocked = false,
+                hasPassword = false,
+                canFingerprint = true,
+                authVia = RecoveryStorage.AUTH_DEVICE_CREDENTIAL,
+            ) is LegacyMigrationDecision.Reject,
+        )
+    }
+
+    @Test
+    fun localAuthAuthenticatorsUseWeakForApi28And29AndStrongFromApi30() {
+        val strong = 0x000F
+        val weak = 0x00FF
+        val deviceCred = 0x8000
+        assertEquals(
+            weak or deviceCred,
+            RecoveryStorage.localAuthAuthenticatorsForSdk(28, strong, weak, deviceCred),
+        )
+        assertEquals(
+            weak or deviceCred,
+            RecoveryStorage.localAuthAuthenticatorsForSdk(29, strong, weak, deviceCred),
+        )
+        assertEquals(
+            strong or deviceCred,
+            RecoveryStorage.localAuthAuthenticatorsForSdk(30, strong, weak, deviceCred),
+        )
+        assertEquals(
+            strong or deviceCred,
+            RecoveryStorage.localAuthAuthenticatorsForSdk(35, strong, weak, deviceCred),
+        )
+    }
+
+    @Test
+    fun lockedVaultWithOnlyRecoveryAllowsLocalAuthOrNoLockscreenFallbackWithNote() {
+        assertEquals(
+            LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH,
+            RecoveryStorage.evaluateLegacyAccess(isUnlocked = false, hasPassword = false, canFingerprint = false),
+        )
+        assertEquals(
+            LegacyMigrationDecision.Allow(noLockscreenNote = false),
+            RecoveryStorage.resolveLegacyMigrationDecision(
+                isUnlocked = false,
+                hasPassword = false,
+                canFingerprint = false,
+                authVia = RecoveryStorage.AUTH_BIOMETRIC,
+            ),
+        )
+        assertEquals(
+            LegacyMigrationDecision.Allow(noLockscreenNote = false),
+            RecoveryStorage.resolveLegacyMigrationDecision(
+                isUnlocked = false,
+                hasPassword = false,
+                canFingerprint = false,
+                authVia = RecoveryStorage.AUTH_DEVICE_CREDENTIAL,
+            ),
+        )
+        assertEquals(
+            LegacyMigrationDecision.Allow(noLockscreenNote = true),
+            RecoveryStorage.resolveLegacyMigrationDecision(
+                isUnlocked = false,
+                hasPassword = false,
+                canFingerprint = false,
+                authVia = RecoveryStorage.AUTH_NONE,
+            ),
+        )
+        assertTrue(
+            RecoveryStorage.resolveLegacyMigrationDecision(
+                isUnlocked = false,
+                hasPassword = false,
+                canFingerprint = false,
+                authVia = "unexpected",
+            ) is LegacyMigrationDecision.Reject,
+        )
+        assertEquals(
+            LegacyRecoveryAccess.ALLOW_DIRECT,
+            RecoveryStorage.evaluateLegacyAccess(isUnlocked = true, hasPassword = true, canFingerprint = true),
+        )
+        assertEquals(
+            LegacyMigrationDecision.Allow(noLockscreenNote = false),
+            RecoveryStorage.resolveLegacyMigrationDecision(
+                isUnlocked = true,
+                hasPassword = true,
+                canFingerprint = true,
+                authVia = RecoveryStorage.AUTH_NONE,
+            ),
+        )
+    }
 }

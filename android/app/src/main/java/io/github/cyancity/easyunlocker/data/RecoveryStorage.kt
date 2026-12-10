@@ -19,6 +19,17 @@ data class RecoveryCleanupResult(
     val removedAny: Boolean get() = removedExternal || removedInternal
 }
 
+enum class LegacyRecoveryAccess {
+    ALLOW_DIRECT,
+    REQUIRE_VAULT_UNLOCK,
+    REQUIRE_LOCAL_AUTH,
+}
+
+sealed class LegacyMigrationDecision {
+    data class Allow(val noLockscreenNote: Boolean) : LegacyMigrationDecision()
+    data class Reject(val reason: String) : LegacyMigrationDecision()
+}
+
 /**
  * Two-phase migration helper for legacy plaintext recovery files and explicit user-initiated export.
  *
@@ -28,6 +39,53 @@ data class RecoveryCleanupResult(
 object RecoveryStorage {
     const val EXTERNAL_FILENAME = "easy-unlocker-recovery.txt"
     const val LEGACY_INTERNAL_FILENAME = "recovery.txt"
+    const val AUTH_BIOMETRIC = "biometric"
+    const val AUTH_DEVICE_CREDENTIAL = "device_credential"
+    const val AUTH_NONE = ""
+
+    fun evaluateLegacyAccess(
+        isUnlocked: Boolean,
+        hasPassword: Boolean,
+        canFingerprint: Boolean,
+    ): LegacyRecoveryAccess = when {
+        isUnlocked -> LegacyRecoveryAccess.ALLOW_DIRECT
+        hasPassword || canFingerprint -> LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK
+        else -> LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH
+    }
+
+    /**
+     * API 28-29 BiometricPrompt does not support BIOMETRIC_STRONG | DEVICE_CREDENTIAL;
+     * use BIOMETRIC_WEAK | DEVICE_CREDENTIAL on API < 30 and BIOMETRIC_STRONG | DEVICE_CREDENTIAL on API 30+.
+     */
+    fun localAuthAuthenticatorsForSdk(
+        sdkInt: Int,
+        biometricStrong: Int,
+        biometricWeak: Int,
+        deviceCredential: Int,
+    ): Int = if (sdkInt < 30) {
+        biometricWeak or deviceCredential
+    } else {
+        biometricStrong or deviceCredential
+    }
+
+    fun resolveLegacyMigrationDecision(
+        isUnlocked: Boolean,
+        hasPassword: Boolean,
+        canFingerprint: Boolean,
+        authVia: String,
+    ): LegacyMigrationDecision {
+        if (isUnlocked) {
+            return LegacyMigrationDecision.Allow(noLockscreenNote = false)
+        }
+        if (hasPassword || canFingerprint) {
+            return LegacyMigrationDecision.Reject("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")
+        }
+        return when (authVia) {
+            AUTH_BIOMETRIC, AUTH_DEVICE_CREDENTIAL -> LegacyMigrationDecision.Allow(noLockscreenNote = false)
+            AUTH_NONE -> LegacyMigrationDecision.Allow(noLockscreenNote = true)
+            else -> LegacyMigrationDecision.Reject("本机认证未通过，无法查看旧恢复码")
+        }
+    }
 
     fun inspectLegacyPlaintextFiles(internalDir: File, externalDocsDir: File?): LegacyRecoveryStatus {
         val visited = mutableSetOf<String>()

@@ -436,6 +436,7 @@ fun AppScreen(
                         code = state.legacyRecoveryCodeRevealed,
                         paths = state.legacyRecoveryFiles,
                         failedPaths = state.legacyRecoveryDeleteFailedPaths,
+                        noLockscreenNote = state.legacyRecoveryNoLockscreenNote,
                         onCopy = onCopyRecovery,
                         onExport = onExportRecovery,
                         onDelete = onConfirmDeleteLegacyRecovery,

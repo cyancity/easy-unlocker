@@ -39,6 +39,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
+import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.ui.AppScreen
@@ -142,17 +143,24 @@ class MainActivity : FragmentActivity() {
                 AppScreen(
                     state = state,
                     skipUnlockVisual = skipUnlockVisual && state.fromNotification && state.canFingerprint,
-                    onCreate = { confirmBiometric("创建保险库") { vm.createVault() } },
+                    onCreate = { confirmBiometric("创建保险库") { _ -> vm.createVault() } },
                     onCopyRecovery = { code -> copyRecoveryCode(code) },
                     onExportRecovery = {
                         picking = true
                         saveRecovery.launch("easy-unlocker-recovery.txt")
                     },
                     onOpenLegacyRecovery = {
-                        if (vm.state.value.screen == Screen.Unlock) {
-                            confirmBiometric("验证本人以查看旧恢复码") { vm.openLegacyRecoveryMigration() }
-                        } else {
-                            vm.openLegacyRecoveryMigration()
+                        val st = vm.state.value
+                        val isUnlocked = st.screen != Screen.Unlock && st.screen != Screen.Setup
+                        when (RecoveryStorage.evaluateLegacyAccess(isUnlocked, st.hasPassword, st.canFingerprint)) {
+                            LegacyRecoveryAccess.ALLOW_DIRECT ->
+                                vm.openLegacyRecoveryMigration(RecoveryStorage.AUTH_NONE)
+                            LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK ->
+                                vm.toast("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")
+                            LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH ->
+                                confirmBiometric("验证本人以查看旧恢复码") { authVia ->
+                                    vm.openLegacyRecoveryMigration(authVia)
+                                }
                         }
                     },
                     onCloseLegacyRecovery = vm::closeLegacyRecoveryMigration,
@@ -162,7 +170,7 @@ class MainActivity : FragmentActivity() {
                         pickVault.launch(arrayOf("*/*"))
                     },
                     onUnlock = { code -> vm.unlock(code) },
-                    onFingerprint = { confirmBiometric("指纹解锁") { vm.unlockWithFingerprint() } },
+                    onFingerprint = { confirmBiometric("指纹解锁") { _ -> vm.unlockWithFingerprint() } },
                     onUnlockPassword = { pw -> vm.unlockWithPassword(pw) },
                     onGo = vm::go,
                     onOpenItem = vm::openItem,
@@ -187,7 +195,7 @@ class MainActivity : FragmentActivity() {
                     onSelectLease = vm::selectLeaseTtl,
                     onGenerateJoinLink = vm::generateJoinLink,
                     onDeleteJoinLink = vm::deleteJoinLink,
-                    onApproveJoin = { jr -> confirmBiometric("批准新设备加入") { vm.approveJoinRequest(jr) } },
+                    onApproveJoin = { jr -> confirmBiometric("批准新设备加入") { _ -> vm.approveJoinRequest(jr) } },
                     onDenyJoin = vm::denyJoinRequest,
                     onHoldVault = vm::holdVaultForSheet,
                     onReleaseVault = vm::releaseVaultForSheet,
@@ -201,7 +209,7 @@ class MainActivity : FragmentActivity() {
                     onOpenDevices = vm::openDevices,
                     onOpenHistory = vm::openHistory,
                     onRemember = vm::setRememberAlias,
-                    onApprove = { reqId -> confirmBiometric("批准这次请求") { vm.approveRequest(reqId) } },
+                    onApprove = { reqId -> confirmBiometric("批准这次请求") { _ -> vm.approveRequest(reqId) } },
                     onApprovePassword = { reqId, pw -> vm.approveRequestWithPassword(reqId, pw) },
                     onDeny = { reqId -> vm.denyRequest(reqId) },
                     onRetry = vm::retryPending,
@@ -383,18 +391,28 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun confirmBiometric(title: String, onOk: () -> Unit) {
+    private fun confirmBiometric(title: String, onOk: (String) -> Unit) {
         val manager = BiometricManager.from(this)
-        val can = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+        val authenticators = RecoveryStorage.localAuthAuthenticatorsForSdk(
+            sdkInt = Build.VERSION.SDK_INT,
+            biometricStrong = BiometricManager.Authenticators.BIOMETRIC_STRONG,
+            biometricWeak = BiometricManager.Authenticators.BIOMETRIC_WEAK,
+            deviceCredential = BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+        )
+        val can = manager.canAuthenticate(authenticators)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {
-            onOk()
+            onOk(RecoveryStorage.AUTH_NONE)
             return
         }
         authenticating = true
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 skipUnlockVisual = false
-                onOk()
+                val authVia = when (result.authenticationType) {
+                    BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC -> RecoveryStorage.AUTH_BIOMETRIC
+                    else -> RecoveryStorage.AUTH_DEVICE_CREDENTIAL
+                }
+                onOk(authVia)
                 authenticating = false
             }
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -406,7 +424,7 @@ class MainActivity : FragmentActivity() {
             BiometricPrompt.PromptInfo.Builder()
                 .setTitle(title)
                 .setSubtitle("认证只在本机完成")
-                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                .setAllowedAuthenticators(authenticators)
                 .build()
         )
     }
