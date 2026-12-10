@@ -62,6 +62,7 @@
 | 能力 | 状态 |
 |---|---|
 | env / list / sign 请求 | ✅ |
+| `--write-env-key <KEY>`（`.env` 单键原子更新） | ✅ | 配合 `--write-to <path>` 使用，保留原文件其它行与注释，临时文件 + 原子替换（Windows 用 `MoveFileEx`），私有权限/ACL；`delivery=file` 每次必经手机确认且禁用 `--lease` |
 | `--field password\|note`（点名放哪栏） | ✅ | 请求方的建议，批准端可改；空 = 批准端按「有密码放密码、没密码放备注」自己定 |
 | `--ssh-user`/`--cert-ttl`/`--identity` | ✅ |
 | `pair --code`（绑租户） | ✅ | 设备名默认 `user@host`（可用 `--name` 覆盖），手机设备页显示的就是它 |
@@ -69,7 +70,7 @@
 | `version` 子命令 + ping 报新版本 | ✅ | 版本经 release.sh `-X main.version=$TAG` 注入；`env/ssh/list` 成功后一天一次静默检查（`~/.config/easy-unlocker/.version-check`） |
 | Windows 原生配置 / 文件 / `--exec` | ✅ | NTFS 私有 ACL，保护失败则停止写入；cmd 语法，临时载体在子进程退出后删除；支持 PowerShell/.NET 文件读取。`version` / `--version` 不依赖配置 |
 | 项目清单批量运行（`.easyget` + `easyGet run`） | ✅ | 向上查找 `.easyget`，合并一次 `#bundle` 请求，直接 `exec` 注入多环境变量（不经 shell） |
-| 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux 校验 `SO_PEERCRED` 同 uid）；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
+| 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED` 同 uid）；Windows 经 `SIO_AF_UNIX_GETPEERPID` 校验对端进程 Token SID；租约读写失败明确报错并回退正常审批；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
 | 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置 |
 
 ## Desktop（Wails，Windows/macOS）

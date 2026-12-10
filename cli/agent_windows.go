@@ -4,15 +4,22 @@ package cli
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-const maxAgentSocketPathBytes = 107
+const (
+	maxAgentSocketPathBytes = 107
+	// SIO_AF_UNIX_GETPEERPID = _WSAIOR(IOC_VENDOR, 256) from Windows SDK <afunix.h>.
+	sioAFUnixGetPeerPID = 0x58000100
+)
 
 func isWindowsReparsePoint(path string) (bool, error) {
 	ptr, err := windows.UTF16PtrFromString(path)
@@ -119,7 +126,104 @@ func lockAgentStart(dir string) (func(), error) {
 	}, nil
 }
 
-func verifyAgentPeer(_ net.Conn) error {
+func verifyAgentPeer(conn net.Conn) error {
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return errors.New("non-unix connection")
+	}
+	pid, err := queryWindowsUnixPeerPID(unixConn)
+	if err != nil {
+		return fmt.Errorf("windows peer pid lookup failed: %w", err)
+	}
+	return verifyWindowsPeerPID(pid)
+}
+
+func queryWindowsUnixPeerPID(unixConn *net.UnixConn) (uint32, error) {
+	rawConn, err := unixConn.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var peerPID uint32
+	var ctlErr error
+	err = rawConn.Control(func(fd uintptr) {
+		var pid32 uint32
+		var bytesReturned uint32
+		werr := windows.WSAIoctl(
+			windows.Handle(fd),
+			sioAFUnixGetPeerPID,
+			nil,
+			0,
+			(*byte)(unsafe.Pointer(&pid32)),
+			uint32(unsafe.Sizeof(pid32)),
+			&bytesReturned,
+			nil,
+			0,
+		)
+		if werr == nil && bytesReturned == uint32(unsafe.Sizeof(pid32)) && pid32 != 0 {
+			peerPID = pid32
+			return
+		}
+		if errors.Is(werr, windows.WSAEFAULT) {
+			var pidPtr uintptr
+			bytesReturned = 0
+			werr = windows.WSAIoctl(
+				windows.Handle(fd),
+				sioAFUnixGetPeerPID,
+				nil,
+				0,
+				(*byte)(unsafe.Pointer(&pidPtr)),
+				uint32(unsafe.Sizeof(pidPtr)),
+				&bytesReturned,
+				nil,
+				0,
+			)
+			if werr == nil && bytesReturned == uint32(unsafe.Sizeof(pidPtr)) && pidPtr > 0 && pidPtr <= math.MaxUint32 {
+				peerPID = uint32(pidPtr)
+				return
+			}
+		}
+		if werr != nil {
+			ctlErr = werr
+			return
+		}
+		ctlErr = errors.New("invalid peer pid returned by WSAIoctl")
+	})
+	if err != nil {
+		return 0, err
+	}
+	if ctlErr != nil {
+		return 0, ctlErr
+	}
+	return peerPID, nil
+}
+
+func verifyWindowsPeerPID(pid uint32) error {
+	if pid == 0 {
+		return errors.New("invalid peer pid")
+	}
+	hProc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return fmt.Errorf("cannot open peer process: %w", err)
+	}
+	defer func() { _ = windows.CloseHandle(hProc) }()
+
+	var tok windows.Token
+	if err := windows.OpenProcessToken(hProc, windows.TOKEN_QUERY, &tok); err != nil {
+		return fmt.Errorf("cannot open peer process token: %w", err)
+	}
+	defer func() { _ = tok.Close() }()
+
+	peerUser, err := tok.GetTokenUser()
+	if err != nil || peerUser == nil || peerUser.User.Sid == nil {
+		return errors.New("cannot read peer token user SID")
+	}
+	selfSID, err := currentUserSID()
+	if err != nil {
+		return err
+	}
+	if !peerUser.User.Sid.Equals(selfSID) {
+		return errors.New("peer user SID mismatch")
+	}
 	return nil
 }
 

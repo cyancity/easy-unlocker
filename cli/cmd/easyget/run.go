@@ -75,6 +75,8 @@ func executeRunWithAgent(
 		for k, v := range cached {
 			resolved[k] = v
 		}
+	} else if !errors.Is(err, cli.ErrAgentNotRunning) {
+		fmt.Fprintf(os.Stderr, "easyGet: 读取本机租约失败（%v），已回退到正常审批\n", err)
 	}
 
 	var missing []protocol.BundleItem
@@ -135,7 +137,9 @@ func executeRunWithAgent(
 		}
 
 		if bundle.LeaseTTL > 0 && len(entriesToCache) > 0 {
-			_, _, _ = agent.EnsureAndPut(configPath, entriesToCache, bundle.LeaseTTL, flags.requester, scopeDir)
+			if _, _, perr := agent.EnsureAndPut(configPath, entriesToCache, bundle.LeaseTTL, flags.requester, scopeDir); perr != nil {
+				fmt.Fprintf(os.Stderr, "easyGet: 写入本机租约失败（%v），本次仍正常执行，后续将回退到正常审批\n", perr)
+			}
 		}
 	}
 
