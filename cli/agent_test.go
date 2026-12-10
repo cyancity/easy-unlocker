@@ -17,10 +17,12 @@ import (
 
 func shortSocketDir(t *testing.T) string {
 	t.Helper()
+	base := "/tmp"
 	if runtime.GOOS == "windows" {
-		return t.TempDir()
+		// Use short directory directly under %TEMP% so <dir>\agent.sock stays well under the 108-byte AF_UNIX sun_path limit.
+		base = ""
 	}
-	dir, err := os.MkdirTemp("/tmp", "eu-a-*")
+	dir, err := os.MkdirTemp(base, "eu-*")
 	if err != nil {
 		return t.TempDir()
 	}
@@ -397,5 +399,23 @@ func TestLeaseAgentConcurrentStartSingleWinner(t *testing.T) {
 	}
 	if err := (AgentClient{SocketPath: sockPath}).Ping(); err != nil {
 		t.Fatalf("winning agent unreachable: %v", err)
+	}
+}
+
+func TestAgentRejectsOverlongSocketPath(t *testing.T) {
+	longDir := filepath.Join(t.TempDir(), strings.Repeat("a", 110))
+	sockPath := filepath.Join(longDir, "agent.sock")
+	if len(sockPath) <= maxAgentSocketPathBytes {
+		t.Fatalf("test setup error: len(%q) = %d, want > %d", sockPath, len(sockPath), maxAgentSocketPathBytes)
+	}
+	if _, err := StartLeaseAgent(LeaseAgentConfig{SocketPath: sockPath}); err == nil || !strings.Contains(err.Error(), "路径过长") {
+		t.Fatalf("StartLeaseAgent overlong path = %v, want explicit 路径过长 error", err)
+	}
+	client := AgentClient{SocketPath: sockPath}
+	if err := client.Ping(); err == nil || !strings.Contains(err.Error(), "路径过长") {
+		t.Fatalf("AgentClient.Ping overlong path = %v, want explicit 路径过长 error", err)
+	}
+	if err := client.EnsureRunning(filepath.Join(longDir, "config")); err == nil || !strings.Contains(err.Error(), "路径过长") {
+		t.Fatalf("AgentClient.EnsureRunning overlong path = %v, want explicit 路径过长 error", err)
 	}
 }
