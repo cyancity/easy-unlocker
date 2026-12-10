@@ -92,6 +92,7 @@ func saveConfig(cfg config) error {
 	if err != nil {
 		return errors.New("无法编码配置")
 	}
+	defer cli.ClearBytes(raw)
 	return writePrivateFile(path, raw, 0o600)
 }
 

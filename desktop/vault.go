@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/cyancity/easy-unlocker/cli"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -46,17 +47,21 @@ type wrapFileJSON struct {
 // vaultItem 是明文条目，与 Android VaultItem 同形状；Extra 原样保留别端写入的未知字段，
 // 桌面重新加密上传时不丢。
 type vaultItem struct {
-	ID      string                     `json:"id"`
-	Name    string                     `json:"name"`
-	Aliases []string                   `json:"aliases"`
-	Secret  string                     `json:"secret"`
-	Note    string                     `json:"note"`
-	Extra   map[string]json.RawMessage `json:"-"`
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Aliases []string `json:"aliases"`
+	Secret  string   `json:"secret"`
+	Note    string   `json:"note"`
+	// UpdatedAt 是 Unix 毫秒，手机端按它做条目级合并。
+	UpdatedAt int64                      `json:"updated_at,omitempty"`
+	Extra     map[string]json.RawMessage `json:"-"`
 }
 
 type vaultPlaintext struct {
-	Items   []vaultItem                `json:"items"`
-	VaultID string                     `json:"vault_id"`
+	Items   []vaultItem `json:"items"`
+	VaultID string      `json:"vault_id"`
+	// Deleted 是删除墓碑：条目 id → 删除时的 Unix 毫秒，防止别端合并时把删掉的条目带回来。
+	Deleted map[string]int64           `json:"deleted,omitempty"`
 	Extra   map[string]json.RawMessage `json:"-"`
 }
 
@@ -75,7 +80,7 @@ func (it *vaultItem) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &k); err != nil {
 		return err
 	}
-	extra, err := extraFields(raw, "id", "name", "aliases", "secret", "note")
+	extra, err := extraFields(raw, "id", "name", "aliases", "secret", "note", "updated_at")
 	if err != nil {
 		return err
 	}
@@ -99,7 +104,7 @@ func (p *vaultPlaintext) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &k); err != nil {
 		return err
 	}
-	extra, err := extraFields(raw, "items", "vault_id")
+	extra, err := extraFields(raw, "items", "vault_id", "deleted")
 	if err != nil {
 		return err
 	}
@@ -175,6 +180,7 @@ func (v *vault) matchItem(name string) *vaultItem {
 					return nil
 				}
 				hit = it
+				break
 			}
 		}
 	}
@@ -302,6 +308,7 @@ func decryptVault(blob string, key []byte) (vaultPlaintext, error) {
 	if err != nil {
 		return vaultPlaintext{}, errors.New("密钥不对，无法解开 vault")
 	}
+	defer cli.ClearBytes(plain)
 	var decoded vaultPlaintext
 	if err := json.Unmarshal(plain, &decoded); err != nil {
 		return vaultPlaintext{}, errors.New("vault 明文格式不对")

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/cyancity/easy-unlocker/cli"
@@ -104,6 +105,7 @@ func cleanItemInput(in itemInput) (itemInput, error) {
 	out := itemInput{Name: name, Secret: in.Secret, Note: in.Note}
 	if in.Aliases != nil {
 		out.Aliases = []string{}
+		seen := map[string]bool{strings.ToLower(name): true}
 		for _, alias := range in.Aliases {
 			if strings.TrimSpace(alias) == "" {
 				continue
@@ -112,6 +114,10 @@ func cleanItemInput(in itemInput) (itemInput, error) {
 			if err != nil {
 				return itemInput{}, errors.New("别名「" + strings.TrimSpace(alias) + "」不可用：" + err.Error())
 			}
+			if seen[strings.ToLower(clean)] {
+				continue
+			}
+			seen[strings.ToLower(clean)] = true
 			out.Aliases = append(out.Aliases, clean)
 		}
 	}
@@ -146,16 +152,19 @@ func upsertItem(p *vaultPlaintext, in itemInput) (vaultItem, error) {
 			}
 		}
 	}
+	now := time.Now().UnixMilli()
 	if idx >= 0 {
 		item := &p.Items[idx]
 		item.Aliases, item.Secret, item.Note = aliases, in.Secret, in.Note
+		item.UpdatedAt = max(now, item.UpdatedAt+1)
+		delete(p.Deleted, item.ID)
 		return *item, nil
 	}
 	id, err := newItemID()
 	if err != nil {
 		return vaultItem{}, err
 	}
-	item := vaultItem{ID: id, Name: in.Name, Aliases: aliases, Secret: in.Secret, Note: in.Note}
+	item := vaultItem{ID: id, Name: in.Name, Aliases: aliases, Secret: in.Secret, Note: in.Note, UpdatedAt: now}
 	p.Items = append(p.Items, item)
 	return item, nil
 }
@@ -183,7 +192,7 @@ func (a *App) SaveItem(in itemInput) (itemMeta, error) {
 	}, nil
 }
 
-// DeleteItem 按主名删除一条凭据并上传。
+// DeleteItem 按主名删除一条凭据并留下墓碑，再上传。
 func (a *App) DeleteItem(name string) error {
 	name = strings.TrimSpace(name)
 	return a.commitVaultEdit(func(p *vaultPlaintext) error {
@@ -191,14 +200,19 @@ func (a *App) DeleteItem(name string) error {
 		if idx < 0 {
 			return errors.New("库里找不到这条凭据")
 		}
+		gone := p.Items[idx]
+		if p.Deleted == nil {
+			p.Deleted = map[string]int64{}
+		}
+		p.Deleted[gone.ID] = max(time.Now().UnixMilli(), gone.UpdatedAt)
 		p.Items = append(p.Items[:idx], p.Items[idx+1:]...)
 		return nil
 	})
 }
 
 // commitVaultEdit 把 edit 重放到网关上的最新明文上再上传：手机刚改过的条目不会被桌面旧副本盖掉。
-// 网关报过 rev 就带 base_rev 乐观锁，冲突时重拉重放；旧网关不报 rev，只能先拉再推。
-// 上传成功才换本地缓存与明文；任何一步失败本地都不动。
+// 网关报过 rev 就带 expected_rev 乐观锁，冲突时重拉重放；旧网关不报 rev，只能先拉再推。
+// 上传成功才换本地缓存与明文；任何一步失败本地都不动；途中锁了库就中止，不再用密钥副本。
 func (a *App) commitVaultEdit(edit func(*vaultPlaintext) error) error {
 	if err := a.requireApprover(); err != nil {
 		return err
@@ -210,13 +224,19 @@ func (a *App) commitVaultEdit(edit func(*vaultPlaintext) error) error {
 	a.syncMu.Lock()
 	defer a.syncMu.Unlock()
 	var key []byte
+	var session *vault
 	if err := a.withVault(func(v *vault) error {
-		key = append([]byte(nil), v.key...)
+		key, session = append([]byte(nil), v.key...), v
 		return nil
 	}); err != nil {
 		return err
 	}
 	defer cli.ClearBytes(key)
+	stillUnlocked := func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.vault == session
+	}
 	a.mu.Lock()
 	local := a.cached
 	a.mu.Unlock()
@@ -224,6 +244,9 @@ func (a *App) commitVaultEdit(edit func(*vaultPlaintext) error) error {
 		base, state, err := client.vaultFetch(0)
 		if err != nil {
 			return err
+		}
+		if !stillUnlocked() {
+			return errVaultLocked
 		}
 		if state == vaultMissing {
 			base = vaultPayload{Blob: local.Blob, Wrap: local.Wrap}
@@ -238,6 +261,9 @@ func (a *App) commitVaultEdit(edit func(*vaultPlaintext) error) error {
 		blob, err := encryptVaultBlob(base.Blob, key, plain)
 		if err != nil {
 			return err
+		}
+		if !stillUnlocked() {
+			return errVaultLocked
 		}
 		stored, err := client.vaultPut(blob, base.Wrap, base.Rev)
 		if errors.Is(err, errVaultConflict) {

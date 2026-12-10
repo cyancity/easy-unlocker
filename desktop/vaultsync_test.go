@@ -88,8 +88,8 @@ func TestSaveItemOnLegacyBrokerUploadsWithoutRevAndUpdatesCache(t *testing.T) {
 	if len(puts) != 1 {
 		t.Fatalf("puts = %d, want 1", len(puts))
 	}
-	if _, sent := puts[0]["base_rev"]; sent {
-		t.Fatal("base_rev must not reach a broker that never reported a rev")
+	if _, sent := puts[0]["expected_rev"]; sent {
+		t.Fatal("expected_rev must not reach a broker that never reported a rev")
 	}
 	if puts[0]["wrap"] != "wrap-fixture" {
 		t.Fatalf("password wrap must ride along unchanged: %v", puts[0]["wrap"])
@@ -142,8 +142,8 @@ func TestSaveItemRebasesOnConflictWithRev(t *testing.T) {
 			if len(puts) != 2 {
 				t.Fatalf("puts = %d, want conflict then retry", len(puts))
 			}
-			if puts[0]["base_rev"] != float64(1) || puts[1]["base_rev"] != float64(2) {
-				t.Fatalf("base_rev sequence = %v, %v", puts[0]["base_rev"], puts[1]["base_rev"])
+			if puts[0]["expected_rev"] != float64(1) || puts[1]["expected_rev"] != float64(2) {
+				t.Fatalf("expected_rev sequence = %v, %v", puts[0]["expected_rev"], puts[1]["expected_rev"])
 			}
 			names := []string{}
 			for _, it := range blobItems(t, fb.currentVault().Blob) {

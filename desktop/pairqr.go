@@ -73,6 +73,9 @@ func (a *App) StartQRPair(brokerURL string) (string, error) {
 		return "", errors.New("无法生成二维码")
 	}
 	a.mu.Lock()
+	if a.qrSession != nil {
+		a.qrSession.key.Clear()
+	}
 	a.qrSession = &qrPairSession{key: key, session: payload.S, broker: broker}
 	a.mu.Unlock()
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(png), nil

@@ -54,6 +54,7 @@ func newRequesterDeviceID(before, after []deviceMeta) string {
 }
 
 // adoptPairing 落下新配对：approver 顺手铸 requester 令牌，再写 desktop.json 与 easyGet 配置。
+// 持 syncMu 切换，旧配对的库缓存、明文和待批记录全部丢掉；任何一步落盘失败都回滚并吊销新铸的设备。
 func (a *App) adoptPairing(cfg config) (statusView, error) {
 	if cfg.Role == "approver" {
 		if tok, id, err := mintRequesterToken(cfg); err == nil {
@@ -62,23 +63,58 @@ func (a *App) adoptPairing(cfg config) (statusView, error) {
 			log.Println("mint requester token:", err)
 		}
 	}
-	if err := saveConfig(cfg); err != nil {
+	if err := a.switchPairing(cfg); err != nil {
+		revokeMinted(cfg)
 		return statusView{}, err
 	}
-	if err := writeEasyGetConfig(cfg); err != nil {
-		return statusView{}, err
-	}
-	a.mu.Lock()
-	a.cfg = cfg
-	a.requester = cfg.requesterClient()
-	a.mu.Unlock()
 	_, _ = a.SyncVault()
 	return a.Status(), nil
 }
 
+func (a *App) switchPairing(cfg config) error {
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
+	a.mu.Lock()
+	prev := a.cfg
+	a.mu.Unlock()
+	if err := saveConfig(cfg); err != nil {
+		return err
+	}
+	if err := writeEasyGetConfig(cfg); err != nil {
+		if prev.Token == "" {
+			_ = wipeConfig()
+		} else {
+			_ = saveConfig(prev)
+		}
+		return err
+	}
+	if path, err := vaultCachePath(); err == nil {
+		_ = os.Remove(path)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.vault != nil {
+		a.vault.clear()
+	}
+	a.vault = nil
+	a.cached = vaultCache{}
+	a.seenReqs = nil
+	a.cfg = cfg
+	a.requester = cfg.requesterClient()
+	return nil
+}
+
+func revokeMinted(cfg config) {
+	if cfg.Role == "approver" && cfg.RequesterDeviceID != "" {
+		_ = newBrokerClient(cfg.BrokerURL, cfg.Token).revokeDevice(cfg.RequesterDeviceID)
+	}
+}
+
 // ensureRequesterToken 给升级上来、还没有 requester 令牌的 approver 补铸一张。
-// easyGet 配置里已有用户自己的令牌时不覆盖，只给 GUI 取值用。
+// 全程持 syncMu，与配对、解除配对互斥；easyGet 配置里已有用户自己的令牌时不覆盖，只给 GUI 取值用。
 func (a *App) ensureRequesterToken() error {
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
 	a.mu.Lock()
 	cfg := a.cfg
 	a.mu.Unlock()
@@ -90,17 +126,20 @@ func (a *App) ensureRequesterToken() error {
 		return err
 	}
 	cfg.RequesterToken, cfg.RequesterDeviceID = tok, id
+	a.mu.Lock()
+	current := a.cfg
+	a.mu.Unlock()
+	if current.Token != cfg.Token || current.RequesterToken != "" {
+		revokeMinted(cfg)
+		return nil
+	}
 	if err := saveConfig(cfg); err != nil {
-		if id != "" {
-			_ = newBrokerClient(cfg.BrokerURL, cfg.Token).revokeDevice(id)
-		}
+		revokeMinted(cfg)
 		return err
 	}
 	a.mu.Lock()
-	if a.cfg.Token == cfg.Token {
-		a.cfg = cfg
-		a.requester = cfg.requesterClient()
-	}
+	a.cfg = cfg
+	a.requester = cfg.requesterClient()
 	a.mu.Unlock()
 	if easyGetHasToken(easyGetConfigPathFn()) {
 		return nil

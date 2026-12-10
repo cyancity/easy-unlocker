@@ -34,12 +34,17 @@ type fakeBroker struct {
 	conflictsLeft int
 	onConflict    func(f *fakeBroker)
 	failPut       bool
-	puts          []map[string]any
-	gets          []string
-	pairCodeRoles []string
-	devices       []deviceMeta
-	revoked       []string
-	requestAuth   []string
+	// omitPutUpdatedAt mimics PR #31's POST reply {status, rev} without updated_at.
+	omitPutUpdatedAt bool
+	puts             []map[string]any
+	gets             []string
+	pairCodeRoles    []string
+	devices          []deviceMeta
+	revoked          []string
+	requestAuth      []string
+	// hooks run before the handler takes f.mu, so they may call back into the App.
+	beforeClaim    func()
+	beforeVaultGet func()
 }
 
 func newFakeBroker(t *testing.T) *fakeBroker {
@@ -85,6 +90,12 @@ func (f *fakeBroker) writeVault(w http.ResponseWriter, status int) {
 }
 
 func (f *fakeBroker) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1/pair/claim" && f.beforeClaim != nil {
+		f.beforeClaim()
+	}
+	if r.URL.Path == "/v1/vault" && r.Method == http.MethodGet && f.beforeVaultGet != nil {
+		f.beforeVaultGet()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	tok := f.bearer(r)
@@ -140,6 +151,12 @@ func (f *fakeBroker) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (f *fakeBroker) writeConflict(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": "conflict", "message": "vault rev mismatch", "rev": f.rev})
+}
+
 func (f *fakeBroker) serveVault(w http.ResponseWriter, r *http.Request, tok string) {
 	if tok != fbApproverToken {
 		http.Error(w, `{"message":"approver device required"}`, http.StatusUnauthorized)
@@ -171,9 +188,21 @@ func (f *fakeBroker) serveVault(w http.ResponseWriter, r *http.Request, tok stri
 			return
 		}
 		put = map[string]any{"blob": legacy.Blob, "wrap": legacy.Wrap}
-	} else if err := dec.Decode(&put); err != nil {
-		http.Error(w, `{"message":"bad json"}`, http.StatusBadRequest)
-		return
+	} else {
+		var strict struct {
+			Blob        string `json:"blob"`
+			Wrap        string `json:"wrap"`
+			ExpectedRev *int64 `json:"expected_rev"`
+		}
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&strict); err != nil {
+			http.Error(w, `{"message":"invalid vault body"}`, http.StatusBadRequest)
+			return
+		}
+		put = map[string]any{"blob": strict.Blob, "wrap": strict.Wrap}
+		if strict.ExpectedRev != nil {
+			put["expected_rev"] = float64(*strict.ExpectedRev)
+		}
 	}
 	f.puts = append(f.puts, put)
 	if f.failPut {
@@ -186,12 +215,11 @@ func (f *fakeBroker) serveVault(w http.ResponseWriter, r *http.Request, tok stri
 			if f.onConflict != nil {
 				f.onConflict(f)
 			}
-			f.writeVault(w, http.StatusConflict)
+			f.writeConflict(w)
 			return
 		}
-		base, _ := put["base_rev"].(float64)
-		if int64(base) != f.rev {
-			f.writeVault(w, http.StatusConflict)
+		if expected, ok := put["expected_rev"].(float64); ok && int64(expected) != f.rev {
+			f.writeConflict(w)
 			return
 		}
 	}
@@ -199,7 +227,10 @@ func (f *fakeBroker) serveVault(w http.ResponseWriter, r *http.Request, tok stri
 	wrap, _ := put["wrap"].(string)
 	f.vault = &vaultPayload{Blob: blob, Wrap: wrap, UpdatedAt: "2026-12-11T00:00:00Z"}
 	f.rev++
-	resp := map[string]any{"status": "ok", "updated_at": f.vault.UpdatedAt}
+	resp := map[string]any{"status": "ok"}
+	if !f.omitPutUpdatedAt {
+		resp["updated_at"] = f.vault.UpdatedAt
+	}
 	switch f.revMode {
 	case "json":
 		resp["rev"] = f.rev

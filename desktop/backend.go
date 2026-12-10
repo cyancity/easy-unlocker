@@ -134,7 +134,7 @@ func (c *brokerClient) decide(requestID, decision, payload string) error {
 
 // ---------- vault 同步 ----------
 
-// vaultPayload.Rev 为 0 表示网关没报版本号（旧网关）：此时不发 since_rev/base_rev，
+// vaultPayload.Rev 为 0 表示网关没报版本号（旧网关）：此时不发 since_rev/expected_rev，
 // 因为旧网关的 JSON 解码拒绝未知字段。
 type vaultPayload struct {
 	Blob      string `json:"blob"`
@@ -188,11 +188,11 @@ func (c *brokerClient) vaultFetch(sinceRev int64) (vaultPayload, vaultFetchState
 	return out, vaultFetched, nil
 }
 
-// vaultPut 上传整库密文；baseRev>0 时带乐观锁，冲突返回 errVaultConflict。
-func (c *brokerClient) vaultPut(blob, wrap string, baseRev int64) (vaultPayload, error) {
+// vaultPut 上传整库密文；expectedRev>0 时带 expected_rev 乐观锁，冲突返回 errVaultConflict。
+func (c *brokerClient) vaultPut(blob, wrap string, expectedRev int64) (vaultPayload, error) {
 	body := map[string]any{"blob": blob, "wrap": wrap}
-	if baseRev > 0 {
-		body["base_rev"] = baseRev
+	if expectedRev > 0 {
+		body["expected_rev"] = expectedRev
 	}
 	reply, err := c.do(http.MethodPost, "/v1/vault", body)
 	if reply.status == http.StatusConflict {

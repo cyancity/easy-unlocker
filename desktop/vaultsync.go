@@ -59,6 +59,9 @@ func (a *App) fetchVault() (vaultFetchState, bool, error) {
 
 // adoptVaultCache 换上新密文（内存 + 磁盘），并让已解锁的明文跟上。返回是否因此锁了库。
 func (a *App) adoptVaultCache(next vaultCache) (locked bool) {
+	if next.UpdatedAt == "" {
+		next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.cached = next

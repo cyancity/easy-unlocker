@@ -170,8 +170,10 @@ func (a *App) Pair(brokerURL, code string) (statusView, error) {
 	return a.adoptPairing(cfg)
 }
 
-// Unpair 撤销自己这台设备的令牌并清掉本地状态（= 登出这台机器）。
+// Unpair 撤销自己这台设备的令牌并清掉本地状态（= 登出这台机器）。全程持 syncMu，与同步、补铸互斥。
 func (a *App) Unpair() error {
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
 	a.mu.Lock()
 	client := newBrokerClient(a.cfg.BrokerURL, a.cfg.Token)
 	requesterID := a.cfg.RequesterDeviceID
@@ -193,8 +195,6 @@ func (a *App) Unpair() error {
 		// 服务端撤销失败也继续清本地：本地清了这台机器就再也发不出请求。
 		_ = client.revokeDevice(selfID)
 	}
-	a.syncMu.Lock()
-	defer a.syncMu.Unlock()
 	a.mu.Lock()
 	a.cfg = config{}
 	a.requester = nil
@@ -225,13 +225,15 @@ func (a *App) isVaultUnlocked() bool {
 	return a.vault != nil
 }
 
+var errVaultLocked = errors.New("库已锁上，请先解锁")
+
 // withVault runs fn while holding a.mu so plaintext reads cannot race with Lock()/clear().
 // Callers must copy needed values out and never perform network or UI I/O inside fn.
 func (a *App) withVault(fn func(v *vault) error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.vault == nil {
-		return errors.New("库已锁上，请先解锁")
+		return errVaultLocked
 	}
 	return fn(a.vault)
 }
