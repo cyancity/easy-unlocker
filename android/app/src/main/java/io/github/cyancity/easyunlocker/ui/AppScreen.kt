@@ -22,16 +22,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.github.cyancity.easyunlocker.Screen
+import io.github.cyancity.easyunlocker.data.JoinRequest
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.UiState
 import kotlinx.coroutines.delay
 
 private sealed class Sheet {
     data object None : Sheet()
-    /** 选条目面板：带着发起它的请求上下文（requestId 回写选中、prefill 透传给新建表单）。 */
-    data class Picker(val requestId: String, val prefill: String, val forCA: Boolean) : Sheet()
-    /** 批准页就地新建条目：requestId 是「保存成功后要选进哪张卡」的绑定。 */
-    data class PendingAdd(val requestId: String, val prefill: String, val forCA: Boolean) : Sheet()
+    /** 选条目面板：带着发起它的请求上下文（requestId 回写选中、rowIndex>=0 时绑定批量行）。 */
+    data class Picker(val requestId: String, val prefill: String, val forCA: Boolean, val rowIndex: Int = -1) : Sheet()
+    /** 批准页就地新建条目：requestId 与可选 rowIndex 绑定回写目标。 */
+    data class PendingAdd(val requestId: String, val prefill: String, val forCA: Boolean, val rowIndex: Int = -1) : Sheet()
     data object AutoClose : Sheet()
     data object Password : Sheet()
     data object Export : Sheet()
@@ -66,6 +67,15 @@ fun AppScreen(
     onRefresh: () -> Unit,
     onSelectItemFor: (String, String) -> Unit,
     onSavePendingAdd: (String, String, String, String) -> Boolean,
+    onToggleBundleRow: (String, Int) -> Unit,
+    onSelectBundleRowItem: (String, Int, String) -> Unit,
+    onSelectBundleRowField: (String, Int, String) -> Unit,
+    onSaveBundleRowAdd: (String, Int, String, String, String) -> Boolean,
+    onSelectLease: (String, Int) -> Unit,
+    onGenerateJoinLink: (Boolean) -> Unit,
+    onDeleteJoinLink: () -> Unit,
+    onApproveJoin: (JoinRequest) -> Unit,
+    onDenyJoin: (JoinRequest) -> Unit,
     onHoldVault: () -> Unit,
     onReleaseVault: () -> Unit,
     onSelectField: (String) -> Unit,
@@ -183,6 +193,16 @@ fun AppScreen(
                         onClearFormError()
                         sheet = Sheet.PendingAdd(req.request_id, req.item, req.mode == "sign")
                     },
+                    onToggleBundleRow = onToggleBundleRow,
+                    onPickBundleRow = { req, idx, row -> sheet = Sheet.Picker(req.request_id, row.item, false, idx) },
+                    onAddBundleRowNew = { req, idx, row ->
+                        onClearFormError()
+                        sheet = Sheet.PendingAdd(req.request_id, row.item, false, idx)
+                    },
+                    onSelectBundleRowField = onSelectBundleRowField,
+                    onSelectLease = onSelectLease,
+                    onApproveJoin = onApproveJoin,
+                    onDenyJoin = onDenyJoin,
                     onSelectField = onSelectField,
                     onRemember = onRemember,
                     onApprove = onApprove,
@@ -207,6 +227,8 @@ fun AppScreen(
                     onRename = { pairingId, device -> sheet = Sheet.DeviceRename(pairingId, device) },
                     onRevoke = onRevokeDevice,
                     onDismissCode = onClearPairCode,
+                    onGenerateJoinLink = onGenerateJoinLink,
+                    onDeleteJoinLink = onDeleteJoinLink,
                     onToast = onToast,
                 )
                 Screen.Settings -> SettingsPane(
@@ -286,10 +308,10 @@ fun AppScreen(
                             forCA = s.forCA,
                             onAddNew = {
                                 onClearFormError()
-                                sheet = Sheet.PendingAdd(s.requestId, s.prefill, s.forCA)
+                                sheet = Sheet.PendingAdd(s.requestId, s.prefill, s.forCA, s.rowIndex)
                             },
                         ) { id ->
-                            onSelectItemFor(s.requestId, id)
+                            if (s.rowIndex >= 0) onSelectBundleRowItem(s.requestId, s.rowIndex, id) else onSelectItemFor(s.requestId, id)
                             sheet = Sheet.None
                         }
                         is Sheet.PendingAdd -> AddItemSheet(
@@ -299,7 +321,10 @@ fun AppScreen(
                             error = state.formError,
                             onChange = onClearFormError,
                             onCancel = { sheet = Sheet.None },
-                            onSave = onSavePendingAdd,
+                            onSave = { reqId, name, secret, note ->
+                                if (s.rowIndex >= 0) onSaveBundleRowAdd(reqId, s.rowIndex, name, secret, note)
+                                else onSavePendingAdd(reqId, name, secret, note)
+                            },
                         )
                         is Sheet.Menu -> ItemMenuSheet(
                             onEdit = {

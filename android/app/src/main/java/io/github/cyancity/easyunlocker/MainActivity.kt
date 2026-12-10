@@ -148,6 +148,15 @@ class MainActivity : FragmentActivity() {
                     onRefresh = { vm.go(Screen.Pending) },
                     onSelectItemFor = vm::selectItemForRequest,
                     onSavePendingAdd = vm::addItemForPending,
+                    onToggleBundleRow = vm::toggleBundleRow,
+                    onSelectBundleRowItem = vm::selectBundleRowItem,
+                    onSelectBundleRowField = vm::selectBundleRowField,
+                    onSaveBundleRowAdd = vm::addItemForBundleRow,
+                    onSelectLease = vm::selectLeaseTtl,
+                    onGenerateJoinLink = vm::generateJoinLink,
+                    onDeleteJoinLink = vm::deleteJoinLink,
+                    onApproveJoin = { jr -> confirmBiometric("批准新设备加入") { vm.approveJoinRequest(jr) } },
+                    onDenyJoin = vm::denyJoinRequest,
                     onHoldVault = vm::holdVaultForSheet,
                     onReleaseVault = vm::releaseVaultForSheet,
                     onSelectField = vm::selectField,
@@ -228,13 +237,16 @@ class MainActivity : FragmentActivity() {
 
     private fun handleDeepLink(intent: Intent?) {
         if (intent == null) return
+        val kind = intent.getStringExtra("kind")
+        val joinId = intent.getStringExtra("join_request_id")
         val fromPush = intent.data?.scheme == "easyunlocker" ||
             !intent.getStringExtra("request_id").isNullOrBlank() ||
+            !joinId.isNullOrBlank() ||
+            kind == "join" ||
             intent.action == "OPEN_PENDING"
         if (fromPush) {
             skipUnlockVisual = true
-            // 推送里带 gateway（哪台网关发的）时先切过去；旧 Broker 不带，行为不变
-            vm.markFromNotification(intent.getStringExtra("gateway"))
+            vm.markFromNotification(intent.getStringExtra("gateway"), kind, joinId)
         }
     }
 

@@ -1083,6 +1083,8 @@ fun DevicesPane(
     onRename: (String, PairedDevice) -> Unit,
     onRevoke: (String, PairedDevice) -> Unit,
     onDismissCode: () -> Unit,
+    onGenerateJoinLink: (Boolean) -> Unit,
+    onDeleteJoinLink: () -> Unit,
     onToast: (String) -> Unit,
 ) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -1109,6 +1111,12 @@ fun DevicesPane(
                 .verticalScroll(rememberScrollState())
                 .padding(top = 14.dp),
         ) {
+            JoinLinkCard(
+                joinLinkUrl = state.joinLinkUrl,
+                onGenerate = onGenerateJoinLink,
+                onDelete = onDeleteJoinLink,
+                onToast = onToast,
+            )
             if (state.pairCode.isNotBlank()) {
                 Text(
                     if (state.pairCodeRole == "approver") "一次性配对码 · 桌面批准端" else "一次性配对码",
