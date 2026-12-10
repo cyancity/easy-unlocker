@@ -1,0 +1,202 @@
+//go:build egolite_e2e
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cyancity/easy-unlocker/cli"
+)
+
+// TestFillEgoLiteE2E runs the MVP §3.5 B Ego Lite fixture scenarios (E1-E4) against a local
+// loopback fixture HTTP server and fake broker (no external network, no physical phone).
+//
+// Run on a machine with Ego Lite (`ego-browser`) installed and running:
+//
+//	go test -tags egolite_e2e -run TestFillEgoLiteE2E -v ./cli/cmd/easyget
+//
+// Optional environment variables:
+//
+//	EASYGET_EGO_BINARY       path to ego-browser binary (default "ego-browser")
+//	EASYGET_EGO_SERVER_NAME  optional --ego-server-name value
+func TestFillEgoLiteE2E(t *testing.T) {
+	egoBin := os.Getenv("EASYGET_EGO_BINARY")
+	if egoBin == "" {
+		egoBin = "ego-browser"
+	}
+	if _, err := exec.LookPath(egoBin); err != nil {
+		t.Fatalf("ego-browser binary %q not found on PATH: %v", egoBin, err)
+	}
+	egoServerName := os.Getenv("EASYGET_EGO_SERVER_NAME")
+
+	binary := filepath.Join(t.TempDir(), "easyGet")
+	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build easyGet: %v\n%s", err, out)
+	}
+
+	fixture, _ := newFillFixtureServers(t)
+	brokerSrv, notifications := listBroker(t)
+	configPath := filepath.Join(t.TempDir(), "config")
+	if err := cli.WriteConfig(configPath, brokerSrv.URL, "pairing-token"); err != nil {
+		t.Fatal(err)
+	}
+
+	runEgoJS := func(script string) string {
+		t.Helper()
+		var args []string
+		if egoServerName != "" {
+			args = append(args, "--ego-server-name="+egoServerName)
+		}
+		args = append(args, "nodejs", "-e", script)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, egoBin, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ego-browser nodejs failed: %v\n%s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// Create a dedicated task space for the E2E run and clean it up afterward.
+	spaceID := runEgoJS(`const task = await useOrCreateTaskSpace("easyget-fill-e2e"); cliLog(String(task.id));`)
+	if spaceID == "" {
+		t.Fatal("failed to obtain Ego Lite task space ID")
+	}
+	t.Cleanup(func() {
+		var args []string
+		if egoServerName != "" {
+			args = append(args, "--ego-server-name="+egoServerName)
+		}
+		args = append(args, "nodejs", "-e", fmt.Sprintf(`const task = await taskSpace(%q); await task.finish({ keep: [] });`, spaceID))
+		_ = exec.Command(egoBin, args...).Run()
+	})
+
+	gotoPage := func(targetURL string) {
+		t.Helper()
+		runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = task.page("p1"); await page.goto(%q);`, spaceID, targetURL))
+	}
+
+	pageText := func() string {
+		t.Helper()
+		return runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = task.page("p1"); cliLog(await page.evaluate(() => document.body.innerText));`, spaceID))
+	}
+
+	runFillApproved := func(extraArgs ...string) (string, error) {
+		t.Helper()
+		args := []string{
+			"fill", "demo-pass",
+			"--config", configPath,
+			"--space-id", spaceID,
+			"--page", "p1",
+			"--for", "e2e",
+			"--ttl", "15",
+			"--no-proxy",
+		}
+		if egoServerName != "" {
+			args = append(args, "--ego-server-name", egoServerName)
+		}
+		args = append(args, extraArgs...)
+
+		type cmdRes struct {
+			out string
+			err error
+		}
+		done := make(chan cmdRes, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, binary, args...).CombinedOutput()
+			done <- cmdRes{out: string(out), err: err}
+		}()
+
+		select {
+		case n := <-notifications:
+			view := pendingViewFor(t, brokerSrv.URL, n.RequestID)
+			approveWith(t, brokerSrv.URL, view.RequestID, n.ApproveSig,
+				sealAsPhone(t, view.SealPublicKey, view.RequestID, fillE2ESentinelPassword))
+		case early := <-done:
+			t.Fatalf("CLI exited before requesting approval: %v\n%s", early.err, early.out)
+		case <-time.After(10 * time.Second):
+			t.Fatal("CLI did not send broker request")
+		}
+
+		res := <-done
+		if strings.Contains(res.out, fillE2ESentinelPassword) {
+			t.Fatalf("CLI output leaked sentinel password: %s", res.out)
+		}
+		return res.out, res.err
+	}
+
+	t.Run("E1_normal_fill_and_submit", func(t *testing.T) {
+		gotoPage(fixture.URL + "/login")
+		out, err := runFillApproved("--origin", fixture.URL, "--selector", "#pass", "--submit", "#submit")
+		if err != nil {
+			t.Fatalf("E1 failed: %v\n%s", err, out)
+		}
+		var res cli.FillResult
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &res); err != nil {
+			t.Fatalf("E1 stdout not JSON: %v (%s)", err, out)
+		}
+		if res.Status != "filled" || !res.Submitted || res.RedactionWarning {
+			t.Fatalf("E1 unexpected result: %+v", res)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if text := pageText(); !strings.Contains(text, "LOGIN_OK") {
+			t.Fatalf("E1 page text = %q, want LOGIN_OK", text)
+		}
+	})
+
+	t.Run("E2_ambiguous_selector_rejected", func(t *testing.T) {
+		gotoPage(fixture.URL + "/ambiguous")
+		out, err := runFillApproved("--origin", fixture.URL, "--selector", `input[type="password"]`)
+		if err == nil {
+			t.Fatalf("E2 expected non-zero exit, got output: %s", out)
+		}
+		if !strings.Contains(out, cli.ErrCodeAmbiguousTarget) {
+			t.Fatalf("E2 expected %s, got: %s", cli.ErrCodeAmbiguousTarget, out)
+		}
+	})
+
+	t.Run("E3_origin_mismatch_rejected", func(t *testing.T) {
+		gotoPage(fixture.URL + "/redirect")
+		time.Sleep(300 * time.Millisecond)
+		out, err := runFillApproved("--origin", fixture.URL, "--selector", "#pass")
+		if err == nil {
+			t.Fatalf("E3 expected non-zero exit, got output: %s", out)
+		}
+		if !strings.Contains(out, cli.ErrCodeOriginMismatch) {
+			t.Fatalf("E3 expected %s, got: %s", cli.ErrCodeOriginMismatch, out)
+		}
+	})
+
+	t.Run("E4_non_password_guard_and_redaction_warning", func(t *testing.T) {
+		gotoPage(fixture.URL + "/text-token")
+		out, err := runFillApproved("--origin", fixture.URL, "--selector", "#token")
+		if err == nil {
+			t.Fatalf("E4 without --allow-non-password should fail: %s", out)
+		}
+		if !strings.Contains(out, cli.ErrCodeNonPasswordTarget) {
+			t.Fatalf("E4 expected %s, got: %s", cli.ErrCodeNonPasswordTarget, out)
+		}
+
+		out2, err2 := runFillApproved("--origin", fixture.URL, "--selector", "#token", "--allow-non-password")
+		if err2 != nil {
+			t.Fatalf("E4 with --allow-non-password failed: %v\n%s", err2, out2)
+		}
+		var res cli.FillResult
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out2)), &res); err != nil {
+			t.Fatalf("E4 stdout not JSON: %v (%s)", err, out2)
+		}
+		if res.Status != "filled" || !res.RedactionWarning {
+			t.Fatalf("E4 expected redaction_warning=true, got %+v", res)
+		}
+	})
+}

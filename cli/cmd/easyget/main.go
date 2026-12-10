@@ -48,6 +48,10 @@ func run(args []string) error {
 		return nil
 	}
 	// 子命令位置的 `-h`：`easyGet env -h` 里 "-h" 本来会被当成条目名。
+	if args[0] == "fill" && (len(args) == 1 || isHelpArg(args[1])) {
+		printFillHelp()
+		return nil
+	}
 	if len(args) > 1 && isHelpArg(args[1]) &&
 		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list") {
 		printHelp()
@@ -83,6 +87,13 @@ func run(args []string) error {
 	}
 	if args[0] == "list" {
 		err := runList(settings, configPath, args[1:])
+		if err == nil {
+			maybeNotifyUpdate(settings, configPath)
+		}
+		return err
+	}
+	if args[0] == "fill" {
+		err := runFill(settings, args[1:])
 		if err == nil {
 			maybeNotifyUpdate(settings, configPath)
 		}
@@ -585,6 +596,8 @@ HOW IT WORKS
 USAGE
   easyGet env <item> --write-to <path> --for "<reason>"     release to a FILE
   easyGet env <item> --exec "<command>" --for "<reason>"    release to a PROCESS
+  easyGet fill <item> --origin <url> --selector <css> --for "<reason>"
+                                                            fill a trusted browser form directly
   easyGet pair --code <code> --broker <url>                 pair this machine with a
                                                             one-time code from the app
   easyGet ssh <ca-item> --for "<reason>"                    short-lived SSH certificate
