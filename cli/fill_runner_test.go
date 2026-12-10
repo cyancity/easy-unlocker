@@ -669,6 +669,87 @@ globalThis.taskSpace = async () => ({
 		}
 	})
 
+	t.Run("2c_no_page_on_method_still_blocks_redirect_after_consume_and_before_submit", func(t *testing.T) {
+		// Ego Lite 0.6.4.33 Page objects do not expose page.on; verify the post-consume,
+		// pre-fill, and pre-submit origin rechecks still block redirects without event listeners.
+		stateFile := filepath.Join(t.TempDir(), "state-no-on-fill.json")
+		mockNoOnFillJS := pwdNodeJS + `
+let urlReads = 0;
+let currentOrigin = 'https://trusted.example.com';
+globalThis.listTaskSpaces = async () => [{ id: '95', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: (label) => {
+    if (label !== 'p1') throw new Error('page label not found: ' + label);
+    return {
+      // Intentionally no .on / .off method.
+      url: async () => {
+        urlReads++;
+        // Reads 1 (initial) and 2 (after preflight) see trusted origin; read 3 (after /consume, before fill) sees redirect.
+        if (urlReads >= 3) currentOrigin = 'https://evil.example.com';
+        return currentOrigin + '/login';
+      },
+      evaluate: async (fn, arg) => {
+        globalThis.document = { querySelectorAll: () => [pwdNode] };
+        globalThis.window = { location: { origin: currentOrigin }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+        return fn(arg);
+      },
+      fill: async (_sel, val) => { __state.fill_calls++; __state.filled_origins.push(currentOrigin); __state.filled_values.push(val); },
+      click: async () => { __state.click_calls++; },
+    };
+  },
+});`
+		var bridgeRef *FillBridge
+		res, err := Fill(context.Background(), FillOptions{
+			Item:           "no-on-item",
+			Purpose:        "login",
+			TTL:            30,
+			Origin:         "https://trusted.example.com",
+			Selector:       "#pass",
+			SubmitSelector: "#submit",
+			SpaceID:        "95",
+			PageLabel:      "p1",
+			BridgeTimeout:  5 * time.Second,
+			CommandRunner:  makeNodeIntegrationRunner(t, nodeBin, mockNoOnFillJS, stateFile),
+			onBridge:       func(b *FillBridge) { bridgeRef = b },
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil || res.ErrorCode != ErrCodeOriginMismatch {
+			t.Fatalf("redirect without page.on must fail with ERR_ORIGIN_MISMATCH, got err=%v res=%+v", err, res)
+		}
+		if bridgeRef == nil || bridgeRef.ConsumedCount() != 1 {
+			t.Fatalf("expected bridge consumed once before post-consume recheck, got %v", bridgeRef)
+		}
+		if st := readNodeState(t, stateFile); st.FillCalls != 0 || st.ClickCalls != 0 {
+			t.Fatalf("redirected page without page.on must not be filled or clicked: %+v", st)
+		}
+
+		// Also verify missing page label throwing (Ego Lite 0.6.4.33 behavior) returns ERR_SPACE_UNAVAILABLE cleanly.
+		stateFileMissing := filepath.Join(t.TempDir(), "state-no-on-missing.json")
+		var bridgeRefMissing *FillBridge
+		resMissing, errMissing := Fill(context.Background(), FillOptions{
+			Item:          "no-on-missing-page",
+			Purpose:       "login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			Selector:      "#pass",
+			SpaceID:       "95",
+			PageLabel:     "p2",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockNoOnFillJS, stateFileMissing),
+			onBridge:      func(b *FillBridge) { bridgeRefMissing = b },
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if errMissing == nil || resMissing.ErrorCode != ErrCodeSpaceUnavailable {
+			t.Fatalf("throwing space.page(p2) must fail with ERR_SPACE_UNAVAILABLE, got err=%v res=%+v", errMissing, resMissing)
+		}
+		if bridgeRefMissing == nil || bridgeRefMissing.ConsumedCount() != 0 {
+			t.Fatalf("missing page must not consume bridge, count=%d", bridgeRefMissing.ConsumedCount())
+		}
+	})
+
 	t.Run("3_missing_page_no_fallback_and_fail_closed_ownership", func(t *testing.T) {
 		stateFile := filepath.Join(t.TempDir(), "state-page.json")
 		mockPageJS := pwdNodeJS + `

@@ -42,7 +42,11 @@ async function resolvePage(cfg) {
 
   const label = cfg.page_label || 'p1';
   if (typeof space.page === 'function') {
-    return (await space.page(label)) || null;
+    try {
+      return (await space.page(label)) || null;
+    } catch {
+      return null;
+    }
   }
   if (typeof space.pages === 'function') {
     const pages = await space.pages();

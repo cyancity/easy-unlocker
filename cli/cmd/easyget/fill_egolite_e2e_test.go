@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,9 @@ func TestFillEgoLiteE2E(t *testing.T) {
 	egoServerName := os.Getenv("EASYGET_EGO_SERVER_NAME")
 
 	binary := filepath.Join(t.TempDir(), "easyGet")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
 	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build easyGet: %v\n%s", err, out)
 	}
@@ -65,28 +69,61 @@ func TestFillEgoLiteE2E(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 
-	// Create a dedicated task space for the E2E run and clean it up afterward.
-	spaceID := runEgoJS(`const task = await useOrCreateTaskSpace("easyget-fill-e2e"); cliLog(String(task.id));`)
+	// Create a unique agent-owned task space and an initial managed page via taskSpace().newPage(),
+	// avoiding reuse of historical spaces (which may be user-owned) and ensuring p1 exists.
+	spaceName := fmt.Sprintf("easyget-fill-e2e-%d-%d", os.Getpid(), time.Now().UnixNano())
+	setupOut := runEgoJS(fmt.Sprintf(`
+const meta = await useOrCreateTaskSpace(%q);
+const spaceId = String(meta?.id ?? meta ?? "");
+if (!spaceId) throw new Error("empty task space id");
+const task = await taskSpace(spaceId);
+const page = await task.newPage();
+const label = String(page?.label || "p1");
+cliLog(JSON.stringify({ id: spaceId, page_label: label }));
+`, spaceName))
+	var setupInfo struct {
+		ID        string `json:"id"`
+		PageLabel string `json:"page_label"`
+	}
+	for _, line := range strings.Split(setupOut, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &setupInfo) == nil && setupInfo.ID != "" {
+			break
+		}
+	}
+	spaceID := setupInfo.ID
+	pageLabel := setupInfo.PageLabel
 	if spaceID == "" {
-		t.Fatal("failed to obtain Ego Lite task space ID")
+		t.Fatalf("failed to obtain Ego Lite task space ID from output: %q", setupOut)
+	}
+	if pageLabel == "" {
+		pageLabel = "p1"
 	}
 	t.Cleanup(func() {
 		var args []string
 		if egoServerName != "" {
 			args = append(args, "--ego-server-name="+egoServerName)
 		}
-		args = append(args, "nodejs", "-e", fmt.Sprintf(`const task = await taskSpace(%q); await task.finish({ keep: [] });`, spaceID))
+		cleanupJS := fmt.Sprintf(`
+const task = await taskSpace(%q);
+if (typeof task.finish === "function") {
+  try { await task.finish({ keep: [] }); } catch { await task.finish(); }
+} else if (typeof task.close === "function") {
+  await task.close();
+}
+`, spaceID)
+		args = append(args, "nodejs", "-e", cleanupJS)
 		_ = exec.Command(egoBin, args...).Run()
 	})
 
 	gotoPage := func(targetURL string) {
 		t.Helper()
-		runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = task.page("p1"); await page.goto(%q);`, spaceID, targetURL))
+		runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = await task.page(%q); await page.goto(%q);`, spaceID, pageLabel, targetURL))
 	}
 
 	pageText := func() string {
 		t.Helper()
-		return runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = task.page("p1"); cliLog(await page.evaluate(() => document.body.innerText));`, spaceID))
+		return runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = await task.page(%q); cliLog(await page.evaluate(() => document.body.innerText));`, spaceID, pageLabel))
 	}
 
 	runFillApproved := func(extraArgs ...string) (string, error) {
@@ -95,7 +132,7 @@ func TestFillEgoLiteE2E(t *testing.T) {
 			"fill", "demo-pass",
 			"--config", configPath,
 			"--space-id", spaceID,
-			"--page", "p1",
+			"--page", pageLabel,
 			"--for", "e2e",
 			"--ttl", "15",
 			"--no-proxy",
@@ -163,7 +200,7 @@ func TestFillEgoLiteE2E(t *testing.T) {
 		if !strings.Contains(out, cli.ErrCodeAmbiguousTarget) {
 			t.Fatalf("E2 expected %s, got: %s", cli.ErrCodeAmbiguousTarget, out)
 		}
-		vals := runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = task.page("p1"); cliLog(await page.evaluate(() => [document.querySelector('#pass1')?.value||'', document.querySelector('#pass2')?.value||''].join(',')));`, spaceID))
+		vals := runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = await task.page(%q); cliLog(await page.evaluate(() => [document.querySelector('#pass1')?.value||'', document.querySelector('#pass2')?.value||''].join(',')));`, spaceID, pageLabel))
 		if vals != "," {
 			t.Fatalf("E2 ambiguous page inputs must remain empty, got %q", vals)
 		}
@@ -181,7 +218,7 @@ func TestFillEgoLiteE2E(t *testing.T) {
 			t.Fatalf("E3 expected %s, got: %s", cli.ErrCodeOriginMismatch, out)
 		}
 		time.Sleep(350 * time.Millisecond)
-		val := runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = task.page("p1"); cliLog(await page.evaluate(() => document.querySelector('#pass')?.value || ''));`, spaceID))
+		val := runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = await task.page(%q); cliLog(await page.evaluate(() => document.querySelector('#pass')?.value || ''));`, spaceID, pageLabel))
 		if val != "" {
 			t.Fatalf("E3 redirected target input must remain empty, got non-empty value")
 		}
