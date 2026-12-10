@@ -302,8 +302,11 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 			return usedBroker, err
 		}
 		if leaseTTL > 0 {
-			if bundle, berr := protocol.DecodeBundlePayload(raw, leaseTTL); berr == nil && len(bundle.Items) > 0 {
+			if bundle, berr := protocol.DecodeBundlePayload(raw, leaseTTL); berr == nil {
 				cli.ClearBytes(raw)
+				if len(bundle.Items) == 0 {
+					return usedBroker, errors.New("手机回的租约载荷为空条目：已丢弃，没有落盘也没有打印")
+				}
 				value = []byte(bundle.Items[0].Value)
 				if bundle.LeaseTTL > 0 {
 					_, _, _ = agent.EnsureAndPut(configPath, []cli.LeaseEntryInput{
@@ -340,13 +343,22 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 }
 
 func isBundleEnvelopeJSON(raw []byte) bool {
-	var envelope struct {
-		Kind string `json:"kind"`
-	}
-	if err := json.Unmarshal(raw, &envelope); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return false
 	}
-	return envelope.Kind == "bundle"
+	kindRaw, ok := fields["kind"]
+	if !ok {
+		return false
+	}
+	var kind string
+	if err := json.Unmarshal(kindRaw, &kind); err != nil || kind != "bundle" {
+		return false
+	}
+	_, hasV := fields["v"]
+	_, hasItems := fields["items"]
+	_, hasTTL := fields["lease_ttl"]
+	return hasV || hasItems || hasTTL
 }
 
 // resolveField 把 --field 的取值翻译成协议里的字段名。
