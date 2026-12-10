@@ -7,12 +7,26 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            if !state.vaultExists {
-                SetupView()
-            } else if !state.unlocked {
-                UnlockView()
-            } else {
-                MainTabView()
+            VStack(spacing: 0) {
+                if state.legacyRecoveryNoticePending && state.vaultExists {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Notice(tone: .warn, title: "已删除旧版明文恢复码文件",
+                               bodyText: "应用已自动删除之前存放在外部 Documents 或本地的明文恢复码文件，请确认你自己已另外抄写或留存恢复码。")
+                        Button("我已确认留存") { state.dismissLegacyRecoveryNotice() }
+                            .buttonStyle(TintedButtonStyle(size: 13, minHeight: 36))
+                            .padding(.horizontal, 16)
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                    .background(Tokens.surface)
+                }
+                if !state.vaultExists {
+                    SetupView()
+                } else if !state.unlocked {
+                    UnlockView()
+                } else {
+                    MainTabView()
+                }
             }
 
             // toast（.toast：深色胶囊，底部浮层）

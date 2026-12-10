@@ -6,14 +6,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,19 +41,27 @@ import io.github.cyancity.easyunlocker.R
 import io.github.cyancity.easyunlocker.UiState
 
 @Composable
-fun SetupPane(code: String, onCreate: () -> Unit, onImport: () -> Unit) {
+fun SetupPane(
+    code: String,
+    onCopyRecovery: (String) -> Unit,
+    onExportRecovery: () -> Unit,
+    onCreate: () -> Unit,
+    onImport: () -> Unit,
+) {
+    var savedConfirmed by remember(code) { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
         Column(
             Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = Dimens.page),
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = Dimens.page, vertical = 20.dp),
             verticalArrangement = Arrangement.Center,
         ) {
             Icon(painterResource(R.drawable.ic_unlocker), contentDescription = null, tint = Tokens.accentText, modifier = Modifier.size(26.dp))
             Spacer(Modifier.height(22.dp))
             Text(
-                "先把恢复码落到这台手机。",
+                "抄下恢复码，只显示这一次。",
                 color = Tokens.fg,
                 fontSize = 34.sp,
                 fontWeight = W650,
@@ -75,24 +86,106 @@ fun SetupPane(code: String, onCreate: () -> Unit, onImport: () -> Unit) {
                     textAlign = TextAlign.Center,
                 )
             }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                QuietButton("复制恢复码", Modifier.weight(1f)) { onCopyRecovery(code) }
+                QuietButton("导出文件", Modifier.weight(1f), onClick = onExportRecovery)
+            }
             Text(
-                "已存到 Documents/easy-unlocker-recovery.txt",
-                color = Tokens.muted,
-                fontSize = 12.sp,
-                lineHeight = 18.sp,
-                modifier = Modifier.padding(top = 9.dp),
-            )
-            Text(
-                "换机时没有它，这份库打不开。它不上传、不联网。",
+                "恢复码不会自动写入外部 Documents 或明文文件，创建后不再显示。请先抄写、复制或自行导出到安全位置。",
                 color = Tokens.warnText,
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
-                modifier = Modifier.padding(top = 9.dp),
+                modifier = Modifier.padding(top = 12.dp),
             )
+            Text(
+                "换机或重装时没有它，这份库打不开。它不上传、不联网。",
+                color = Tokens.muted,
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 16.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(role = Role.Checkbox) { savedConfirmed = !savedConfirmed }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (savedConfirmed) Tokens.accent else Tokens.raised)
+                        .border(1.dp, if (savedConfirmed) Tokens.accent else Tokens.borderStrong, RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (savedConfirmed) {
+                        Text("✓", color = Tokens.onAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Text(
+                    "我已抄下或导出这份恢复码",
+                    color = Tokens.fg,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
         ActionsColumn {
-            PrimaryButton("指纹确认并创建", onClick = onCreate)
+            PrimaryButton("指纹确认并创建", enabled = savedConfirmed, onClick = onCreate)
             QuietButton("导入已有备份", onClick = onImport)
+        }
+    }
+}
+
+@Composable
+fun LegacyRecoveryDeletedBanner(onDismiss: () -> Unit) {
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Dimens.page, vertical = 10.dp)
+            .clip(shape)
+            .background(Tokens.warnQuiet)
+            .border(1.dp, Tokens.warn, shape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(UnlockerIcons.Warn, contentDescription = null, tint = Tokens.warnText, modifier = Modifier.size(16.dp))
+            Text(
+                "已删除旧版明文恢复码文件",
+                color = Tokens.warnText,
+                fontSize = 13.sp,
+                fontWeight = W650,
+            )
+        }
+        Text(
+            "应用已自动删除之前写入外部 Documents 或本地的明文恢复码文件。请确认你自己已另外抄写或留存恢复码。",
+            color = Tokens.warnText,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+        Box(
+            Modifier
+                .padding(top = 10.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .border(1.dp, Tokens.warn, RoundedCornerShape(999.dp))
+                .clickable(role = Role.Button, onClick = onDismiss)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Text("我已确认留存", color = Tokens.warnText, fontSize = 12.sp, fontWeight = W650)
         }
     }
 }

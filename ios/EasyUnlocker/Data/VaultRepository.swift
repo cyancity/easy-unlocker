@@ -24,16 +24,34 @@ final class VaultRepository {
         recoveryInternal = dir.appendingPathComponent("recovery.txt")
     }
 
-    /// Documents 下的恢复码文件，用户在「文件」App 里能看到。
+    /// 旧版外部 Documents 下的明文恢复码文件；升级后首次启动会清理它，不再写入。
     private func publicRecoveryFile() -> URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         return docs.appendingPathComponent("easy-unlocker-recovery.txt")
     }
 
-    func recoveryFilePath() -> String { "Documents/\(publicRecoveryFile().lastPathComponent)" }
     func exists() -> Bool { FileManager.default.fileExists(atPath: file.path) }
     func canFingerprint() -> Bool { wrap.hasWrap() }
     func isUnlocked() -> Bool { key != nil }
+
+    /// 清理旧版本遗留的外部 Documents 与内部明文恢复码文件；删除了任意一个返回 true。
+    @discardableResult
+    func purgeLegacyRecoveryFiles() -> Bool {
+        var removedAny = false
+        let fm = FileManager.default
+        for url in [publicRecoveryFile(), recoveryInternal] {
+            guard fm.fileExists(atPath: url.path) else { continue }
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = (attrs[.size] as? NSNumber)?.intValue {
+                let wipeLen = min(max(size, 64), 1024 * 1024)
+                try? Data(count: wipeLen).write(to: url, options: .atomic)
+            }
+            if (try? fm.removeItem(at: url)) != nil || !fm.fileExists(atPath: url.path) {
+                removedAny = true
+            }
+        }
+        return removedAny
+    }
 
     func lock() {
         if let count = key?.count {
@@ -53,7 +71,7 @@ final class VaultRepository {
         try persist(derived: derived, salt: salt, ops: 3, memKiB: 64 * 1024, vault: fresh)
         key = derived
         cache = fresh
-        saveRecovery(recoveryCode)
+        _ = purgeLegacyRecoveryFiles()
         clearPassword()
         wrap.wrap(derived)
     }
@@ -61,7 +79,6 @@ final class VaultRepository {
     func unlock(recoveryCode: String) throws {
         let derived = try unlockFromRecovery(recoveryCode)
         try openWithDerived(derived)
-        saveRecovery(recoveryCode)
         wrap.wrap(key!)
     }
 
@@ -71,10 +88,7 @@ final class VaultRepository {
             try openWithDerived(derived)
             return
         }
-        guard let stored = readStoredRecovery() else {
-            throw EuError.badInput("还没有 Face ID 封存，请用恢复码解锁一次")
-        }
-        try unlock(recoveryCode: stored)
+        throw EuError.badInput("还没有生物识别封存，请用恢复码或解锁密码解锁一次")
     }
 
     // MARK: - 解锁密码（批准兜底认证）
@@ -151,23 +165,6 @@ final class VaultRepository {
             tag: ct.suffix(16)
         )
         return try AES.GCM.open(box, using: SymmetricKey(data: derived), authenticating: passwordAAD)
-    }
-
-    // MARK: - 恢复码文件
-
-    private func saveRecovery(_ code: String) {
-        try? code.write(to: recoveryInternal, atomically: true, encoding: .utf8)
-        try? (code + "\n").write(to: publicRecoveryFile(), atomically: true, encoding: .utf8)
-    }
-
-    private func readStoredRecovery() -> String? {
-        for f in [recoveryInternal, publicRecoveryFile()] {
-            if let text = try? String(contentsOf: f, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-               !text.isEmpty {
-                return text
-            }
-        }
-        return nil
     }
 
     // MARK: - 条目 CRUD

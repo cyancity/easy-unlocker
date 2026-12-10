@@ -33,4 +33,9 @@ final class Prefs {
     var autoCloseSecondsOrDefault: Int {
         sp.object(forKey: "auto_close_seconds") == nil ? 3 : autoCloseSeconds
     }
+    /// 升级清理了旧版明文恢复码文件后保持提示，直到用户确认已自行留存。
+    var legacyRecoveryNoticePending: Bool {
+        get { sp.bool(forKey: "legacy_recovery_notice_pending") }
+        set { sp.set(newValue, forKey: "legacy_recovery_notice_pending") }
+    }
 }

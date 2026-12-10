@@ -19,7 +19,7 @@ final class AppState: ObservableObject {
     @Published var recoveryPreview = ""
     @Published var canFingerprint = false
     @Published var hasPassword = false
-    @Published var recoveryPath = ""
+    @Published var legacyRecoveryNoticePending = false
 
     // MARK: 数据
     @Published var items: [VaultItem] = []
@@ -71,6 +71,9 @@ final class AppState: ObservableObject {
     }
 
     func reload() {
+        if repo.purgeLegacyRecoveryFiles() {
+            prefs.legacyRecoveryNoticePending = true
+        }
         vaultExists = repo.exists()
         recoveryPreview = vaultExists ? "" : VaultCrypto.newRecoveryCode()
         pairings = pairingStore.load()
@@ -80,7 +83,7 @@ final class AppState: ObservableObject {
         activePairingId = prefs.activePairingId
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
         hasPassword = repo.hasPassword()
-        recoveryPath = repo.recoveryFilePath()
+        legacyRecoveryNoticePending = prefs.legacyRecoveryNoticePending
         haptics = prefs.haptics
         sound = prefs.sound
         // UI 测试里禁用结果页自动关闭——3s 后 dismissResult 会把 tab 拉回条目页顶掉断言
@@ -168,10 +171,16 @@ final class AppState: ObservableObject {
         hasPassword = repo.hasPassword()
     }
 
+    func dismissLegacyRecoveryNotice() {
+        prefs.legacyRecoveryNoticePending = false
+        legacyRecoveryNoticePending = false
+    }
+
     private func openVault() {
         let bioWasReady = canFingerprint
         vaultExists = true
         unlocked = true
+        recoveryPreview = ""
         items = repo.items()
         message = ""
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
@@ -180,7 +189,6 @@ final class AppState: ObservableObject {
             showToast("已启用 \(biometryName) 快速解锁")
         }
         hasPassword = repo.hasPassword()
-        recoveryPath = repo.recoveryFilePath()
         // 有遗留 pending 时跳到待批准；UI 测试里禁止自动跳 tab（会把设置页顶掉）
         if !pending.isEmpty && !Self.uiTesting { selectedTab = 1 }
         startPolling()

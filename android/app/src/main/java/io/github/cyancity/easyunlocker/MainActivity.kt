@@ -37,6 +37,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
+import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.ui.AppScreen
 import io.github.cyancity.easyunlocker.ui.UnlockerTheme
@@ -74,6 +75,21 @@ class MainActivity : FragmentActivity() {
         runCatching {
             contentResolver.openOutputStream(uri)?.use { it.write(vm.exportVault()) } ?: error("打不开这个位置")
         }.onFailure { vm.toast(it.message ?: "保存失败") }
+    }
+    private val saveRecovery = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        picking = false
+        if (uri == null) return@registerForActivityResult
+        val code = vm.state.value.recoveryPreview
+        if (code.isBlank()) {
+            vm.toast("恢复码仅在创建时可导出")
+            return@registerForActivityResult
+        }
+        runCatching {
+            contentResolver.openOutputStream(uri)?.use {
+                it.write(RecoveryStorage.formatExportContent(code).toByteArray(Charsets.UTF_8))
+            } ?: error("打不开这个位置")
+            vm.toast("恢复码已导出，请妥善保管")
+        }.onFailure { vm.toast(it.message ?: "导出失败") }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -125,6 +141,12 @@ class MainActivity : FragmentActivity() {
                     state = state,
                     skipUnlockVisual = skipUnlockVisual && state.fromNotification && state.canFingerprint,
                     onCreate = { confirmBiometric("创建保险库") { vm.createVault() } },
+                    onCopyRecovery = { code -> copyRecoveryCode(code) },
+                    onExportRecovery = {
+                        picking = true
+                        saveRecovery.launch("easy-unlocker-recovery.txt")
+                    },
+                    onDismissLegacyRecoveryNotice = vm::dismissLegacyRecoveryNotice,
                     onImportVault = {
                         picking = true
                         pickVault.launch(arrayOf("*/*"))
@@ -295,6 +317,17 @@ class MainActivity : FragmentActivity() {
             if (gen == clipGen) clip.clearPrimaryClip()
         }, 30_000)
         vm.toast("已复制 · 30 秒后清空剪贴板")
+    }
+
+    private fun copyRecoveryCode(code: String) {
+        if (code.isBlank()) return
+        val clip = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        clip.setPrimaryClip(ClipData.newPlainText("easy-unlocker-recovery", code))
+        val gen = ++clipGen
+        main.postDelayed({
+            if (gen == clipGen) clip.clearPrimaryClip()
+        }, 30_000)
+        vm.toast("已复制恢复码 · 30 秒后清空剪贴板")
     }
 
     /** 读进内存就直接解析，不落盘、不留临时文件；带大小上限，避免整库导出把内存撑爆。 */

@@ -68,7 +68,7 @@ data class UiState(
     val activePairingId: String = "",
     val canFingerprint: Boolean = false,
     val hasPassword: Boolean = false,
-    val recoveryPath: String = "",
+    val legacyRecoveryNoticePending: Boolean = false,
     val incoming: Boolean = false,
     val fromNotification: Boolean = false,
     val loading: Boolean = false,
@@ -233,6 +233,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun initial(): UiState {
+        val cleanup = repo.purgeLegacyRecoveryFiles()
+        if (cleanup.removedAny) {
+            prefs.legacyRecoveryNoticePending = true
+        }
         val screen = when {
             !repo.exists() -> Screen.Setup
             else -> Screen.Unlock
@@ -244,7 +248,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             activePairingId = prefs.activePairingId,
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
-            recoveryPath = repo.recoveryFilePath(),
+            legacyRecoveryNoticePending = prefs.legacyRecoveryNoticePending,
             haptics = prefs.haptics,
             sound = prefs.sound,
             lastExportAt = prefs.lastExportAt,
@@ -252,6 +256,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             history = historyStore.load(),
             lastImportAt = prefs.lastImportAt,
         )
+    }
+
+    fun dismissLegacyRecoveryNotice() {
+        prefs.legacyRecoveryNoticePending = false
+        _state.value = _state.value.copy(legacyRecoveryNoticePending = false)
     }
 
     /**
@@ -291,7 +300,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message = if (_state.value.pending.isNotEmpty() || _state.value.fromNotification) "有请求待批准" else "",
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
-            recoveryPath = repo.recoveryFilePath(),
+            recoveryPreview = if (!repo.exists()) _state.value.recoveryPreview.ifBlank { VaultCrypto.newRecoveryCode() } else "",
         )
     }
 
@@ -376,7 +385,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             fromNotification = false,
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
-            recoveryPath = repo.recoveryFilePath(),
+            recoveryPreview = "",
         )
         if (screen == Screen.Pending) silentRefresh(forceOpen = true, showLoading = _state.value.pending.isEmpty())
         else if (_state.value.pending.isEmpty() && _state.value.activePairing != null) {

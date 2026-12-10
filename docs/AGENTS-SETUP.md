@@ -333,7 +333,7 @@ UI 测试：`EasyUnlockerUITests`（`ios/EasyUnlocker.xctestplan`）。测试里
 
 ### 3.3 第一次使用（指导用户，不要代填 token）
 
-1. 创建库：恢复码写到本机 Documents 下 `easy-unlocker-recovery.txt`。日常指纹，不要让用户把恢复码发给你。
+1. 创建库：恢复码只在创建页展示一次，由用户自己抄写、复制或导出到安全位置（不再自动写入 Documents 明文文件）。日常指纹，不要让用户把恢复码发给你。
 2. 添加一条凭据（名称可与 `easyGet` 的 item 不同）。
 3. 设置 → 配对：Broker 填你的 `https://broker.example.com`；pairing token 让用户在**自己终端**从 Broker `.env` 里取，不要经聊天转发。
    - 设备分两种角色：用 pairing token 配对的（手机）是 **approver**，能批准、管设备；用配对码 `easyGet pair` 换来的（CLI 机器）是 **requester**，只能发起请求。CLI 机器不要用 pairing token 直连，配对码换令牌才是最小权限。

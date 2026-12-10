@@ -49,6 +49,9 @@ fun AppScreen(
     state: UiState,
     skipUnlockVisual: Boolean,
     onCreate: () -> Unit,
+    onCopyRecovery: (String) -> Unit,
+    onExportRecovery: () -> Unit,
+    onDismissLegacyRecoveryNotice: () -> Unit,
     onImportVault: () -> Unit,
     onUnlock: (String) -> Unit,
     onFingerprint: () -> Unit,
@@ -160,8 +163,17 @@ fun AppScreen(
                 .fillMaxSize()
                 .padding(bottom = if (tabbed) Dimens.navClearance else 0.dp),
         ) {
+            if (state.legacyRecoveryNoticePending && state.screen != Screen.Setup) {
+                LegacyRecoveryDeletedBanner(onDismiss = onDismissLegacyRecoveryNotice)
+            }
             when (state.screen) {
-                Screen.Setup -> SetupPane(state.recoveryPreview, onCreate, onImportVault)
+                Screen.Setup -> SetupPane(
+                    code = state.recoveryPreview,
+                    onCopyRecovery = onCopyRecovery,
+                    onExportRecovery = onExportRecovery,
+                    onCreate = onCreate,
+                    onImport = onImportVault,
+                )
                 Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
                 Screen.Vault -> VaultPane(state, vaultScroll, onOpenItem) { onStartEdit(null) }
                 Screen.Item -> {

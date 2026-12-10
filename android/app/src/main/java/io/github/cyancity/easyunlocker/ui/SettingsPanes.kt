@@ -138,7 +138,7 @@ fun SettingsPane(
                 SettingRow(label = "推送", value = "FCM", last = true)
             }
             Text(
-                "恢复码 Documents/easy-unlocker-recovery.txt",
+                "恢复码只在创建时展示一次，不以明文保存在设备上。",
                 color = Tokens.muted,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,

@@ -1,6 +1,6 @@
 package io.github.cyancity.easyunlocker.crypto
 
-import android.util.Base64
+import java.util.Base64
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.params.Argon2Parameters
 import org.bouncycastle.crypto.engines.AESEngine
@@ -65,6 +65,6 @@ object VaultCrypto {
         return out
     }
 
-    fun b64(raw: ByteArray): String = Base64.encodeToString(raw, Base64.NO_WRAP)
-    fun unb64(value: String): ByteArray = Base64.decode(value, Base64.NO_WRAP)
+    fun b64(raw: ByteArray): String = Base64.getEncoder().encodeToString(raw)
+    fun unb64(value: String): ByteArray = Base64.getDecoder().decode(value.trim())
 }

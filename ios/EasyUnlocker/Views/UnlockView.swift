@@ -1,9 +1,24 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+private struct RecoveryTextDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.plainText] }
+    var text: String
+    init(text: String) { self.text = text }
+    init(configuration: ReadConfiguration) throws {
+        text = String(data: configuration.file.regularFileContents ?? Data(), encoding: .utf8) ?? ""
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        .init(regularFileWithContents: Data(text.utf8))
+    }
+}
 
 /// 首次使用：展示恢复码，确认后建库。恢复码是保险库唯一钥匙——丢了就打不开。
 struct SetupView: View {
     @EnvironmentObject var state: AppState
     @State private var copied = false
+    @State private var exporting = false
+    @State private var exportDoc: RecoveryTextDocument? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,8 +43,17 @@ struct SetupView: View {
                             .foregroundStyle(Tokens.fg)
                             .textSelection(.enabled)
                     }
-                    FootNote(text: "保险库只能用恢复码解开。把它抄到别处收好——它也写进了 \(state.recoveryPath)，但那台手机丢了就两样都没了。", alignLeft: true)
-                    FootNote(text: "批准请求时用 \(state.biometryName) 确认本人；也可以在「设置 → 解锁密码」设一个密码兜底。", alignLeft: true)
+                    Button {
+                        exportDoc = RecoveryTextDocument(text: state.recoveryPreview + "\n")
+                        exporting = true
+                    } label: {
+                        Label("导出恢复码文件", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(TintedButtonStyle(size: 14, minHeight: 40))
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    FootNote(text: "保险库只能用恢复码解开，创建后不再显示，也不会自动写入外部文件。请先抄下、复制或自行导出到安全位置。", alignLeft: true)
+                    FootNote(text: "批准请求时用 \(state.biometryName) 确认本人；也可以在「设置 → 解锁密码」设一个密码兜底（落盘请求仍需 \(state.biometryName)）。", alignLeft: true)
                 }
             }
 
@@ -45,6 +69,11 @@ struct SetupView: View {
             .padding(.vertical, 14)
         }
         .background(Tokens.surface)
+        .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .plainText, defaultFilename: "easy-unlocker-recovery.txt") { result in
+            if case .success = result {
+                state.showToast("恢复码已导出，请妥善保管")
+            }
+        }
     }
 }
 

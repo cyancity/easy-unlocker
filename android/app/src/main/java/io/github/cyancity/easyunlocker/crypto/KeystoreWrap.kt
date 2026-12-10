@@ -11,10 +11,16 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-class KeystoreWrap(private val wrapFile: File) {
-    fun hasWrap(): Boolean = wrapFile.exists()
+interface VaultKeyWrap {
+    fun hasWrap(): Boolean
+    fun wrap(vaultKey: ByteArray)
+    fun unwrap(): ByteArray
+}
 
-    fun wrap(vaultKey: ByteArray) {
+class KeystoreWrap(private val wrapFile: File) : VaultKeyWrap {
+    override fun hasWrap(): Boolean = wrapFile.exists()
+
+    override fun wrap(vaultKey: ByteArray) {
         val key = secretKey()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -28,7 +34,7 @@ class KeystoreWrap(private val wrapFile: File) {
         )
     }
 
-    fun unwrap(): ByteArray {
+    override fun unwrap(): ByteArray {
         val obj = JSONObject(wrapFile.readText())
         val iv = VaultCrypto.unb64(obj.getString("iv"))
         val ct = VaultCrypto.unb64(obj.getString("ct"))

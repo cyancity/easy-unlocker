@@ -6,16 +6,26 @@ import io.github.cyancity.easyunlocker.crypto.KeystoreWrap
 import io.github.cyancity.easyunlocker.crypto.PasswordWrap
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.crypto.VaultFile
+import io.github.cyancity.easyunlocker.crypto.VaultKeyWrap
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
-class VaultRepository(private val context: Context) {
-    private val file get() = File(context.filesDir, "vault.eu1")
-    private val wrap = KeystoreWrap(File(context.filesDir, "vault.wrap"))
-    private val passwordWrap = PasswordWrap(File(context.filesDir, "password.wrap"))
-    private val recoveryInternal get() = File(context.filesDir, "recovery.txt")
+class VaultRepository internal constructor(
+    private val filesDir: File,
+    private val externalDocsDir: File?,
+    private val wrap: VaultKeyWrap,
+    private val passwordWrap: PasswordWrap,
+) {
+    constructor(context: Context) : this(
+        filesDir = context.filesDir,
+        externalDocsDir = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS),
+        wrap = KeystoreWrap(File(context.filesDir, "vault.wrap")),
+        passwordWrap = PasswordWrap(File(context.filesDir, "password.wrap")),
+    )
+
+    private val file get() = File(filesDir, "vault.eu1")
     // 主线程（UI）与 bg 线程都会读，加 volatile 保证可见性。
     @Volatile
     private var key: ByteArray? = null
@@ -25,12 +35,9 @@ class VaultRepository(private val context: Context) {
 
     fun exists(): Boolean = file.exists()
     fun canFingerprint(): Boolean = wrap.hasWrap()
-    fun recoveryFilePath(): String = publicRecoveryFile().absolutePath
 
-    fun publicRecoveryFile(): File {
-        val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir
-        return File(dir, "easy-unlocker-recovery.txt")
-    }
+    fun purgeLegacyRecoveryFiles(): RecoveryCleanupResult =
+        RecoveryStorage.purgeLegacyPlaintextFiles(filesDir, externalDocsDir)
 
     @Synchronized
     fun lock() {
@@ -50,14 +57,13 @@ class VaultRepository(private val context: Context) {
         persist(derived, salt, 3, 64 * 1024, fresh)
         key = derived
         cache = fresh
-        saveRecovery(recoveryCode)
+        purgeLegacyRecoveryFiles()
         passwordWrap.clear()
         runCatching { wrap.wrap(derived) }
     }
 
     fun unlock(recoveryCode: String) {
         openWithDerived(unlockFromRecovery(recoveryCode))
-        saveRecovery(recoveryCode)
         runCatching { wrap.wrap(key!!) }
     }
 
@@ -66,8 +72,7 @@ class VaultRepository(private val context: Context) {
             openWithDerived(wrap.unwrap())
             return
         }
-        val stored = readStoredRecovery() ?: error("还没有指纹封存，请用恢复码解锁一次")
-        unlock(stored)
+        error("还没有指纹封存，请用恢复码或解锁密码解锁一次")
     }
 
     fun hasPassword(): Boolean = passwordWrap.hasWrap()
@@ -135,16 +140,6 @@ class VaultRepository(private val context: Context) {
 
     /** 租户锚点（库 UUID）；锁着时拿不到，返回空串由 Broker 归 default 租户。 */
     fun vaultId(): String = cache?.vaultId ?: ""
-
-    private fun saveRecovery(code: String) {
-        recoveryInternal.writeText(code)
-        publicRecoveryFile().writeText(code + "\n")
-    }
-
-    private fun readStoredRecovery(): String? {
-        val candidates = listOf(recoveryInternal, publicRecoveryFile())
-        return candidates.firstOrNull { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
-    }
 
     @Synchronized
     fun items(): List<VaultItem> = cache?.items ?: emptyList()
