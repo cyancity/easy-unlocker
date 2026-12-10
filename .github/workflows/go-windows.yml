@@ -37,16 +37,34 @@ jobs:
             go.sum
             desktop/go.sum
 
-      - name: Test & Vet CLI (Windows)
+      - name: Test CLI (Windows)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           go test -v ./cli/...
-          go vet ./cli/...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Test, Vet & Build Desktop (Windows)
+      - name: Vet CLI (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go vet ./cli/...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Desktop (Windows)
         working-directory: desktop
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           go test -v ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Vet & Build Desktop (Windows)
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -tags desktop,production ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
