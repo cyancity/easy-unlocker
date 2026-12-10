@@ -422,11 +422,11 @@ final class EasyUnlockerTests: XCTestCase {
         XCTAssertTrue(recDecision.shouldAutoPromptBiometricSeal)
 
         // Password validation checks length, whitespace, and confirmation match.
-        XCTAssertNotNil(VaultAuthFlow.validatePassword("", ""))
-        XCTAssertNotNil(VaultAuthFlow.validatePassword("      ", "      "))
-        XCTAssertNotNil(VaultAuthFlow.validatePassword("12345", "12345"))
-        XCTAssertNotNil(VaultAuthFlow.validatePassword("123456", "123457"))
-        XCTAssertNil(VaultAuthFlow.validatePassword("123456", "123456"))
+        XCTAssertNotNil(VaultAuthFlow.validatePassword("", confirm: ""))
+        XCTAssertNotNil(VaultAuthFlow.validatePassword("      ", confirm: "      "))
+        XCTAssertNotNil(VaultAuthFlow.validatePassword("12345", confirm: "12345"))
+        XCTAssertNotNil(VaultAuthFlow.validatePassword("123456", confirm: "123457"))
+        XCTAssertNil(VaultAuthFlow.validatePassword("123456", confirm: "123456"))
     }
 
     @MainActor
