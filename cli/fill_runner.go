@@ -192,6 +192,10 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 	defer ClearBytes(stderr)
 
 	parsed, hasParsed := parseInjectorOutput(stdout)
+	if !hasParsed {
+		// Windows ego-browser routes cliLog/stdout to stderr; parse strictly via allow-listed JSON only.
+		parsed, hasParsed = parseInjectorOutput(stderr)
+	}
 	confirmedFilled := runErr == nil && hasParsed && parsed.Status == "filled" && bridge.ConsumedCount() == 1
 	confirmedSubmitted := confirmedFilled && parsed.Submitted
 	redactionWarning := opts.AllowNonPassword && bridge.ConsumedCount() > 0 && !confirmedSubmitted

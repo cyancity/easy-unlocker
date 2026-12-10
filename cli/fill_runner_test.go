@@ -239,6 +239,160 @@ func TestFillOutputRedaction(t *testing.T) {
 	})
 }
 
+func TestFillStderrFallbackParsingAndRedaction(t *testing.T) {
+	const sentinel = "STDERR_FALLBACK_SENTINEL_42"
+
+	t.Run("empty stdout with allow-listed filled JSON on stderr succeeds when bridge consumed", func(t *testing.T) {
+		var bridgeRef *FillBridge
+		res, err := Fill(context.Background(), FillOptions{
+			Item:           "win-item",
+			Purpose:        "login",
+			TTL:            60,
+			Origin:         "https://example.com",
+			Selector:       "#pass",
+			SubmitSelector: "#submit",
+			SpaceID:        "95",
+			BridgeTimeout:  2 * time.Second,
+			onBridge:       func(b *FillBridge) { bridgeRef = b },
+			CommandRunner: func(_ context.Context, _ string, args []string) ([]byte, []byte, error) {
+				scriptPath := extractScriptPathFromArgs(t, args)
+				cfgRaw, err := os.ReadFile(filepath.Join(filepath.Dir(scriptPath), "config.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var cfg fillInjectConfig
+				if err := json.Unmarshal(cfgRaw, &cfg); err != nil {
+					t.Fatal(err)
+				}
+				nonce, err := os.ReadFile(cfg.NonceFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = os.Remove(cfg.NonceFile)
+				req, err := http.NewRequest(http.MethodPost, cfg.BridgeURL, strings.NewReader(`{"observed_origin":"https://example.com","element_type":"password","match_count":1}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-EasyGet-Nonce", strings.TrimSpace(string(nonce)))
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("bridge consume status = %d", resp.StatusCode)
+				}
+				stderr := []byte("ego-browser startup noise " + sentinel + "\n" +
+					`{"status":"filled","origin":"https://example.com","selector":"#pass","submitted":true,"redaction_warning":false,"leak":"` + sentinel + `"}` + "\n" +
+					"trailing debug line " + sentinel + "\n")
+				return nil, stderr, nil
+			},
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err != nil {
+			t.Fatalf("Fill failed: %v (res=%+v)", err, res)
+		}
+		if bridgeRef == nil || bridgeRef.ConsumedCount() != 1 {
+			t.Fatalf("expected bridge consumed once, got %v", bridgeRef)
+		}
+		if res.Status != "filled" || !res.Submitted || res.RedactionWarning {
+			t.Fatalf("unexpected FillResult: %+v", res)
+		}
+		var outBuf bytes.Buffer
+		_ = WriteFillResult(&outBuf, res)
+		if strings.Contains(outBuf.String(), sentinel) {
+			t.Fatalf("stdout JSON leaked sentinel: %s", outBuf.String())
+		}
+	})
+
+	t.Run("empty stdout with allow-listed error codes on stderr propagates code and redacts sentinel", func(t *testing.T) {
+		codes := []string{
+			ErrCodeAmbiguousTarget,
+			ErrCodeNonPasswordTarget,
+			ErrCodeOriginMismatch,
+			ErrCodeSpaceUnavailable,
+		}
+		for _, wantCode := range codes {
+			t.Run(wantCode, func(t *testing.T) {
+				res, err := Fill(context.Background(), FillOptions{
+					Item:          "win-err-item",
+					Purpose:       "login",
+					TTL:           60,
+					Origin:        "https://example.com",
+					Selector:      "#pass",
+					SpaceID:       "95",
+					BridgeTimeout: 2 * time.Second,
+					CommandRunner: func(_ context.Context, _ string, _ []string) ([]byte, []byte, error) {
+						stderr := []byte("trace " + sentinel + "\n" +
+							`{"status":"error","error_code":"` + wantCode + `","extra":"` + sentinel + `"}` + "\n")
+						return nil, stderr, errors.New("exit status 1: " + sentinel)
+					},
+				}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+					return []byte(sentinel), nil
+				})
+				if err == nil {
+					t.Fatalf("expected error for %s", wantCode)
+				}
+				if res.Status != "error" || res.ErrorCode != wantCode {
+					t.Fatalf("got status=%q error_code=%q, want error / %q", res.Status, res.ErrorCode, wantCode)
+				}
+				var outBuf bytes.Buffer
+				_ = WriteFillResult(&outBuf, res)
+				if strings.Contains(outBuf.String(), sentinel) || strings.Contains(err.Error(), sentinel) {
+					t.Fatalf("output leaked sentinel: stdout=%q err=%q", outBuf.String(), err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("stderr filled without consuming bridge is still rejected", func(t *testing.T) {
+		res, err := Fill(context.Background(), FillOptions{
+			Item:          "win-unconsumed",
+			Purpose:       "login",
+			TTL:           60,
+			Origin:        "https://example.com",
+			Selector:      "#pass",
+			SpaceID:       "95",
+			BridgeTimeout: 2 * time.Second,
+			CommandRunner: func(_ context.Context, _ string, _ []string) ([]byte, []byte, error) {
+				return nil, []byte(`{"status":"filled","submitted":true,"redaction_warning":false}` + "\n"), nil
+			},
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil || res.Status != "error" || res.ErrorCode != ErrCodeFillFailed {
+			t.Fatalf("unconsumed bridge must not succeed via stderr filled JSON: err=%v res=%+v", err, res)
+		}
+	})
+
+	t.Run("stderr non-allowlisted error code is replaced by ERR_FILL_FAILED without leaking", func(t *testing.T) {
+		res, err := Fill(context.Background(), FillOptions{
+			Item:          "win-badcode",
+			Purpose:       "login",
+			TTL:           60,
+			Origin:        "https://example.com",
+			Selector:      "#pass",
+			SpaceID:       "95",
+			BridgeTimeout: 2 * time.Second,
+			CommandRunner: func(_ context.Context, _ string, _ []string) ([]byte, []byte, error) {
+				return nil, []byte(`{"status":"error","error_code":"ERR_` + sentinel + `"}` + "\n"), errors.New("exit 1")
+			},
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil || res.ErrorCode != ErrCodeFillFailed {
+			t.Fatalf("expected ERR_FILL_FAILED, got err=%v res=%+v", err, res)
+		}
+		var outBuf bytes.Buffer
+		_ = WriteFillResult(&outBuf, res)
+		if strings.Contains(outBuf.String(), sentinel) || strings.Contains(err.Error(), sentinel) {
+			t.Fatalf("non-allowlisted error_code leaked sentinel")
+		}
+	})
+}
+
 type nodeIntegrationState struct {
 	FillCalls       int      `json:"fill_calls"`
 	ClickCalls      int      `json:"click_calls"`

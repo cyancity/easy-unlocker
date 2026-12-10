@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -69,17 +70,20 @@ func TestFillEgoLiteE2E(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 
-	// Create a unique agent-owned task space and an initial managed page via taskSpace().newPage(),
-	// avoiding reuse of historical spaces (which may be user-owned) and ensuring p1 exists.
+	// Create a unique agent-owned task space directly via taskSpace(uniqueName), which auto-creates p1
+	// without leaving an unmanaged extra tab open at finish time.
 	spaceName := fmt.Sprintf("easyget-fill-e2e-%d-%d", os.Getpid(), time.Now().UnixNano())
 	setupOut := runEgoJS(fmt.Sprintf(`
-const meta = await useOrCreateTaskSpace(%q);
-const spaceId = String(meta?.id ?? meta ?? "");
+const name = %q;
+const task = await taskSpace(name);
+let spaceId = String(task?.id ?? task?.spaceId ?? "");
+if (!spaceId && typeof listTaskSpaces === "function") {
+  const spaces = await listTaskSpaces();
+  const match = Array.isArray(spaces) && spaces.find((s) => s?.name === name || s?.title === name);
+  if (match?.id !== undefined) spaceId = String(match.id);
+}
 if (!spaceId) throw new Error("empty task space id");
-const task = await taskSpace(spaceId);
-const page = await task.newPage();
-const label = String(page?.label || "p1");
-cliLog(JSON.stringify({ id: spaceId, page_label: label }));
+cliLog(JSON.stringify({ id: spaceId, page_label: "p1" }));
 `, spaceName))
 	var setupInfo struct {
 		ID        string `json:"id"`
@@ -126,7 +130,15 @@ if (typeof task.finish === "function") {
 		return runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = await task.page(%q); cliLog(await page.evaluate(() => document.body.innerText));`, spaceID, pageLabel))
 	}
 
-	runFillApproved := func(extraArgs ...string) (string, error) {
+	parseSafeResult := func(stdout string) (cli.FillResult, bool) {
+		var res cli.FillResult
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res); err != nil {
+			return cli.FillResult{}, false
+		}
+		return res, true
+	}
+
+	runFillApproved := func(extraArgs ...string) (string, cli.FillResult, error) {
 		t.Helper()
 		args := []string{
 			"fill", "demo-pass",
@@ -143,15 +155,20 @@ if (typeof task.finish === "function") {
 		args = append(args, extraArgs...)
 
 		type cmdRes struct {
-			out string
-			err error
+			stdout string
+			stderr string
+			err    error
 		}
 		done := make(chan cmdRes, 1)
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			out, err := exec.CommandContext(ctx, binary, args...).CombinedOutput()
-			done <- cmdRes{out: string(out), err: err}
+			cmd := exec.CommandContext(ctx, binary, args...)
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			err := cmd.Run()
+			done <- cmdRes{stdout: outBuf.String(), stderr: errBuf.String(), err: err}
 		}()
 
 		select {
@@ -160,30 +177,30 @@ if (typeof task.finish === "function") {
 			approveWith(t, brokerSrv.URL, view.RequestID, n.ApproveSig,
 				sealAsPhone(t, view.SealPublicKey, view.RequestID, fillE2ESentinelPassword))
 		case early := <-done:
-			t.Fatalf("CLI exited before requesting approval: %v\n%s", early.err, early.out)
+			t.Fatalf("CLI exited before requesting approval: %v\nstdout=%s\nstderr=%s", early.err, early.stdout, early.stderr)
 		case <-time.After(10 * time.Second):
 			t.Fatal("CLI did not send broker request")
 		}
 
 		res := <-done
-		if strings.Contains(res.out, fillE2ESentinelPassword) {
-			t.Fatalf("CLI output leaked sentinel password: %s", res.out)
+		if strings.Contains(res.stdout, fillE2ESentinelPassword) || strings.Contains(res.stderr, fillE2ESentinelPassword) {
+			t.Fatalf("CLI output leaked sentinel password")
 		}
-		return res.out, res.err
+		parsed, ok := parseSafeResult(res.stdout)
+		if !ok {
+			t.Logf("diag: fill stdout not valid FillResult JSON (err=%v)", res.err)
+		}
+		return res.stdout, parsed, res.err
 	}
 
 	t.Run("E1_normal_fill_and_submit", func(t *testing.T) {
 		gotoPage(fixture.URL + "/login")
-		out, err := runFillApproved("--origin", fixture.URL, "--selector", "#pass", "--submit", "#submit")
+		out, res, err := runFillApproved("--origin", fixture.URL, "--selector", "#pass", "--submit", "#submit")
 		if err != nil {
-			t.Fatalf("E1 failed: %v\n%s", err, out)
-		}
-		var res cli.FillResult
-		if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &res); err != nil {
-			t.Fatalf("E1 stdout not JSON: %v (%s)", err, out)
+			t.Fatalf("E1 failed (error_code=%q): %v\n%s", res.ErrorCode, err, out)
 		}
 		if res.Status != "filled" || !res.Submitted || res.RedactionWarning {
-			t.Fatalf("E1 unexpected result: %+v", res)
+			t.Fatalf("E1 unexpected result (error_code=%q): %+v", res.ErrorCode, res)
 		}
 		time.Sleep(300 * time.Millisecond)
 		if text := pageText(); !strings.Contains(text, "LOGIN_OK") {
@@ -193,12 +210,12 @@ if (typeof task.finish === "function") {
 
 	t.Run("E2_ambiguous_selector_rejected", func(t *testing.T) {
 		gotoPage(fixture.URL + "/ambiguous")
-		out, err := runFillApproved("--origin", fixture.URL, "--selector", `input[type="password"]`)
+		out, res, err := runFillApproved("--origin", fixture.URL, "--selector", `input[type="password"]`)
 		if err == nil {
 			t.Fatalf("E2 expected non-zero exit, got output: %s", out)
 		}
-		if !strings.Contains(out, cli.ErrCodeAmbiguousTarget) {
-			t.Fatalf("E2 expected %s, got: %s", cli.ErrCodeAmbiguousTarget, out)
+		if res.ErrorCode != cli.ErrCodeAmbiguousTarget {
+			t.Fatalf("E2 error_code = %q, want %q (raw=%s)", res.ErrorCode, cli.ErrCodeAmbiguousTarget, out)
 		}
 		vals := runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = await task.page(%q); cliLog(await page.evaluate(() => [document.querySelector('#pass1')?.value||'', document.querySelector('#pass2')?.value||''].join(',')));`, spaceID, pageLabel))
 		if vals != "," {
@@ -210,12 +227,12 @@ if (typeof task.finish === "function") {
 		// Navigate to /redirect (which redirects after 250ms) and invoke fill immediately
 		// so the redirect races with preflight/consume rather than completing beforehand.
 		gotoPage(fixture.URL + "/redirect")
-		out, err := runFillApproved("--origin", fixture.URL, "--selector", "#pass")
+		out, res, err := runFillApproved("--origin", fixture.URL, "--selector", "#pass")
 		if err == nil {
 			t.Fatalf("E3 expected non-zero exit, got output: %s", out)
 		}
-		if !strings.Contains(out, cli.ErrCodeOriginMismatch) {
-			t.Fatalf("E3 expected %s, got: %s", cli.ErrCodeOriginMismatch, out)
+		if res.ErrorCode != cli.ErrCodeOriginMismatch {
+			t.Fatalf("E3 error_code = %q, want %q (raw=%s)", res.ErrorCode, cli.ErrCodeOriginMismatch, out)
 		}
 		time.Sleep(350 * time.Millisecond)
 		val := runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = await task.page(%q); cliLog(await page.evaluate(() => document.querySelector('#pass')?.value || ''));`, spaceID, pageLabel))
@@ -226,24 +243,20 @@ if (typeof task.finish === "function") {
 
 	t.Run("E4_non_password_guard_and_redaction_warning", func(t *testing.T) {
 		gotoPage(fixture.URL + "/text-token")
-		out, err := runFillApproved("--origin", fixture.URL, "--selector", "#token")
+		out, res, err := runFillApproved("--origin", fixture.URL, "--selector", "#token")
 		if err == nil {
 			t.Fatalf("E4 without --allow-non-password should fail: %s", out)
 		}
-		if !strings.Contains(out, cli.ErrCodeNonPasswordTarget) {
-			t.Fatalf("E4 expected %s, got: %s", cli.ErrCodeNonPasswordTarget, out)
+		if res.ErrorCode != cli.ErrCodeNonPasswordTarget {
+			t.Fatalf("E4 error_code = %q, want %q (raw=%s)", res.ErrorCode, cli.ErrCodeNonPasswordTarget, out)
 		}
 
-		out2, err2 := runFillApproved("--origin", fixture.URL, "--selector", "#token", "--allow-non-password")
+		out2, res2, err2 := runFillApproved("--origin", fixture.URL, "--selector", "#token", "--allow-non-password")
 		if err2 != nil {
-			t.Fatalf("E4 with --allow-non-password failed: %v\n%s", err2, out2)
+			t.Fatalf("E4 with --allow-non-password failed (error_code=%q): %v\n%s", res2.ErrorCode, err2, out2)
 		}
-		var res cli.FillResult
-		if err := json.Unmarshal([]byte(strings.TrimSpace(out2)), &res); err != nil {
-			t.Fatalf("E4 stdout not JSON: %v (%s)", err, out2)
-		}
-		if res.Status != "filled" || !res.RedactionWarning {
-			t.Fatalf("E4 expected redaction_warning=true, got %+v", res)
+		if res2.Status != "filled" || !res2.RedactionWarning {
+			t.Fatalf("E4 expected redaction_warning=true (error_code=%q), got %+v", res2.ErrorCode, res2)
 		}
 	})
 }
