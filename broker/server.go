@@ -41,9 +41,9 @@ type ServerConfig struct {
 	DeviceFile    string
 	FCM           *FCMClient
 	// Version 是构建时注入的 release tag（vYYYY.MM.DD[-n]），/v1/version 报给 CLI 做更新提示。
-	Version       string
+	Version string
 	// VaultFile 是 vault 同步密文的持久化文件；空则只驻留内存。
-	VaultFile     string
+	VaultFile string
 }
 
 type Server struct {
@@ -160,17 +160,17 @@ const (
 )
 
 type PendingView struct {
-	RequestID     string    `json:"request_id"`
-	Item          string    `json:"item"`
-	Mode          string    `json:"mode"`
-	Purpose       string    `json:"purpose"`
-	TTL           int       `json:"ttl"`
-	Target        string    `json:"target,omitempty"`
-	Requester     string    `json:"requester,omitempty"`
-	Delivery      string    `json:"delivery,omitempty"`
+	RequestID string `json:"request_id"`
+	Item      string `json:"item"`
+	Mode      string `json:"mode"`
+	Purpose   string `json:"purpose"`
+	TTL       int    `json:"ttl"`
+	Target    string `json:"target,omitempty"`
+	Requester string `json:"requester,omitempty"`
+	Delivery  string `json:"delivery,omitempty"`
 	// Field 是请求方要的栏（password / note）。空串 = 请求方没指定，批准端自己定。
-	Field        string    `json:"field,omitempty"`
-	Received     time.Time `json:"received_at"`
+	Field         string    `json:"field,omitempty"`
+	Received      time.Time `json:"received_at"`
 	Expires       time.Time `json:"expires_at"`
 	State         string    `json:"state"`
 	SealPublicKey string    `json:"seal_public_key,omitempty"`
@@ -181,7 +181,7 @@ type PendingView struct {
 	Items      []protocol.BundleItem `json:"items,omitempty"`
 	LeaseTTL   int                   `json:"lease_ttl,omitempty"`
 	DeviceID   string                `json:"device_id,omitempty"`
-	DeviceName string `json:"device_name,omitempty"`
+	DeviceName string                `json:"device_name,omitempty"`
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
@@ -358,7 +358,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	approveSig := s.decisionSignature(id, "approve")
 	// 批量请求禁用通知栏直达批准：必须打开 App 看完完整清单再生物识别。
-	if request.Item == protocol.ReservedBundleItem {
+	if protocol.IsBundleItemName(request.Item) {
 		approveSig = ""
 	}
 	pending := &pendingRequest{
@@ -567,7 +567,7 @@ func (s *Server) claimDecision(id, decision, signature, authorization, payload s
 		expected = pending.deny
 	}
 	sigOK := expected != "" && signature != "" && hmac.Equal([]byte(expected), []byte(signature))
-	if decision == "approve" && pending.request.Item == protocol.ReservedBundleItem {
+	if decision == "approve" && protocol.IsBundleItemName(pending.request.Item) {
 		sigOK = false
 	}
 	// 设备令牌决定只能批自己租户的请求；FCM sig 本来就绑定单个 request_id，

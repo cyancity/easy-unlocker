@@ -80,9 +80,9 @@ function roleOf(device: DeviceRecord): "approver" | "requester" {
 
 const DEFAULT_TENANT = "default";
 
-/** 老记录没有 tenant 字段：归入 default 租户，零迁移（对齐 Go 的 deviceRecord.tenant()）。 */
+/** 老记录没有 tenant 字段（或空串）：归入 default 租户，零迁移（对齐 Go 的 deviceRecord.tenant()）。 */
 function tenantOf(device: DeviceRecord): string {
-  return device.tenant ?? DEFAULT_TENANT;
+  return device.tenant || DEFAULT_TENANT;
 }
 
 /** 一次性配对码：换一次设备令牌就作废；tenant 绑生成它的 approver 所在租户；

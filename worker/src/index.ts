@@ -2,7 +2,7 @@ import { BrokerState } from "./brokerState";
 import type { Outcome, PendingRecord } from "./brokerState";
 import type { Env } from "./env";
 import { sendFcm } from "./fcm";
-import { normalizeBundleItems, RESERVED_BUNDLE_ITEM, validateRequest } from "./protocol";
+import { isBundleItemName, normalizeBundleItems, validateRequest } from "./protocol";
 import { bearer, bearerToken, decisionSignature } from "./sign";
 
 export { BrokerState };
@@ -137,9 +137,9 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
   const id = crypto.randomUUID().replace(/-/g, "");
   const ttl = body.ttl as number;
   const receivedAt = Date.now();
-  const itemName = String(body.item).trim();
+  const itemName = String(body.item);
   const approveSig =
-    itemName === RESERVED_BUNDLE_ITEM
+    isBundleItemName(itemName)
       ? ""
       : await decisionSignature(env.EASY_UNLOCKER_DECISION_KEY, id, "approve");
   const record = {
