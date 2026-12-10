@@ -1,10 +1,21 @@
 import CryptoKit
 import Foundation
 
+struct LegacyRecoveryStatus {
+    let paths: [String]
+    var hasLegacyFiles: Bool { !paths.isEmpty }
+}
+
+struct LegacyRecoveryCleanupResult {
+    let removedAny: Bool
+    let failedPaths: [String]
+}
+
 /// 保险库：vault.eu1（argon2id + AES-256-GCM）+ Keychain Face ID 封存 + 解锁密码包裹。
 /// 文件形状与安卓 VaultRepository 一致，备份文件理论上跨平台通用。
 final class VaultRepository {
     private let dir: URL
+    private let publicDocsDir: URL
     private let file: URL
     private let wrap = KeychainWrap()
     private let passwordWrapFile: URL
@@ -14,43 +25,88 @@ final class VaultRepository {
     private var key: Data?
     private var cache: VaultPlaintext?
 
-    init() {
+    convenience init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("easy-unlocker", isDirectory: true)
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        self.init(baseDir: dir, publicDocsDir: docs)
+    }
+
+    init(baseDir: URL, publicDocsDir: URL) {
+        var dir = baseDir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
         self.dir = dir
+        self.publicDocsDir = publicDocsDir
         file = dir.appendingPathComponent("vault.eu1")
         passwordWrapFile = dir.appendingPathComponent("password.wrap")
         recoveryInternal = dir.appendingPathComponent("recovery.txt")
     }
 
-    /// 旧版外部 Documents 下的明文恢复码文件；升级后首次启动会清理它，不再写入。
+    /// 旧版外部 Documents 下的明文恢复码文件；不再写入，仅用于两阶段迁移检测与用户确认后删除。
     private func publicRecoveryFile() -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return docs.appendingPathComponent("easy-unlocker-recovery.txt")
+        publicDocsDir.appendingPathComponent("easy-unlocker-recovery.txt")
     }
 
     func exists() -> Bool { FileManager.default.fileExists(atPath: file.path) }
     func canFingerprint() -> Bool { wrap.hasWrap() }
     func isUnlocked() -> Bool { key != nil }
 
-    /// 清理旧版本遗留的外部 Documents 与内部明文恢复码文件；删除了任意一个返回 true。
-    @discardableResult
-    func purgeLegacyRecoveryFiles() -> Bool {
-        var removedAny = false
+    /// 仅检测旧版本遗留的外部 Documents 与内部明文恢复码文件，绝不在启动时自动删除。
+    func inspectLegacyRecoveryFiles() -> LegacyRecoveryStatus {
         let fm = FileManager.default
+        var found: [String] = []
+        var seen = Set<String>()
         for url in [publicRecoveryFile(), recoveryInternal] {
-            guard fm.fileExists(atPath: url.path) else { continue }
-            if let attrs = try? fm.attributesOfItem(atPath: url.path),
-               let size = (attrs[.size] as? NSNumber)?.intValue {
-                let wipeLen = min(max(size, 64), 1024 * 1024)
-                try? Data(count: wipeLen).write(to: url, options: .atomic)
-            }
-            if (try? fm.removeItem(at: url)) != nil || !fm.fileExists(atPath: url.path) {
-                removedAny = true
+            let path = url.standardizedFileURL.path
+            guard seen.insert(path).inserted, fm.fileExists(atPath: path) else { continue }
+            found.append(path)
+        }
+        return LegacyRecoveryStatus(paths: found)
+    }
+
+    /// 仅在用户解锁或本机认证后打开迁移面板时读取旧明文恢复码，供查看/复制/导出。
+    func readLegacyRecoveryCode() -> String? {
+        for path in inspectLegacyRecoveryFiles().paths {
+            let url = URL(fileURLWithPath: path)
+            if let text = try? String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                return text
             }
         }
-        return removedAny
+        return nil
+    }
+
+    /// 用户显式确认已留存恢复码后，原地写零覆写并删除旧版明文恢复码文件。
+    func deleteLegacyRecoveryFiles() -> LegacyRecoveryCleanupResult {
+        var removedAny = false
+        var failedPaths: [String] = []
+        let fm = FileManager.default
+        for path in inspectLegacyRecoveryFiles().paths {
+            let url = URL(fileURLWithPath: path)
+            if let attrs = try? fm.attributesOfItem(atPath: path),
+               let size = (attrs[.size] as? NSNumber)?.intValue,
+               let handle = try? FileHandle(forWritingTo: url) {
+                let wipeLen = min(max(size, 64), 1024 * 1024)
+                try? handle.seek(toOffset: 0)
+                try? handle.write(contentsOf: Data(count: wipeLen))
+                try? handle.synchronize()
+                try? handle.close()
+            }
+            do {
+                try fm.removeItem(at: url)
+                removedAny = true
+            } catch {
+                if fm.fileExists(atPath: path) {
+                    failedPaths.append(path)
+                } else {
+                    removedAny = true
+                }
+            }
+        }
+        return LegacyRecoveryCleanupResult(removedAny: removedAny, failedPaths: failedPaths)
     }
 
     func lock() {
@@ -71,7 +127,6 @@ final class VaultRepository {
         try persist(derived: derived, salt: salt, ops: 3, memKiB: 64 * 1024, vault: fresh)
         key = derived
         cache = fresh
-        _ = purgeLegacyRecoveryFiles()
         clearPassword()
         wrap.wrap(derived)
     }

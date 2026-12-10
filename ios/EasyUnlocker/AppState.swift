@@ -19,7 +19,10 @@ final class AppState: ObservableObject {
     @Published var recoveryPreview = ""
     @Published var canFingerprint = false
     @Published var hasPassword = false
-    @Published var legacyRecoveryNoticePending = false
+    @Published var legacyRecoveryFiles: [String] = []
+    @Published var legacyRecoveryDeleteFailedPaths: [String] = []
+    @Published var legacyRecoverySheetPresented = false
+    @Published var legacyRecoveryCodeRevealed = ""
 
     // MARK: 数据
     @Published var items: [VaultItem] = []
@@ -71,9 +74,6 @@ final class AppState: ObservableObject {
     }
 
     func reload() {
-        if repo.purgeLegacyRecoveryFiles() {
-            prefs.legacyRecoveryNoticePending = true
-        }
         vaultExists = repo.exists()
         recoveryPreview = vaultExists ? "" : VaultCrypto.newRecoveryCode()
         pairings = pairingStore.load()
@@ -83,7 +83,7 @@ final class AppState: ObservableObject {
         activePairingId = prefs.activePairingId
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
         hasPassword = repo.hasPassword()
-        legacyRecoveryNoticePending = prefs.legacyRecoveryNoticePending
+        legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().paths
         haptics = prefs.haptics
         sound = prefs.sound
         // UI 测试里禁用结果页自动关闭——3s 后 dismissResult 会把 tab 拉回条目页顶掉断言
@@ -169,11 +169,61 @@ final class AppState: ObservableObject {
         message = pending.isEmpty ? "" : "有请求待批准"
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
         hasPassword = repo.hasPassword()
+        legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().paths
+        legacyRecoverySheetPresented = false
+        legacyRecoveryCodeRevealed = ""
     }
 
-    func dismissLegacyRecoveryNotice() {
-        prefs.legacyRecoveryNoticePending = false
-        legacyRecoveryNoticePending = false
+    func openLegacyRecoveryMigration() {
+        let present = { [weak self] in
+            guard let self else { return }
+            let status = self.repo.inspectLegacyRecoveryFiles()
+            self.legacyRecoveryFiles = status.paths
+            guard status.hasLegacyFiles else {
+                self.legacyRecoveryDeleteFailedPaths = []
+                self.legacyRecoverySheetPresented = false
+                self.legacyRecoveryCodeRevealed = ""
+                self.showToast("未发现旧版明文恢复码文件")
+                return
+            }
+            self.legacyRecoveryCodeRevealed = self.repo.readLegacyRecoveryCode() ?? ""
+            self.legacyRecoverySheetPresented = true
+        }
+        if unlocked || Self.uiTesting {
+            present()
+            return
+        }
+        let ctx = LAContext()
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+            present()
+            return
+        }
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "验证本人以查看旧恢复码") { ok, _ in
+            Task { @MainActor in
+                if ok { present() }
+            }
+        }
+    }
+
+    func closeLegacyRecoveryMigration() {
+        legacyRecoverySheetPresented = false
+        legacyRecoveryCodeRevealed = ""
+    }
+
+    func confirmDeleteLegacyRecoveryFiles() {
+        let result = repo.deleteLegacyRecoveryFiles()
+        let remaining = repo.inspectLegacyRecoveryFiles().paths
+        let failed = Array(Set(result.failedPaths + remaining)).sorted()
+        legacyRecoveryFiles = remaining
+        legacyRecoveryDeleteFailedPaths = failed
+        if failed.isEmpty {
+            legacyRecoverySheetPresented = false
+            legacyRecoveryCodeRevealed = ""
+            showToast("旧版明文恢复码文件已清零删除")
+        } else {
+            showToast("部分旧恢复码文件删除失败，请按提示路径手动删除")
+        }
     }
 
     private func openVault() {
@@ -181,6 +231,7 @@ final class AppState: ObservableObject {
         vaultExists = true
         unlocked = true
         recoveryPreview = ""
+        legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().paths
         items = repo.items()
         message = ""
         canFingerprint = !Self.uiTesting && repo.canFingerprint()

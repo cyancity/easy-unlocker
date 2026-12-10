@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// .ttl-ring — SVG 环形倒计时：<30s 整环变红，归零由调用方处理。
 struct TtlRing: View {
@@ -128,7 +129,7 @@ struct RequestCard<Content: View>: View {
     }
 }
 
-/// .copybtn — 复制按钮，成功后短暂变绿；剪贴板 30 秒后自动清空。
+/// .copybtn — 复制按钮，成功后短暂变绿；仅本机剪贴板且 30 秒后由系统自动过期清除。
 struct CopyButton: View {
     let text: String
     @Binding var copied: Bool
@@ -136,21 +137,19 @@ struct CopyButton: View {
 
     var body: some View {
         Button {
-            UIPasteboard.general.string = text
+            UIPasteboard.general.setItems(
+                [[UTType.plainText.identifier: text]],
+                options: [
+                    .localOnly: true,
+                    .expirationDate: Date().addingTimeInterval(30),
+                ]
+            )
             copied = true
             gen += 1
             let g = gen
             Task {
                 try? await Task.sleep(nanoseconds: 1_600_000_000)
                 if gen == g { await MainActor.run { copied = false } }
-            }
-            // 30 秒后清空剪贴板（与安卓一致）
-            let pasteGen = gen
-            Task {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-                if pasteGen == gen {
-                    await MainActor.run { UIPasteboard.general.string = "" }
-                }
             }
         } label: {
             HStack(spacing: 4) {

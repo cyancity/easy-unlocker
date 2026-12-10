@@ -51,7 +51,9 @@ fun AppScreen(
     onCreate: () -> Unit,
     onCopyRecovery: (String) -> Unit,
     onExportRecovery: () -> Unit,
-    onDismissLegacyRecoveryNotice: () -> Unit,
+    onOpenLegacyRecovery: () -> Unit,
+    onCloseLegacyRecovery: () -> Unit,
+    onConfirmDeleteLegacyRecovery: () -> Unit,
     onImportVault: () -> Unit,
     onUnlock: (String) -> Unit,
     onFingerprint: () -> Unit,
@@ -123,8 +125,9 @@ fun AppScreen(
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
 
-    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || sheet != Sheet.None) {
+    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || sheet != Sheet.None || state.legacyRecoverySheetOpen) {
         when {
+            state.legacyRecoverySheetOpen -> onCloseLegacyRecovery()
             sheet != Sheet.None -> sheet = Sheet.None
             state.screen == Screen.Import -> onCancelImport()
             state.screen == Screen.Devices -> onGo(Screen.Settings)
@@ -144,11 +147,11 @@ fun AppScreen(
             onToastShown()
         }
     }
-    // 新建条目弹层开着时持住库锁：切去密码管理器复制密钥是主路径，回来表单要原样。
-    val pendingAddOpen = sheet is Sheet.PendingAdd
-    DisposableEffect(pendingAddOpen) {
-        if (pendingAddOpen) onHoldVault()
-        onDispose { if (pendingAddOpen) onReleaseVault() }
+    // 新建条目弹层或旧恢复码迁移弹层开着时持住库锁：切去密码管理器复制/保存回来表单还在。
+    val holdVaultSheetOpen = sheet is Sheet.PendingAdd || state.legacyRecoverySheetOpen
+    DisposableEffect(holdVaultSheetOpen) {
+        if (holdVaultSheetOpen) onHoldVault()
+        onDispose { if (holdVaultSheetOpen) onReleaseVault() }
     }
     LaunchedEffect(state.screen, state.autoCloseSeconds) {
         if (state.screen == Screen.Approved && state.autoCloseSeconds > 0) {
@@ -163,8 +166,12 @@ fun AppScreen(
                 .fillMaxSize()
                 .padding(bottom = if (tabbed) Dimens.navClearance else 0.dp),
         ) {
-            if (state.legacyRecoveryNoticePending && state.screen != Screen.Setup) {
-                LegacyRecoveryDeletedBanner(onDismiss = onDismissLegacyRecoveryNotice)
+            if ((state.legacyRecoveryFiles.isNotEmpty() || state.legacyRecoveryDeleteFailedPaths.isNotEmpty()) && state.screen != Screen.Setup) {
+                LegacyRecoveryNoticeBanner(
+                    paths = state.legacyRecoveryFiles,
+                    failedPaths = state.legacyRecoveryDeleteFailedPaths,
+                    onManage = onOpenLegacyRecovery,
+                )
             }
             when (state.screen) {
                 Screen.Setup -> SetupPane(
@@ -419,6 +426,21 @@ fun AppScreen(
                         )
                         Sheet.None -> {}
                     }
+                }
+            }
+        }
+        if (state.legacyRecoverySheetOpen) {
+            Box(Modifier.fillMaxSize()) {
+                SheetScrim(onDismiss = onCloseLegacyRecovery) {
+                    LegacyRecoveryMigrationSheet(
+                        code = state.legacyRecoveryCodeRevealed,
+                        paths = state.legacyRecoveryFiles,
+                        failedPaths = state.legacyRecoveryDeleteFailedPaths,
+                        onCopy = onCopyRecovery,
+                        onExport = onExportRecovery,
+                        onDelete = onConfirmDeleteLegacyRecovery,
+                        onClose = onCloseLegacyRecovery,
+                    )
                 }
             }
         }

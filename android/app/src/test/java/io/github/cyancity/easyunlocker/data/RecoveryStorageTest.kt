@@ -5,6 +5,7 @@ import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.crypto.VaultKeyWrap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -26,7 +27,25 @@ class RecoveryStorageTest {
     }
 
     @Test
-    fun purgeDeletesLegacyExternalAndInternalPlaintextRecoveryFiles() {
+    fun inspectDetectsLegacyFilesWithoutDeletingThem() {
+        val internalDir = tmp.newFolder("inspect-files")
+        val externalDocs = tmp.newFolder("inspect-docs")
+        val sampleCode = "aaaa-bbbb-cccc-dddd-eeee-ffff-0000-1111"
+        val extFile = File(externalDocs, RecoveryStorage.EXTERNAL_FILENAME).apply { writeText("$sampleCode\n") }
+        val intFile = File(internalDir, RecoveryStorage.LEGACY_INTERNAL_FILENAME).apply { writeText(sampleCode) }
+
+        val status = RecoveryStorage.inspectLegacyPlaintextFiles(internalDir, externalDocs)
+
+        assertTrue(status.hasLegacyFiles)
+        assertEquals(1, status.externalFiles.size)
+        assertEquals(1, status.internalFiles.size)
+        assertTrue(extFile.exists())
+        assertTrue(intFile.exists())
+        assertEquals(sampleCode, RecoveryStorage.readLegacyPlaintextRecovery(internalDir, externalDocs))
+    }
+
+    @Test
+    fun explicitPurgeDeletesLegacyExternalAndInternalPlaintextRecoveryFiles() {
         val internalDir = tmp.newFolder("files")
         val externalDocs = tmp.newFolder("external-docs")
         val extFile = File(externalDocs, RecoveryStorage.EXTERNAL_FILENAME).apply { writeText("aaaa-bbbb-cccc-dddd-eeee-ffff-0000-1111\n") }
@@ -40,8 +59,9 @@ class RecoveryStorageTest {
         assertTrue(result.failedPaths.isEmpty())
         assertFalse(extFile.exists())
         assertFalse(intFile.exists())
+        assertFalse(RecoveryStorage.inspectLegacyPlaintextFiles(internalDir, externalDocs).hasLegacyFiles)
+        assertNull(RecoveryStorage.readLegacyPlaintextRecovery(internalDir, externalDocs))
 
-        // Second launch is a no-op and does not re-trigger the upgrade notice.
         val second = RecoveryStorage.purgeLegacyPlaintextFiles(internalDir, externalDocs)
         assertFalse(second.removedAny)
         assertFalse(second.removedExternal)
@@ -62,16 +82,12 @@ class RecoveryStorageTest {
     }
 
     @Test
-    fun cleanInstallDoesNotReportRemovedLegacyFiles() {
+    fun cleanInstallReportsNoLegacyFiles() {
         val internalDir = tmp.newFolder("clean-files")
         val externalDocs = tmp.newFolder("clean-docs")
 
-        val result = RecoveryStorage.purgeLegacyPlaintextFiles(internalDir, externalDocs)
-
-        assertFalse(result.removedAny)
-        assertFalse(result.removedExternal)
-        assertFalse(result.removedInternal)
-        assertTrue(result.failedPaths.isEmpty())
+        assertFalse(RecoveryStorage.inspectLegacyPlaintextFiles(internalDir, externalDocs).hasLegacyFiles)
+        assertNull(RecoveryStorage.readLegacyPlaintextRecovery(internalDir, externalDocs))
     }
 
     @Test
@@ -101,7 +117,7 @@ class RecoveryStorageTest {
     }
 
     @Test
-    fun fingerprintUnlockDoesNotFallbackToPlaintextRecoveryFiles() {
+    fun fingerprintUnlockDoesNotFallbackToPlaintextRecoveryFilesAndTwoPhaseMigrationPreservesVault() {
         val internalDir = tmp.newFolder("fp-files")
         val externalDocs = tmp.newFolder("fp-docs")
         val wrap = FakeKeyWrap()
@@ -110,21 +126,48 @@ class RecoveryStorageTest {
 
         repo.create(code)
         repo.lock()
-        // Simulate missing/invalidated keystore wrap while legacy plaintext files exist on disk.
         wrap.wrapped = null
-        File(externalDocs, RecoveryStorage.EXTERNAL_FILENAME).writeText(code + "\n")
-        File(internalDir, RecoveryStorage.LEGACY_INTERNAL_FILENAME).writeText(code)
+        val extFile = File(externalDocs, RecoveryStorage.EXTERNAL_FILENAME).apply { writeText("$code\n") }
+        val intFile = File(internalDir, RecoveryStorage.LEGACY_INTERNAL_FILENAME).apply { writeText(code) }
 
         assertThrows(IllegalStateException::class.java) {
             repo.unlockWithFingerprint()
         }
         assertFalse(repo.isUnlocked())
 
-        // Purging removes legacy plaintext while preserving vault.eu1.
-        val cleanup = repo.purgeLegacyRecoveryFiles()
+        // Phase 1: startup inspect detects legacy files without destroying them.
+        val status = repo.inspectLegacyRecoveryFiles()
+        assertTrue(status.hasLegacyFiles)
+        assertTrue(extFile.exists())
+        assertTrue(intFile.exists())
+        assertEquals(code, repo.readLegacyRecoveryForMigration())
+
+        // Phase 2: user explicitly deletes legacy files after copying/exporting; vault remains intact.
+        val cleanup = repo.deleteLegacyRecoveryFiles()
         assertTrue(cleanup.removedExternal)
         assertTrue(cleanup.removedInternal)
+        assertTrue(cleanup.failedPaths.isEmpty())
+        assertFalse(extFile.exists())
+        assertFalse(intFile.exists())
         assertTrue(repo.exists())
+    }
+
+    @Test
+    fun purgeReportsFailedPathsWhenParentDirectoryIsReadOnly() {
+        val internalDir = tmp.newFolder("ro-internal")
+        val externalDocs = tmp.newFolder("ro-docs")
+        val extFile = File(externalDocs, RecoveryStorage.EXTERNAL_FILENAME).apply { writeText("aaaa-bbbb-cccc-dddd-eeee-ffff-0000-1111\n") }
+        val lockedDir = externalDocs.setWritable(false)
+        try {
+            if (lockedDir && !externalDocs.canWrite()) {
+                val result = RecoveryStorage.purgeLegacyPlaintextFiles(internalDir, externalDocs)
+                if (extFile.exists()) {
+                    assertTrue(result.failedPaths.contains(extFile.path))
+                }
+            }
+        } finally {
+            externalDocs.setWritable(true)
+        }
     }
 
     @Test

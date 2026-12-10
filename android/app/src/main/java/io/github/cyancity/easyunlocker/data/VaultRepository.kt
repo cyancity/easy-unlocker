@@ -36,7 +36,13 @@ class VaultRepository internal constructor(
     fun exists(): Boolean = file.exists()
     fun canFingerprint(): Boolean = wrap.hasWrap()
 
-    fun purgeLegacyRecoveryFiles(): RecoveryCleanupResult =
+    fun inspectLegacyRecoveryFiles(): LegacyRecoveryStatus =
+        RecoveryStorage.inspectLegacyPlaintextFiles(filesDir, externalDocsDir)
+
+    fun readLegacyRecoveryForMigration(): String? =
+        RecoveryStorage.readLegacyPlaintextRecovery(filesDir, externalDocsDir)
+
+    fun deleteLegacyRecoveryFiles(): RecoveryCleanupResult =
         RecoveryStorage.purgeLegacyPlaintextFiles(filesDir, externalDocsDir)
 
     @Synchronized
@@ -57,7 +63,6 @@ class VaultRepository internal constructor(
         persist(derived, salt, 3, 64 * 1024, fresh)
         key = derived
         cache = fresh
-        purgeLegacyRecoveryFiles()
         passwordWrap.clear()
         runCatching { wrap.wrap(derived) }
     }

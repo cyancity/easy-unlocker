@@ -47,9 +47,4 @@ class Prefs(context: Context) {
     var autoCloseSeconds: Int
         get() = sp.getInt("auto_close_seconds", 3)
         set(value) { sp.edit().putInt("auto_close_seconds", value.coerceIn(0, 60)).apply() }
-
-    /** 升级清理了旧版明文恢复码文件后保持提示，直到用户确认已自行留存。 */
-    var legacyRecoveryNoticePending: Boolean
-        get() = sp.getBoolean("legacy_recovery_notice_pending", false)
-        set(value) { sp.edit().putBoolean("legacy_recovery_notice_pending", value).apply() }
 }

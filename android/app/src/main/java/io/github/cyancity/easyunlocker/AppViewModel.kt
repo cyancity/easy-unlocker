@@ -69,7 +69,10 @@ data class UiState(
     val activePairingId: String = "",
     val canFingerprint: Boolean = false,
     val hasPassword: Boolean = false,
-    val legacyRecoveryNoticePending: Boolean = false,
+    val legacyRecoveryFiles: List<String> = emptyList(),
+    val legacyRecoveryDeleteFailedPaths: List<String> = emptyList(),
+    val legacyRecoverySheetOpen: Boolean = false,
+    val legacyRecoveryCodeRevealed: String = "",
     val incoming: Boolean = false,
     val fromNotification: Boolean = false,
     val loading: Boolean = false,
@@ -234,10 +237,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun initial(): UiState {
-        val cleanup = repo.purgeLegacyRecoveryFiles()
-        if (cleanup.removedAny) {
-            prefs.legacyRecoveryNoticePending = true
-        }
+        val legacy = repo.inspectLegacyRecoveryFiles()
         val screen = when {
             !repo.exists() -> Screen.Setup
             else -> Screen.Unlock
@@ -249,7 +249,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             activePairingId = prefs.activePairingId,
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
-            legacyRecoveryNoticePending = prefs.legacyRecoveryNoticePending,
+            legacyRecoveryFiles = legacy.displayPaths,
             haptics = prefs.haptics,
             sound = prefs.sound,
             lastExportAt = prefs.lastExportAt,
@@ -259,9 +259,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    fun dismissLegacyRecoveryNotice() {
-        prefs.legacyRecoveryNoticePending = false
-        _state.value = _state.value.copy(legacyRecoveryNoticePending = false)
+    fun openLegacyRecoveryMigration() {
+        val legacy = repo.inspectLegacyRecoveryFiles()
+        if (!legacy.hasLegacyFiles) {
+            _state.value = _state.value.copy(
+                legacyRecoveryFiles = emptyList(),
+                legacyRecoveryDeleteFailedPaths = emptyList(),
+                legacyRecoverySheetOpen = false,
+                legacyRecoveryCodeRevealed = "",
+                toast = "未发现旧版明文恢复码文件",
+            )
+            return
+        }
+        val code = repo.readLegacyRecoveryForMigration().orEmpty()
+        _state.value = _state.value.copy(
+            legacyRecoveryFiles = legacy.displayPaths,
+            legacyRecoveryCodeRevealed = code,
+            legacyRecoverySheetOpen = true,
+        )
+    }
+
+    fun closeLegacyRecoveryMigration() {
+        _state.value = _state.value.copy(
+            legacyRecoverySheetOpen = false,
+            legacyRecoveryCodeRevealed = "",
+        )
+    }
+
+    fun confirmDeleteLegacyRecoveryFiles() {
+        val result = repo.deleteLegacyRecoveryFiles()
+        val remaining = repo.inspectLegacyRecoveryFiles()
+        val failed = (result.failedPaths + remaining.displayPaths).distinct()
+        if (failed.isEmpty()) {
+            _state.value = _state.value.copy(
+                legacyRecoveryFiles = emptyList(),
+                legacyRecoveryDeleteFailedPaths = emptyList(),
+                legacyRecoverySheetOpen = false,
+                legacyRecoveryCodeRevealed = "",
+                toast = "旧版明文恢复码文件已清零删除",
+            )
+        } else {
+            _state.value = _state.value.copy(
+                legacyRecoveryFiles = remaining.displayPaths,
+                legacyRecoveryDeleteFailedPaths = failed,
+                toast = "部分旧恢复码文件删除失败，请按提示路径手动删除",
+            )
+        }
     }
 
     /**
@@ -301,6 +344,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message = if (_state.value.pending.isNotEmpty() || _state.value.fromNotification) "有请求待批准" else "",
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
+            legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().displayPaths,
+            legacyRecoverySheetOpen = false,
+            legacyRecoveryCodeRevealed = "",
             recoveryPreview = if (!repo.exists()) _state.value.recoveryPreview.ifBlank { VaultCrypto.newRecoveryCode() } else "",
         )
     }
@@ -395,6 +441,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             fromNotification = false,
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
+            legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().displayPaths,
             recoveryPreview = "",
         )
         if (screen == Screen.Pending) silentRefresh(forceOpen = true, showLoading = _state.value.pending.isEmpty())
