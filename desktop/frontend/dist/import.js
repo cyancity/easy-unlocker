@@ -19,18 +19,20 @@ function impReset() {
   Object.assign(imp, { step: 1, stats: {}, stage: 0, review: null, tab: "unsure", decided: dict(), take: dict(), expanded: dict(), ev: dict(), result: null, scanning: false });
 }
 
+function normLocation(l) {
+  const badFiles = (Array.isArray(l.bad_files) ? l.bad_files : []).map(String).filter(Boolean);
+  return {
+    path: String(l.path || ""), desc: String(l.desc || ""), error: String(l.error || ""), files: +l.files || 0,
+    badFiles, skipped: [], checked: l.checked !== false && (!l.error || badFiles.length > 0),
+  };
+}
+
 async function loadLocations() {
   imp.locs = null;
   imp.locErr = "";
   try {
     const r = (await B.importLocations()) || {};
-    imp.locs = (Array.isArray(r.locations) ? r.locations : []).map((l) => {
-      const badFiles = (Array.isArray(l.bad_files) ? l.bad_files : []).map(String).filter(Boolean);
-      return {
-        path: String(l.path || ""), desc: String(l.desc || ""), error: String(l.error || ""), files: +l.files || 0,
-        badFiles, skipped: [], checked: l.checked !== false && (!l.error || badFiles.length > 0),
-      };
-    });
+    imp.locs = (Array.isArray(r.locations) ? r.locations : []).map(normLocation);
     imp.repos = r.repos || null;
   } catch (e) {
     imp.locs = [];
@@ -286,6 +288,44 @@ function bumpCount() {
   n.animate([{ transform: "translateY(60%)", opacity: 0 }, { transform: "translateY(0)", opacity: 1 }], { duration: 250, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
 }
 
+async function expandMore(group) {
+  imp.expanded[group] = true;
+  if (!B.has("importMore") || !imp.review) {
+    renderImport();
+    return;
+  }
+  try {
+    if (group === "__config") {
+      const cfg = configInfo();
+      const rows = Array.isArray(cfg.rows) ? cfg.rows : [];
+      const total = Math.max(+cfg.count || 0, rows.length);
+      if (rows.length < total) {
+        const res = (await B.importMore("__config", rows.length, Math.max(200, total - rows.length))) || {};
+        const extra = Array.isArray(res.config) ? res.config : [];
+        const seen = new Set(rows.map((r) => r.var));
+        extra.forEach((r) => { if (r && r.var && !seen.has(r.var)) { seen.add(r.var); rows.push(r); } });
+        imp.review.config = { count: Math.max(total, +res.total || 0, rows.length), rows };
+      }
+    } else {
+      const grp = sortedList().find((g) => g.cat === group);
+      if (grp) {
+        const rows = Array.isArray(grp.rows) ? grp.rows : (grp.rows = []);
+        const total = Math.max(+grp.count || 0, rows.length);
+        if (rows.length < total) {
+          const res = (await B.importMore(group, rows.length, Math.max(200, total - rows.length))) || {};
+          const extra = Array.isArray(res.rows) ? res.rows : [];
+          const seen = new Set(rows.map((r) => r.var));
+          extra.forEach((r) => { if (r && r.var && !seen.has(r.var)) { seen.add(r.var); rows.push(r); } });
+          grp.count = Math.max(total, +res.total || 0, rows.length);
+        }
+      }
+    }
+  } catch (e) {
+    toast(errText(e), true);
+  }
+  if (page === "import") renderImport();
+}
+
 function bindImport() {
   const root = $("page-import");
   root.addEventListener("change", (e) => {
@@ -301,7 +341,7 @@ function bindImport() {
     if (d.decide) { const before = importN(); imp.decided[d.decide] = d.to; renderImport(); if (importN() !== before) bumpCount(); return; }
     if (d.imptab) { imp.tab = d.imptab; renderImport(); return; }
     if (d.ev) { imp.ev[d.ev] = !imp.ev[d.ev]; renderImport(); return; }
-    if (d.more) { imp.expanded[d.more] = true; renderImport(); return; }
+    if (d.more) { await expandMore(d.more); return; }
     if (d.take) { const before = importN(); if (d.take in imp.take) delete imp.take[d.take]; else imp.take[d.take] = true; renderImport(); if (importN() !== before) bumpCount(); return; }
     if (d.skip) { imp.locs.splice(+d.skip, 1); renderImport(); return; }
     if (d.skipfile) { const l = imp.locs[+d.skipfile]; l.skipped = l.skipped.concat(l.badFiles); l.badFiles = []; l.error = ""; l.checked = true; renderImport(); return; }
@@ -314,7 +354,7 @@ function bindImport() {
     else if (a === "addfolder") {
       try {
         const f = await B.importPickFolder();
-        if (f && f.path) { imp.locs.push({ path: String(f.path), desc: String(f.desc || ""), error: "", files: 0, badFiles: [], skipped: [], checked: true }); renderImport(); }
+        if (f && f.path) { imp.locs.push(normLocation(f)); renderImport(); }
       } catch (err) { toast(errText(err), true); }
     } else if (a === "payload") openPayload();
     else if (a === "payload-example") openPayload(true);

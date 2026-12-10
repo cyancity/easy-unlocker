@@ -13,17 +13,75 @@ function fmtLeaseTtl(sec) {
   return `${sec} 秒`;
 }
 
+function normalizeCard(r) {
+  if (r.card && typeof r.card === "object" && r.card.kind) {
+    const c = r.card;
+    const bundleItems = Array.isArray(c.bundle_items) && c.bundle_items.length
+      ? c.bundle_items
+      : (Array.isArray(r.items) ? r.items : []);
+    return {
+      kind: String(c.kind),
+      title: String(c.title || r.item || ""),
+      deliveryKind: String(c.delivery_kind || ""),
+      target: String(c.target != null ? c.target : (r.target || "")),
+      leaseTtl: c.lease_ttl > 0 ? +c.lease_ttl : 0,
+      items: bundleItems,
+      approvable: !!c.approvable,
+      blockReason: String(c.block_reason || ""),
+    };
+  }
+  const mode = (r.mode || "").trim().toLowerCase();
+  const rawItem = String(r.item || "");
+  const trimmedItem = rawItem.trim();
+  const isSign = mode === "sign" || !!(r.public_key && r.public_key.trim());
+  const isUnknownMode = !isSign && mode !== "" && mode !== "write";
+  const isBundle = !isSign && !isUnknownMode && trimmedItem.toLowerCase() === "#bundle";
+  const isItems = !isSign && !isUnknownMode && rawItem === "#items";
+  const isMalformed = !isSign && !isUnknownMode && !isBundle && !isItems && trimmedItem.startsWith("#");
+  const kind = isSign ? "sign"
+    : isUnknownMode ? "unknown_mode"
+    : isBundle ? "bundle"
+    : isItems ? "item_list"
+    : isMalformed ? "malformed"
+    : "single";
+  const isEphemeral = (r.delivery || "").trim().toLowerCase() === "ephemeral";
+  const deliveryKind = (kind === "sign" || kind === "unknown_mode") ? "" : (isEphemeral ? "memory" : "disk");
+  const leaseTtl = deliveryKind === "memory" && r.lease_ttl > 0 ? +r.lease_ttl : 0;
+  const title = kind === "bundle" ? "批量请求（#bundle）" : kind === "item_list" ? "条目清单" : trimmedItem;
+  const reasons = {
+    sign: "SSH 签名请求请在手机上批准",
+    unknown_mode: "桌面端不支持该请求模式，请在手机上批准",
+    bundle: "批量请求请在 Android 上批准",
+    malformed: "保留条目名格式不规范，已拒绝批准",
+  };
+  let blockReason = reasons[kind] || "";
+  if (!blockReason && kind === "single" && deliveryKind === "disk") {
+    blockReason = "落盘写入请求请在手机上批准";
+  }
+  return {
+    kind,
+    title,
+    deliveryKind,
+    target: String(r.target || "").trim(),
+    leaseTtl,
+    items: Array.isArray(r.items) ? r.items : [],
+    approvable: !blockReason,
+    blockReason,
+  };
+}
+
 function pendingCard(r, freshIds) {
   const ttl = r.ttl > 0 ? r.ttl : 300;
-  const mode = (r.mode || "").trim().toLowerCase();
-  const isSignReq = mode === "sign" || !!(r.public_key && r.public_key.trim());
-  const isUnsupportedMode = !isSignReq && mode !== "" && mode !== "write";
-  const isItemsReq = r.item === "#items";
-  const isBundleReq = (r.item || "").trim().toLowerCase() === "#bundle";
-  const isEphemeral = (r.delivery || "").trim().toLowerCase() === "ephemeral";
-  const isFileDelivery = !isSignReq && !isUnsupportedMode && !isItemsReq && !isBundleReq && !isEphemeral;
-  const leaseLabel = isEphemeral ? fmtLeaseTtl(r.lease_ttl) : "";
-  const items = Array.isArray(r.items) ? r.items : [];
+  const card = normalizeCard(r);
+  const isSignReq = card.kind === "sign";
+  const isUnsupportedMode = card.kind === "unknown_mode";
+  const isItemsReq = card.kind === "item_list";
+  const isBundleReq = card.kind === "bundle";
+  const isMalformedReq = card.kind === "malformed";
+  const isEphemeral = card.deliveryKind === "memory";
+  const isFileDelivery = !isSignReq && !isUnsupportedMode && !isItemsReq && !isBundleReq && !isMalformedReq && card.deliveryKind === "disk";
+  const leaseLabel = isEphemeral ? fmtLeaseTtl(card.leaseTtl) : "";
+  const items = card.items;
 
   const metaParts = [
     `<div><dt>来源</dt><dd class="mono">${esc(r.requester || "?")}</dd></div>`,
@@ -32,7 +90,7 @@ function pendingCard(r, freshIds) {
   if (isSignReq) {
     if (r.ssh_user) metaParts.push(`<div><dt>SSH 账号</dt><dd class="mono">${esc(r.ssh_user)}</dd></div>`);
     if (r.cert_ttl > 0) metaParts.push(`<div><dt>证书有效期</dt><dd>${esc(fmtLeaseTtl(r.cert_ttl))}</dd></div>`);
-  } else if (!isItemsReq && !isUnsupportedMode) {
+  } else if (!isItemsReq && !isUnsupportedMode && !isMalformedReq) {
     if (isFileDelivery) {
       metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">落盘写入（会留在本机磁盘，请在手机上批准）</dd></div>`);
     } else if (isEphemeral) {
@@ -40,8 +98,8 @@ function pendingCard(r, freshIds) {
     } else {
       metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">非临时交付（请在手机上处理）</dd></div>`);
     }
-    if (r.target) {
-      metaParts.push(`<div><dt>目标路径</dt><dd class="mono">${esc(r.target)}</dd></div>`);
+    if (card.target) {
+      metaParts.push(`<div><dt>目标路径</dt><dd class="mono">${esc(card.target)}</dd></div>`);
     } else if (isFileDelivery) {
       metaParts.push(`<div><dt>目标路径</dt><dd class="warn">未指定路径（落盘）</dd></div>`);
     }
@@ -54,8 +112,9 @@ function pendingCard(r, freshIds) {
   const chipList = [];
   if (isSignReq) chipList.push(`<span class="chip warn-chip">SSH 签名</span>`);
   if (isUnsupportedMode) chipList.push(`<span class="chip warn-chip">未知模式</span>`);
+  if (isMalformedReq) chipList.push(`<span class="chip danger-chip">保留名异常</span>`);
   if (isFileDelivery) chipList.push(`<span class="chip danger-chip">落盘写入</span>`);
-  if (!isSignReq && !isUnsupportedMode && !isItemsReq && isEphemeral) chipList.push(`<span class="chip ok">不落盘</span>`);
+  if (!isSignReq && !isUnsupportedMode && !isItemsReq && !isMalformedReq && isEphemeral) chipList.push(`<span class="chip ok">不落盘</span>`);
   if (leaseLabel) chipList.push(`<span class="chip warn-chip">租约 ${esc(leaseLabel)}</span>`);
   if (items.length > 0) chipList.push(`<span class="chip accent">${items.length} 条变量</span>`);
   const chips = chipList.join(" ");
@@ -69,24 +128,9 @@ function pendingCard(r, freshIds) {
       }</ul></div>`
     : "";
 
-  const body = isSignReq
+  const body = !card.approvable
     ? `<div class="req-actions">
-         <span class="small muted">SSH 签名请求请在手机上批准</span>
-         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
-       </div>`
-    : isUnsupportedMode
-    ? `<div class="req-actions">
-         <span class="small muted">桌面端不支持该请求模式，请在手机上批准</span>
-         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
-       </div>`
-    : isBundleReq
-    ? `<div class="req-actions">
-         <span class="small muted">批量请求请在 Android 上批准</span>
-         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
-       </div>`
-    : isFileDelivery
-    ? `<div class="req-actions">
-         <span class="small danger-text">落盘写入请求请在手机上批准</span>
+         <span class="small ${isFileDelivery || isMalformedReq ? "danger-text" : "muted"}">${esc(card.blockReason || "请在手机上批准")}</span>
          <button type="button" class="btn quiet danger deny-btn">拒绝</button>
        </div>`
     : isItemsReq
@@ -114,7 +158,7 @@ function pendingCard(r, freshIds) {
   ].filter(Boolean).join(" ");
   return `<article class="${cardClasses}" data-rid="${esc(r.request_id)}" data-exp="${esc(r.expires_at)}" data-ttl="${ttl}">
     <div class="req-top">
-      <span class="req-item">${esc(isBundleReq ? "批量请求（#bundle）" : (isItemsReq ? "条目清单" : r.item))}</span>
+      <span class="req-item">${esc(card.title)}</span>
       <span class="req-ttl">${ic("clock")}<span data-countdown></span></span>
     </div>
     <dl class="req-meta">${meta}</dl>
@@ -201,22 +245,27 @@ async function renderPending(freshIds = []) {
   if (!state.status?.paired) return;
   const list = state.pending;
   const wrap = $("pending-list");
-  const key = list.map((r) => [r.request_id, r.item, r.mode, r.delivery, r.target, r.lease_ttl, (r.items || []).length].join(":")).join("|");
+  const key = list.map((r) => [
+    r.request_id, r.item, r.mode, r.delivery, r.target, r.lease_ttl, (r.items || []).length,
+    r.card?.kind || "", r.card?.delivery_kind || "", r.card?.approvable ? "1" : "0", r.card?.block_reason || "", r.card?.lease_ttl || 0,
+  ].join(":")).join("|");
   if (!list.length) {
     wrap.innerHTML = `<div class="empty inline"><div><div class="ico">${ic("shield")}</div><h2>现在没有等待批准的请求</h2>
       <p>窗口留在托盘；新请求到达时自动弹出并提醒。</p></div></div>`;
     lastPendingKey = key;
     return;
   }
-  const focusInside = wrap.contains(document.activeElement);
-  if (key !== lastPendingKey && !focusInside) {
+  const active = document.activeElement;
+  const interacting = !!(active && wrap.contains(active) && !active.classList.contains("req-card"));
+  if (key !== lastPendingKey && !interacting) {
     wrap.innerHTML = list.map((r) => pendingCard(r, freshIds)).join("");
     wrap.querySelectorAll(".req-card").forEach((c) => bindCard(c, list));
-    markLeadApprove(wrap);
+    const leadCard = markLeadApprove(wrap);
     await fillItemSelects(wrap, list);
     tickCountdowns();
-    // 焦点落在卡片本身而非批准按钮：窗口自动弹出时误按 Enter 不至于直接放密码。
-    const fresh = wrap.querySelector(".req-card.fresh");
+    // 焦点落在最先到期的那张主卡片本身而非批准按钮：窗口自动弹出时误按 Enter 不至于直接放密码，
+    // 且卡片高亮边框跟着主操作按钮走，不会固定留在第一张卡上。
+    const fresh = (leadCard && leadCard.classList.contains("fresh") ? leadCard : null) || wrap.querySelector(".req-card.fresh");
     if (fresh && freshIds.length) { fresh.setAttribute("tabindex", "-1"); fresh.focus(); }
     lastPendingKey = key;
   }
@@ -228,7 +277,10 @@ function markLeadApprove(wrap) {
   const btns = [...wrap.querySelectorAll(".req-card .approve-btn")];
   const at = (b) => { const t = new Date(b.closest(".req-card").dataset.exp).getTime(); return Number.isFinite(t) ? t : Infinity; };
   const lead = btns.reduce((a, b) => (!a || at(b) < at(a) ? b : a), null);
+  const leadCard = lead ? lead.closest(".req-card") : null;
   btns.forEach((b) => { b.classList.toggle("primary", b === lead); b.classList.toggle("btn-soft", b !== lead); });
+  wrap.querySelectorAll(".req-card").forEach((c) => c.classList.toggle("lead", c === leadCard));
+  return leadCard;
 }
 
 // 1 秒滴答：只更新倒计时文字和进度条，不动 DOM 结构。

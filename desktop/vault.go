@@ -152,12 +152,30 @@ type vault struct {
 	updated string // 密文的 updated_at，展示用
 }
 
-func (v *vault) clear() {
-	for i := range v.key {
-		v.key[i] = 0
+func clearVaultPlaintext(p *vaultPlaintext) {
+	if p == nil {
+		return
 	}
+	for i := range p.Items {
+		for k, raw := range p.Items[i].Extra {
+			cli.ClearBytes(raw)
+			delete(p.Items[i].Extra, k)
+		}
+		p.Items[i].Secret = ""
+		p.Items[i].Note = ""
+		p.Items[i].Extra = nil
+	}
+	for k, raw := range p.Extra {
+		cli.ClearBytes(raw)
+		delete(p.Extra, k)
+	}
+	*p = vaultPlaintext{}
+}
+
+func (v *vault) clear() {
+	cli.ClearBytes(v.key)
 	v.key = nil
-	v.plain = vaultPlaintext{}
+	clearVaultPlaintext(&v.plain)
 	v.blob = ""
 }
 

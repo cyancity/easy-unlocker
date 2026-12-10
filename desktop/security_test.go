@@ -672,6 +672,24 @@ const unknownModeHtml = sandbox.pendingCard({
 if (unknownModeHtml.includes("approve-btn") || !unknownModeHtml.includes("桌面端不支持该请求模式")) {
   throw new Error("unknown mode must be blocked in UI: " + unknownModeHtml);
 }
+
+const cardMalformedHtml = sandbox.pendingCard({
+  request_id: "r-malformed", item: "#ITEMS", mode: "write", purpose: "bad",
+  delivery: "ephemeral", requester: "agent@host", expires_at: "2026-12-10T12:00:00Z",
+  card: { kind: "malformed", title: "#ITEMS", delivery_kind: "memory", approvable: false, block_reason: "保留条目名格式不规范，已拒绝批准", highlights: [] }
+}, []);
+if (cardMalformedHtml.includes("approve-btn") || !cardMalformedHtml.includes("保留条目名格式不规范，已拒绝批准")) {
+  throw new Error("malformed card from backend must be blocked in UI: " + cardMalformedHtml);
+}
+
+const cardOverrideBlockHtml = sandbox.pendingCard({
+  request_id: "r-override", item: "OPENAI_API_KEY", mode: "write", purpose: "ok",
+  delivery: "ephemeral", requester: "agent@host", expires_at: "2026-12-10T12:00:00Z",
+  card: { kind: "single", title: "OPENAI_API_KEY", delivery_kind: "disk", target: "/srv/.env", approvable: false, block_reason: "落盘写入请求请在手机上批准", highlights: [] }
+}, []);
+if (cardOverrideBlockHtml.includes("approve-btn") || !cardOverrideBlockHtml.includes("落盘写入请求请在手机上批准") || !cardOverrideBlockHtml.includes("/srv/.env")) {
+  throw new Error("backend r.card verdict must take precedence over raw fields: " + cardOverrideBlockHtml);
+}
 console.log("OK");
 `
 	cmd := exec.Command(nodeBin, "-e", script)

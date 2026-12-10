@@ -92,15 +92,19 @@ func (a *App) switchPairing(cfg config) error {
 		_ = os.Remove(path)
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.epoch++
 	if a.vault != nil {
 		a.vault.clear()
 	}
 	a.vault = nil
 	a.cached = vaultCache{}
+	a.pendingRestore = nil
 	a.seenReqs = nil
 	a.cfg = cfg
 	a.requester = cfg.requesterClient()
+	a.mu.Unlock()
+	a.clearTrackedClipboard()
+	a.resetImportState()
 	return nil
 }
 
