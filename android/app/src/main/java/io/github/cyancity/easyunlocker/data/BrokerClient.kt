@@ -157,6 +157,7 @@ class BrokerClient(
                         id = o.optString("id"),
                         session = o.optString("session"),
                         pub = o.optString("pub"),
+                        brokerNonce = o.optString("broker_nonce"),
                         name = o.optString("name"),
                         remoteIp = o.optString("remote_ip"),
                         receivedAt = o.optString("received_at"),

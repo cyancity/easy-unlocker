@@ -24,6 +24,7 @@ import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.Pairing
 import io.github.cyancity.easyunlocker.data.PairingStore
 import io.github.cyancity.easyunlocker.data.PendingRequest
+import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
@@ -336,10 +337,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 批准兜底：密码校验过才走正常批准；错密码只提示，不动库。 */
     fun approveWithPassword(password: String) {
+        val id = _state.value.selectedPending?.request_id ?: return
+        approveRequestWithPassword(id, password)
+    }
+
+    fun approveRequestWithPassword(expectedRequestId: String, password: String) {
         bg {
             val ok = repo.verifyPassword(password)
             main.post {
-                if (ok) approveSelected(via = "password") else _state.value = _state.value.copy(toast = "密码不对")
+                if (ok) approveRequest(expectedRequestId, via = "password") else _state.value = _state.value.copy(toast = "密码不对")
             }
         }
     }
@@ -1107,19 +1113,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     firstSeenAt = kept?.firstSeenAt?.takeIf { it > 0 } ?: System.currentTimeMillis(),
                 )
             }
-            val currentId = _state.value.selectedPending?.request_id
-            val selected = mapped.firstOrNull { it.request_id == currentId } ?: mapped.firstOrNull()
             main.post {
                 // 请求飞行途中网关被切走了：这份结果属于旧网关，丢掉，别污染新网关的待批准
                 if (_state.value.activePairingId != pairingId) return@post
+                val prevSelectedId = _state.value.selectedPending?.request_id
+                val rawSelected = PendingSelection.resolveDisplayedPending(mapped, prevSelectedId)
+                val switchedDisplayed = prevSelectedId != null && rawSelected != null && rawSelected.request_id != prevSelectedId
+                val finalSelected = if (switchedDisplayed && ReservedItem.isBundleRequest(rawSelected!!.item)) {
+                    PendingSelection.resetBundleChecks(rawSelected)
+                } else {
+                    rawSelected
+                }
+                val finalMapped = if (switchedDisplayed && finalSelected != null) {
+                    mapped.map { if (it.request_id == finalSelected.request_id) finalSelected else it }
+                } else {
+                    mapped
+                }
                 val prevIds = _state.value.pending.map { it.request_id }.toSet()
                 val prevJoinIds = _state.value.joinRequests.map { it.id }.toSet()
-                val arrived = mapped.any { it.request_id !in prevIds } || joins.any { it.id !in prevJoinIds }
-                val hasWork = mapped.isNotEmpty() || joins.isNotEmpty()
+                val arrived = finalMapped.any { it.request_id !in prevIds } || joins.any { it.id !in prevJoinIds }
+                val hasWork = finalMapped.isNotEmpty() || joins.isNotEmpty()
                 val open = forceOpen || (allowAutoOpen && arrived && hasWork && repo.isUnlocked())
                 val lockedHint = arrived && hasWork && !repo.isUnlocked()
                 val stamp = SimpleDateFormat("HH:mm", Locale.CHINA).format(Date())
-                val vanished = prevIds.isNotEmpty() && mapped.isEmpty() && joins.isEmpty()
+                val vanished = prevIds.isNotEmpty() && finalMapped.isEmpty() && joins.isEmpty()
                 val dropped = vanished && _state.value.screen == Screen.Pending
                 if (dropped) {
                     _state.value.pending.forEach { rememberDecision(it, "expired") }
@@ -1132,15 +1149,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     joins
                 }
                 _state.value = _state.value.copy(
-                    pending = mapped,
-                    selectedPending = selected,
+                    pending = finalMapped,
+                    selectedPending = finalSelected,
                     joinRequests = orderedJoins,
                     loading = false,
                     offline = false,
                     lastSync = stamp,
                     incoming = arrived && hasWork,
                     timedOut = if (dropped) true else _state.value.timedOut,
-                    toast = if (dropped) "请求已结束" else _state.value.toast,
+                    toast = when {
+                        dropped -> "请求已结束"
+                        switchedDisplayed && _state.value.screen == Screen.Pending -> "当前待批准请求已变化，请重新核对后再确认"
+                        else -> _state.value.toast
+                    },
                     screen = if (open) Screen.Pending else _state.value.screen,
                     message = when {
                         lockedHint -> "有请求待批准，请先解锁"
@@ -1442,7 +1463,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** via 只用于本地批准记录展示（biometric / password）。 */
     fun approveSelected(via: String = "biometric") {
-        val pending = _state.value.selectedPending ?: return
+        val id = _state.value.selectedPending?.request_id ?: return
+        approveRequest(id, via)
+    }
+
+    /** 按显式 request_id 放行：若操作期间屏幕上的请求已变化，重置勾选并拒绝放行，要求重新确认。 */
+    fun approveRequest(expectedRequestId: String, via: String = "biometric") {
+        val pending = PendingSelection.verifyApprovalTarget(
+            _state.value.pending,
+            _state.value.selectedPending?.request_id,
+            expectedRequestId,
+        )
+        if (pending == null) {
+            val cur = _state.value.selectedPending
+            val reset = cur?.let { PendingSelection.resetBundleChecks(it) }
+            _state.value = _state.value.copy(
+                selectedPending = reset,
+                pending = if (reset != null) {
+                    _state.value.pending.map { if (it.request_id == reset.request_id) reset else it }
+                } else {
+                    _state.value.pending
+                },
+                toast = "待批准请求已变化，已重置勾选，请重新核对后再批准",
+            )
+            return
+        }
         if (ReservedItem.isListRequest(pending.item)) {
             approveListRequest(pending, via)
             return
@@ -1726,7 +1771,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun denySelected() {
-        val pending = _state.value.selectedPending ?: return
+        val id = _state.value.selectedPending?.request_id ?: return
+        denyRequest(id)
+    }
+
+    fun denyRequest(expectedRequestId: String) {
+        val pending = PendingSelection.verifyApprovalTarget(
+            _state.value.pending,
+            _state.value.selectedPending?.request_id,
+            expectedRequestId,
+        )
+        if (pending == null) {
+            _state.value = _state.value.copy(toast = "当前请求已变化，请重新确认")
+            return
+        }
         val broker = client() ?: return
         bg {
             broker.decide(pending.request_id, "deny", null)
