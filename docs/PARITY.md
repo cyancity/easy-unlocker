@@ -79,8 +79,8 @@
 | 配对码配对（requester / approver 皆可） | ✅ | 填 broker + 手机上的一次性码；仅 requester 角色同步写入 easyGet 配置，approver 令牌绝不写入 CLI 配置（升级后首次启动自动清理旧残留并弹窗提示） |
 | QR 配对（生成码 + 轮询 offer） | ✅ | 一次性 X25519 密钥对；密封 grant 解出令牌，轮询 2s，5min TTL；手动输码仍兜底 |
 | 发起 write 请求（GUI 当 requester） | ✅ | 批准结果进剪贴板，不落盘 |
-| 待批准轮询 + 批准/拒绝（approver） | ✅ | 3s 轮询；批准卡展示 `delivery`（醒目标注落盘）/ `target` / `lease_ttl` / `items`；单条带租约请求密封为 `BundlePayload`；明文库读取全在锁内防锁屏竞态 |
-| vault 密文同步下载 + 本地解锁 | ✅ | 密码 wrap 先试，恢复码兜底；明文只活内存；`desktop.json` 与 `vault-cache.json` 原子写入并调用 `HardenPrivateFile` 设私有 ACL |
+| 待批准轮询 + 批准/拒绝（approver） | ✅ | 3s 轮询；仅允许批准不落盘（`ephemeral`）与 `#items` 请求；落盘请求（`delivery != "ephemeral"`）由 UI 与后端双重拦截、仅允许拒绝并提示在手机上批准；批准卡展示 `delivery`/`target`/`lease_ttl`/`items`；单条不落盘租约封装为 `BundlePayload`；明文库读取全在锁内防锁屏竞态 |
+| vault 密文同步下载 + 本地解锁 | ✅ | 密码 wrap 先试，恢复码兜底；明文只活内存；`desktop.json` 与 `vault-cache.json` 写入时和启动时均调用 `HardenPrivateFile` 设私有 ACL |
 | 条目浏览 + 复制 | ✅ | 只列名字/形状；值只在复制时过内存 |
 | 设备列表/撤销/改名（approver） | ✅ | |
 | 解除本机配对（登出） | ✅ | 撤销自己 + 清本地配置/vault 缓存 |

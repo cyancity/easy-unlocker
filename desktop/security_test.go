@@ -134,7 +134,7 @@ func TestPendingDecodesDeliveryTargetLeaseAndItems(t *testing.T) {
 	}
 }
 
-func TestApproveSingleItemLeaseEncodingAndNoLeaseOnFileDelivery(t *testing.T) {
+func TestApproveSingleItemLeaseEncodingAndRejectsFileDelivery(t *testing.T) {
 	key, err := boxpayload.Generate()
 	if err != nil {
 		t.Fatal(err)
@@ -157,12 +157,21 @@ func TestApproveSingleItemLeaseEncodingAndNoLeaseOnFileDelivery(t *testing.T) {
 					SealPublicKey: key.PublicBase64(),
 				},
 				{
-					RequestID:     "req-file-nolease",
+					RequestID:     "req-file-reject",
 					Item:          "OPENAI_API_KEY",
 					Mode:          protocol.ModeWrite,
 					Delivery:      protocol.DeliveryFile,
 					Target:        "/tmp/out.env",
 					LeaseTTL:      7200,
+					State:         "waiting",
+					SealPublicKey: key.PublicBase64(),
+				},
+				{
+					RequestID:     "req-empty-delivery-reject",
+					Item:          "OPENAI_API_KEY",
+					Mode:          protocol.ModeWrite,
+					Delivery:      "",
+					Target:        "/tmp/out.env",
 					State:         "waiting",
 					SealPublicKey: key.PublicBase64(),
 				},
@@ -206,15 +215,17 @@ func TestApproveSingleItemLeaseEncodingAndNoLeaseOnFileDelivery(t *testing.T) {
 		t.Fatalf("unexpected bundle payload: %+v", bundle)
 	}
 
-	if err := app.Approve("req-file-nolease", "", ""); err != nil {
-		t.Fatalf("Approve(file): %v", err)
-	}
-	plainFile, err := boxpayload.Open(key, "req-file-nolease", envelopes["req-file-nolease"])
-	if err != nil {
-		t.Fatalf("Open(file): %v", err)
-	}
-	if string(plainFile) != "sk-fixture-secret" {
-		t.Fatalf("file delivery payload = %q, want raw secret without lease bundle", string(plainFile))
+	for _, rid := range []string{"req-file-reject", "req-empty-delivery-reject"} {
+		err := app.Approve(rid, "", "")
+		if err == nil || !strings.Contains(err.Error(), "落盘") {
+			t.Fatalf("Approve(%s) = %v, want file-delivery rejection", rid, err)
+		}
+		mu.Lock()
+		_, decided := envelopes[rid]
+		mu.Unlock()
+		if decided {
+			t.Fatalf("decision endpoint was called for rejected file request %s", rid)
+		}
 	}
 }
 
@@ -379,6 +390,114 @@ func TestSaveConfigAndVaultCacheHardenPrivateFileAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestNewAppHardensExistingFilesAndWarnsOnFailure(t *testing.T) {
+	origDirFn := configDirFn
+	origCLICfgFn := easyGetConfigPathFn
+	origHardenFn := hardenPrivateFileFn
+	t.Cleanup(func() {
+		configDirFn = origDirFn
+		easyGetConfigPathFn = origCLICfgFn
+		hardenPrivateFileFn = origHardenFn
+	})
+
+	desktopDir := filepath.Join(t.TempDir(), "desktop")
+	if err := os.MkdirAll(desktopDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	desktopJSON := filepath.Join(desktopDir, "desktop.json")
+	vaultCacheJSON := filepath.Join(desktopDir, "vault-cache.json")
+	if err := os.WriteFile(desktopJSON, []byte(`{"broker_url":"https://broker.example.com","token":"approver-tok","role":"approver"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(vaultCacheJSON, []byte(`{"blob":"b","wrap":"w"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	configDirFn = func() (string, error) { return desktopDir, nil }
+	easyGetConfigPathFn = func() string { return filepath.Join(t.TempDir(), "cli", "config") }
+
+	var hardened []string
+	hardenPrivateFileFn = func(path string) error {
+		hardened = append(hardened, path)
+		return origHardenFn(path)
+	}
+	app := NewApp()
+	if notice := app.ConsumeStartupNotice(); notice != "" {
+		t.Fatalf("unexpected startup notice when hardening succeeds: %q", notice)
+	}
+	if len(hardened) != 2 || hardened[0] != desktopJSON || hardened[1] != vaultCacheJSON {
+		t.Fatalf("startup hardened paths = %v, want [%s %s]", hardened, desktopJSON, vaultCacheJSON)
+	}
+
+	// Hardening failure on startup must surface a startupNotice.
+	hardenPrivateFileFn = func(string) error { return errors.New("simulated startup ACL error") }
+	appFail := NewApp()
+	notice := appFail.ConsumeStartupNotice()
+	if !strings.Contains(notice, "desktop.json") || !strings.Contains(notice, "vault-cache.json") {
+		t.Fatalf("startup hardening failure notice = %q, want both files mentioned", notice)
+	}
+}
+
+func TestNewAppWarnsOnSymlinkedAndFailedEasyGetCleanup(t *testing.T) {
+	origDirFn := configDirFn
+	origCLICfgFn := easyGetConfigPathFn
+	origHardenFn := hardenPrivateFileFn
+	t.Cleanup(func() {
+		configDirFn = origDirFn
+		easyGetConfigPathFn = origCLICfgFn
+		hardenPrivateFileFn = origHardenFn
+	})
+
+	desktopDir := filepath.Join(t.TempDir(), "desktop")
+	configDirFn = func() (string, error) { return desktopDir, nil }
+	if err := saveConfig(config{BrokerURL: "https://broker.example.com", Token: "approver-sym-tok", Role: "approver"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Cleanup write failure produces warning startupNotice.
+	cliCfgFail := filepath.Join(t.TempDir(), "config")
+	leaked := "broker_url=https://broker.example.com\npairing_token=approver-sym-tok\n"
+	if err := os.WriteFile(cliCfgFail, []byte(leaked), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	easyGetConfigPathFn = func() string { return cliCfgFail }
+	hardenPrivateFileFn = func(path string) error {
+		if strings.HasPrefix(filepath.Base(path), ".eu-tmp-") {
+			return errors.New("simulated cleanup ACL error")
+		}
+		return origHardenFn(path)
+	}
+	appFail := NewApp()
+	noticeFail := appFail.ConsumeStartupNotice()
+	if !strings.Contains(noticeFail, "清理 easyGet 配置") || !strings.Contains(noticeFail, "失败") {
+		t.Fatalf("cleanup failure notice = %q, want failure warning", noticeFail)
+	}
+	hardenPrivateFileFn = origHardenFn
+
+	// 2) Symlinked CLI config is not clobbered and warns user to clean real target.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	realTarget := filepath.Join(t.TempDir(), "dotfiles-config")
+	if err := os.WriteFile(realTarget, []byte(leaked), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(t.TempDir(), "config")
+	if err := os.Symlink(realTarget, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	easyGetConfigPathFn = func() string { return linkPath }
+	appSym := NewApp()
+	noticeSym := appSym.ConsumeStartupNotice()
+	if !strings.Contains(noticeSym, "符号链接") {
+		t.Fatalf("symlinked CLI config notice = %q, want symlink warning", noticeSym)
+	}
+	linfo, err := os.Lstat(linkPath)
+	if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink should remain untouched on refusal, got mode=%v err=%v", linfo, err)
+	}
+}
+
 func TestVaultConcurrentReadApproveLockUnlockRace(t *testing.T) {
 	key, err := boxpayload.Generate()
 	if err != nil {
@@ -501,17 +620,20 @@ if (!signHtml.includes("SSH 签名请求请在手机上批准") || !signHtml.inc
 
 const fileHtml = sandbox.pendingCard({
   request_id: "r-file", item: "WEBHOOK_SECRET", mode: "write", purpose: "bridge",
-  delivery: "file", target: "/srv/app/.env", requester: "agent@host", expires_at: "2026-12-10T12:00:00Z"
+  delivery: "file", target: "/srv/app/.env", lease_ttl: 7200, requester: "agent@host", expires_at: "2026-12-10T12:00:00Z"
 }, []);
-if (!fileHtml.includes("file-delivery") || !fileHtml.includes("落盘写入") || !fileHtml.includes("/srv/app/.env") || !fileHtml.includes("确认落盘并批准")) {
-  throw new Error("file delivery card missing risk markers or target path: " + fileHtml);
+if (!fileHtml.includes("file-delivery") || !fileHtml.includes("落盘写入") || !fileHtml.includes("/srv/app/.env") || !fileHtml.includes("落盘写入请求请在手机上批准") || !fileHtml.includes("deny-btn")) {
+  throw new Error("file delivery card missing risk markers, target path, or phone-only notice: " + fileHtml);
+}
+if (fileHtml.includes("approve-btn") || fileHtml.includes("req-alt") || fileHtml.includes("免批租约") || fileHtml.includes("2 小时")) {
+  throw new Error("file delivery card must not render approve button or lease labels: " + fileHtml);
 }
 
 const ephHtml = sandbox.pendingCard({
   request_id: "r-eph", item: "OPENAI_API_KEY", mode: "write", purpose: "job",
   delivery: "ephemeral", lease_ttl: 7200, requester: "agent@host", expires_at: "2026-12-10T12:00:00Z"
 }, []);
-if (!ephHtml.includes("不落盘") || !ephHtml.includes("2 小时") || ephHtml.includes("file-delivery")) {
+if (!ephHtml.includes("不落盘") || !ephHtml.includes("2 小时") || !ephHtml.includes("approve-btn") || ephHtml.includes("file-delivery")) {
   throw new Error("ephemeral lease card mismatch: " + ephHtml);
 }
 
@@ -523,6 +645,23 @@ const bundleHtml = sandbox.pendingCard({
 }, []);
 if (bundleHtml.includes("approve-btn") || !bundleHtml.includes("OPENAI_API_KEY = openai") || !bundleHtml.includes("DEPLOY_KEY = deploy") || !bundleHtml.includes("15 分钟")) {
   throw new Error("bundle card mismatch: " + bundleHtml);
+}
+
+const anomalousBundleHtml = sandbox.pendingCard({
+  request_id: "r-bundle-bad", item: "#bundle", mode: "write", purpose: "bad",
+  delivery: "file", lease_ttl: 900, requester: "agent@host",
+  items: [{ env: "A", item: "a" }], expires_at: "2026-12-10T12:00:00Z"
+}, []);
+if (anomalousBundleHtml.includes("不落盘") || anomalousBundleHtml.includes("approve-btn") || anomalousBundleHtml.includes("15 分钟")) {
+  throw new Error("non-ephemeral #bundle must not display ephemeral or lease labels: " + anomalousBundleHtml);
+}
+
+const unknownModeHtml = sandbox.pendingCard({
+  request_id: "r-unknown", item: "X", mode: "other", purpose: "weird",
+  delivery: "ephemeral", requester: "agent@host", expires_at: "2026-12-10T12:00:00Z"
+}, []);
+if (unknownModeHtml.includes("approve-btn") || !unknownModeHtml.includes("桌面端不支持该请求模式")) {
+  throw new Error("unknown mode must be blocked in UI: " + unknownModeHtml);
 }
 console.log("OK");
 `
