@@ -60,6 +60,7 @@ import io.github.cyancity.easyunlocker.data.BundleWire
 import io.github.cyancity.easyunlocker.data.Delivery
 import io.github.cyancity.easyunlocker.data.JoinRequest
 import io.github.cyancity.easyunlocker.data.PendingRequest
+import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
@@ -80,9 +81,9 @@ fun PendingPane(
     onDenyJoin: (JoinRequest) -> Unit,
     onSelectField: (String) -> Unit,
     onRemember: (Boolean) -> Unit,
-    onApprove: () -> Unit,
-    onApprovePassword: (String) -> Unit,
-    onDeny: () -> Unit,
+    onApprove: (String) -> Unit,
+    onApprovePassword: (String, String) -> Unit,
+    onDeny: (String) -> Unit,
     onRetry: () -> Unit,
     onExpire: (String) -> Unit,
     onArrived: () -> Unit,
@@ -100,7 +101,7 @@ fun PendingPane(
     LaunchedEffect(expired.map { it.request_id }.joinToString()) {
         expired.forEach { onExpire(it.request_id) }
     }
-    val req = live.firstOrNull() ?: state.selectedPending?.takeIf { it.remainingSeconds(now) > 0 }
+    val req = PendingSelection.resolveDisplayedPending(live, state.selectedPending?.request_id)
     // 保留名请求（#items）没有条目可选、没有值可放，整页自己一套渲染。
     val listRequest = req != null && ReservedItem.isListRequest(req.item)
     val bundleRequest = req != null && ReservedItem.isBundleRequest(req.item)
@@ -133,6 +134,7 @@ fun PendingPane(
                 JoinRequestCard(
                     req = jr,
                     now = now,
+                    duplicateWarning = BundleWire.hasDuplicateJoinAlert(jr, liveJoins),
                     onApprove = { onApproveJoin(jr) },
                     onDeny = { onDenyJoin(jr) },
                 )
@@ -198,21 +200,21 @@ fun PendingPane(
                 PrimaryButton(
                     "放行 ${checkedRows.size} 项$leaseSuffix",
                     enabled = ready,
-                    onClick = onApprove,
+                    onClick = { onApprove(req.request_id) },
                 )
-                PasswordApprove(state.hasPassword, onApprovePassword)
-                DeclineButton("拒绝这次请求", onDeny)
+                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
-        if (!state.loading && listRequest) {
+        if (!state.loading && req != null && listRequest) {
             ActionsColumn {
                 PrimaryButton(
                     "允许列出（${state.items.size} 条）",
                     enabled = state.items.isNotEmpty(),
-                    onClick = onApprove,
+                    onClick = { onApprove(req.request_id) },
                 )
-                PasswordApprove(state.hasPassword, onApprovePassword)
-                DeclineButton("拒绝这次请求", onDeny)
+                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
         if (!state.loading && req != null && signRequest) {
@@ -222,10 +224,10 @@ fun PendingPane(
                 PrimaryButton(
                     "签发证书（${fmtTtl(req.cert_ttl)}）",
                     enabled = caReady,
-                    onClick = onApprove,
+                    onClick = { onApprove(req.request_id) },
                 )
-                PasswordApprove(state.hasPassword, onApprovePassword)
-                DeclineButton("拒绝这次请求", onDeny)
+                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
         if (!state.loading && req != null && !listRequest && !bundleRequest && !signRequest) {
@@ -240,10 +242,10 @@ fun PendingPane(
                 PrimaryButton(
                     if (req.delivery == Delivery.EPHEMERAL) "放出（不落盘）" else "确认写入磁盘",
                     enabled = ready,
-                    onClick = onApprove,
+                    onClick = { onApprove(req.request_id) },
                 )
-                PasswordApprove(state.hasPassword, onApprovePassword)
-                DeclineButton("拒绝这次请求", onDeny)
+                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
     }
