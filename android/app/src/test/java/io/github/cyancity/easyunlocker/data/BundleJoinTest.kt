@@ -29,9 +29,20 @@ class BundleJoinTest {
     @Test
     fun leaseOptionsNeverExceedRequestedTtl() {
         assertTrue(BundleWire.leaseOptionsFor(0).isEmpty())
+        assertTrue(BundleWire.leaseOptionsFor(-10).isEmpty())
         assertEquals(listOf(0, 900), BundleWire.leaseOptionsFor(900).map { it.first })
         assertEquals(listOf(0, 900, 7200), BundleWire.leaseOptionsFor(7200).map { it.first })
         assertEquals(listOf(0, 900, 7200, 28800), BundleWire.leaseOptionsFor(28800).map { it.first })
+        assertEquals(listOf(0, 900, 7200, 28800), BundleWire.leaseOptionsFor(99999).map { it.first })
+    }
+
+    @Test
+    fun clampLeaseTtlBoundsNegativeAndExcessiveValues() {
+        assertEquals(0, BundleWire.clampLeaseTtl(-1))
+        assertEquals(0, BundleWire.clampLeaseTtl(0))
+        assertEquals(7200, BundleWire.clampLeaseTtl(7200))
+        assertEquals(28800, BundleWire.clampLeaseTtl(28800))
+        assertEquals(28800, BundleWire.clampLeaseTtl(999999))
     }
 
     @Test
