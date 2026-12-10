@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -14,10 +15,18 @@ import (
 // AgentClient speaks single-line JSON over the local AF_UNIX lease agent socket.
 type AgentClient struct {
 	SocketPath string
+	AuthScope  string
 }
 
 func NewAgentClient(configPath string) AgentClient {
 	return AgentClient{SocketPath: AgentSocketPath(configPath)}
+}
+
+func NewAgentClientWithScope(configPath, brokerURL, pairingToken string) AgentClient {
+	return AgentClient{
+		SocketPath: AgentSocketPath(configPath),
+		AuthScope:  LeaseScopeID(brokerURL, pairingToken),
+	}
 }
 
 func (c AgentClient) call(req agentRequest) (agentResponse, error) {
@@ -25,10 +34,19 @@ func (c AgentClient) call(req agentRequest) (agentResponse, error) {
 		return agentResponse{}, err
 	}
 	if err := verifyAgentSocketPath(c.SocketPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return agentResponse{}, fmt.Errorf("%w: %v", ErrAgentNotRunning, err)
+		}
 		return agentResponse{}, err
+	}
+	if _, err := os.Lstat(c.SocketPath); errors.Is(err, os.ErrNotExist) {
+		return agentResponse{}, fmt.Errorf("%w: %v", ErrAgentNotRunning, err)
 	}
 	conn, err := net.DialTimeout("unix", c.SocketPath, 500*time.Millisecond)
 	if err != nil {
+		if isAgentNotRunningDialErr(err) {
+			return agentResponse{}, fmt.Errorf("%w: %v", ErrAgentNotRunning, err)
+		}
 		return agentResponse{}, err
 	}
 	defer conn.Close()
@@ -70,6 +88,7 @@ func (c AgentClient) Ping() error {
 func (c AgentClient) Put(items []LeaseEntryInput, ttlSeconds int, host, scopeDir string) (string, string, error) {
 	resp, err := c.call(agentRequest{
 		Op:         "put",
+		AuthScope:  c.AuthScope,
 		Items:      items,
 		TTLSeconds: ttlSeconds,
 		Host:       host,
@@ -97,7 +116,7 @@ func (c AgentClient) EnsureAndPut(configPath string, items []LeaseEntryInput, tt
 }
 
 func (c AgentClient) Get(queries []LeaseQuery, cwd string) (map[string]string, error) {
-	resp, err := c.call(agentRequest{Op: "get", Queries: queries, Cwd: cwd})
+	resp, err := c.call(agentRequest{Op: "get", AuthScope: c.AuthScope, Queries: queries, Cwd: cwd})
 	if err != nil {
 		return nil, err
 	}

@@ -106,3 +106,7 @@ func lockAgentStart(dir string) (func(), error) {
 func detachAgentSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setsid: true}
 }
+
+func isAgentNotRunningDialErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
+}

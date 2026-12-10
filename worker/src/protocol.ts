@@ -11,19 +11,41 @@ export const MAX_LEASE_TTL_SECONDS = 28800;
 export const MAX_ENV_NAME_LEN = 128;
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SPACE_OR_FORMAT_EDGE_RE = /^[\s\p{Cf}\p{Cc}\u0085\uFEFF]+|[\s\p{Cf}\p{Cc}\u0085\uFEFF]+$/gu;
+const ALLOWED_REQUEST_KEY_SET = new Set([
+  "item",
+  "mode",
+  "purpose",
+  "ttl",
+  "target",
+  "requester",
+  "delivery",
+  "field",
+  "public_key",
+  "ssh_user",
+  "cert_ttl",
+  "seal_public_key",
+  "request_key",
+  "items",
+  "lease_ttl",
+]);
 const utf8Encoder = new TextEncoder();
 
 function utf8Bytes(s: string): number {
   return utf8Encoder.encode(s).length;
 }
 
+export function trimSpaceOrFormat(s: string): string {
+  return s.replace(SPACE_OR_FORMAT_EDGE_RE, "");
+}
+
 export function isReservedItemName(name: string): boolean {
-  const lower = name.trim().toLowerCase();
+  const lower = trimSpaceOrFormat(name).toLowerCase();
   return lower === RESERVED_LIST_ITEM || lower === RESERVED_BUNDLE_ITEM;
 }
 
 export function isBundleItemName(name: string): boolean {
-  return name.trim().toLowerCase() === RESERVED_BUNDLE_ITEM;
+  return trimSpaceOrFormat(name).toLowerCase() === RESERVED_BUNDLE_ITEM;
 }
 
 export function validateEnvName(name: string): string {
@@ -45,66 +67,73 @@ function optInt(value: unknown): { ok: boolean; value: number } {
   return { ok: false, value: 0 };
 }
 
-/** 对齐 Go internal/protocol/protocol.go + bundle.go 的 Request.Validate */
-export function validateRequest(body: Record<string, unknown>, maxTTL: number): string {
-  const itemF = optStr(body.item);
+/** 对齐 Go internal/protocol/protocol.go + bundle.go + strict_json.go 的 Request 解码与校验 */
+export function validateRequest(body: unknown, maxTTL: number): string {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return "request body must be an object";
+  }
+  const obj = body as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_REQUEST_KEY_SET.has(key)) return "unknown request field";
+  }
+  const itemF = optStr(obj.item);
   if (!itemF.ok) return "item must be a string";
   const rawItem = itemF.value;
-  if (rawItem.trim() === "") return "item is required";
+  if (trimSpaceOrFormat(rawItem) === "") return "item is required";
   if (utf8Bytes(rawItem) > 256) return "item is too long";
   if (isReservedItemName(rawItem) && rawItem !== RESERVED_LIST_ITEM && rawItem !== RESERVED_BUNDLE_ITEM) {
     return "reserved item name must match exact canonical form";
   }
 
-  const modeF = optStr(body.mode);
+  const modeF = optStr(obj.mode);
   if (!modeF.ok || (modeF.value !== "sign" && modeF.value !== "write")) return "mode is invalid";
 
-  const purposeF = optStr(body.purpose);
+  const purposeF = optStr(obj.purpose);
   if (!purposeF.ok) return "purpose must be a string";
-  if (purposeF.value.trim() === "") return "purpose is required";
+  if (trimSpaceOrFormat(purposeF.value) === "") return "purpose is required";
   if (utf8Bytes(purposeF.value) > 4096) return "purpose is too long";
 
-  if (typeof body.ttl !== "number" || !Number.isInteger(body.ttl) || body.ttl < 1) {
+  if (typeof obj.ttl !== "number" || !Number.isInteger(obj.ttl) || obj.ttl < 1) {
     return "ttl must be positive";
   }
-  if (maxTTL > 0 && body.ttl > maxTTL) return "ttl is too large";
+  if (maxTTL > 0 && obj.ttl > maxTTL) return "ttl is too large";
 
-  const targetF = optStr(body.target);
+  const targetF = optStr(obj.target);
   if (!targetF.ok || utf8Bytes(targetF.value) > 4096) return "target is invalid";
 
-  const deliveryF = optStr(body.delivery);
+  const deliveryF = optStr(obj.delivery);
   if (!deliveryF.ok) return "delivery must be a string";
   if (deliveryF.value !== "" && deliveryF.value !== "file" && deliveryF.value !== "ephemeral") {
     return "delivery is invalid";
   }
 
-  const fieldF = optStr(body.field);
+  const fieldF = optStr(obj.field);
   if (!fieldF.ok) return "field must be a string";
   if (fieldF.value !== "" && fieldF.value !== "password" && fieldF.value !== "note") {
     return "field is invalid";
   }
 
-  const requesterF = optStr(body.requester);
+  const requesterF = optStr(obj.requester);
   if (!requesterF.ok || utf8Bytes(requesterF.value) > 512) return "requester is invalid";
 
-  const pubKeyF = optStr(body.public_key);
+  const pubKeyF = optStr(obj.public_key);
   if (!pubKeyF.ok || utf8Bytes(pubKeyF.value) > 8192) return "public_key is invalid";
 
-  const sshUserF = optStr(body.ssh_user);
+  const sshUserF = optStr(obj.ssh_user);
   if (!sshUserF.ok || utf8Bytes(sshUserF.value) > 256) return "ssh_user is invalid";
 
-  const sealPubF = optStr(body.seal_public_key);
+  const sealPubF = optStr(obj.seal_public_key);
   if (!sealPubF.ok || utf8Bytes(sealPubF.value) > 128) return "seal_public_key is invalid";
 
-  const reqKeyF = optStr(body.request_key);
+  const reqKeyF = optStr(obj.request_key);
   if (!reqKeyF.ok || utf8Bytes(reqKeyF.value) > 128) return "request_key is invalid";
 
-  const certTtlF = optInt(body.cert_ttl);
+  const certTtlF = optInt(obj.cert_ttl);
   if (!certTtlF.ok || certTtlF.value < 0 || certTtlF.value > 86400) {
     return "cert_ttl is invalid";
   }
 
-  const leaseTtlF = optInt(body.lease_ttl);
+  const leaseTtlF = optInt(obj.lease_ttl);
   if (!leaseTtlF.ok || leaseTtlF.value < 0 || leaseTtlF.value > MAX_LEASE_TTL_SECONDS) {
     return "lease_ttl is invalid";
   }
@@ -113,10 +142,10 @@ export function validateRequest(body: Record<string, unknown>, maxTTL: number): 
   }
 
   const isBundle = rawItem === RESERVED_BUNDLE_ITEM;
-  if (body.items !== undefined && body.items !== null && !Array.isArray(body.items)) {
+  if (obj.items !== undefined && obj.items !== null && !Array.isArray(obj.items)) {
     return "items must be an array";
   }
-  const items = Array.isArray(body.items) ? body.items : [];
+  const items = Array.isArray(obj.items) ? obj.items : [];
   const hasItems = items.length > 0;
   if (isBundle && !hasItems) return "items is required when item is #bundle";
   if (!isBundle && hasItems) return "items is only allowed when item is #bundle";
@@ -129,24 +158,24 @@ export function validateRequest(body: Record<string, unknown>, maxTTL: number): 
     const seen = new Set<string>();
     for (const raw of items) {
       if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return "invalid bundle item";
-      const obj = raw as Record<string, unknown>;
-      for (const k of Object.keys(obj)) {
+      const child = raw as Record<string, unknown>;
+      for (const k of Object.keys(child)) {
         if (k !== "env" && k !== "item" && k !== "field") return "unknown bundle item field";
       }
-      const envF = optStr(obj.env);
+      const envF = optStr(child.env);
       if (!envF.ok || validateEnvName(envF.value) !== "") return "invalid bundle env";
       if (seen.has(envF.value)) return "duplicate bundle env";
       seen.add(envF.value);
-      const childItemF = optStr(obj.item);
+      const childItemF = optStr(child.item);
       if (
         !childItemF.ok ||
-        childItemF.value.trim() === "" ||
+        trimSpaceOrFormat(childItemF.value) === "" ||
         utf8Bytes(childItemF.value) > 256 ||
         isReservedItemName(childItemF.value)
       ) {
         return "invalid bundle item name";
       }
-      const childFieldF = optStr(obj.field);
+      const childFieldF = optStr(child.field);
       if (!childFieldF.ok || (childFieldF.value !== "" && childFieldF.value !== "password" && childFieldF.value !== "note")) {
         return "invalid bundle item field";
       }

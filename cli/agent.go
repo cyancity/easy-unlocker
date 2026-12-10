@@ -31,6 +31,7 @@ type LeaseAgent struct {
 	logPath     string
 	idleTimeout time.Duration
 	nowFn       func() time.Time
+	checkDir    func(string) error
 
 	listener  net.Listener
 	mu        sync.Mutex
@@ -56,8 +57,10 @@ func StartLeaseAgent(cfg LeaseAgentConfig) (*LeaseAgent, error) {
 	}
 	dir := filepath.Dir(cfg.SocketPath)
 	checkDir := cfg.CheckDirFn
+	runtimeCheckDir := cfg.CheckDirFn
 	if checkDir == nil {
 		checkDir = ensurePrivateAgentDir
+		runtimeCheckDir = checkPrivateAgentDir
 	}
 	if err := checkDir(dir); err != nil {
 		return nil, fmt.Errorf("agent 目录权限保护失败（拒绝启动）: %w", err)
@@ -121,6 +124,7 @@ func StartLeaseAgent(cfg LeaseAgentConfig) (*LeaseAgent, error) {
 		logPath:     cfg.LogPath,
 		idleTimeout: idle,
 		nowFn:       nowFn,
+		checkDir:    runtimeCheckDir,
 		listener:    listener,
 		leases:      make(map[string]*storedLease),
 		doneCh:      make(chan struct{}),
@@ -229,6 +233,18 @@ func (a *LeaseAgent) handleConn(conn net.Conn) {
 	if err := verifyAgentPeer(conn); err != nil {
 		return
 	}
+	if a.checkDir != nil {
+		if err := a.checkDir(filepath.Dir(a.sockPath)); err != nil {
+			a.mu.Lock()
+			if !a.closed {
+				a.markClosedLocked()
+			}
+			a.mu.Unlock()
+			writeAgentResp(conn, agentResponse{OK: false, Error: "agent directory is no longer private"})
+			go a.finishClose()
+			return
+		}
+	}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 4096), maxAgentLineBytes)
@@ -242,32 +258,6 @@ func (a *LeaseAgent) handleConn(conn net.Conn) {
 	}
 	resp := a.dispatch(req)
 	writeAgentResp(conn, resp)
-}
-
-func writeAgentResp(conn net.Conn, resp agentResponse) {
-	raw, err := json.Marshal(resp)
-	if err != nil {
-		return
-	}
-	defer ClearBytes(raw)
-	_, _ = conn.Write(append(raw, '\n'))
-}
-
-func probeExistingAgentAlive(conn net.Conn) bool {
-	_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
-	if _, err := conn.Write([]byte(`{"op":"ping"}` + "\n")); err != nil {
-		return false
-	}
-	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 1024), maxAgentLineBytes)
-	if !scanner.Scan() {
-		return false
-	}
-	var resp agentResponse
-	if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
-		return false
-	}
-	return resp.OK
 }
 
 func (a *LeaseAgent) dispatch(req agentRequest) agentResponse {
@@ -344,6 +334,7 @@ func (a *LeaseAgent) handlePut(now time.Time, req agentRequest) agentResponse {
 	}
 	a.leases[id] = &storedLease{
 		id:        id,
+		authScope: strings.TrimSpace(req.AuthScope),
 		entries:   entries,
 		expiresAt: expires,
 		host:      req.Host,
@@ -373,6 +364,7 @@ func (a *LeaseAgent) handleGet(now time.Time, req agentRequest) agentResponse {
 		active = append(active, lease)
 	}
 	sort.Slice(active, func(i, j int) bool { return active[i].expiresAt.After(active[j].expiresAt) })
+	reqScope := strings.TrimSpace(req.AuthScope)
 	for _, rawQ := range req.Queries {
 		q := LeaseQuery{
 			Env:   strings.TrimSpace(rawQ.Env),
@@ -388,7 +380,7 @@ func (a *LeaseAgent) handleGet(now time.Time, req agentRequest) agentResponse {
 		}
 		matched := false
 		for _, lease := range active {
-			if !withinScopeDir(lease.scopeDir, cwd) {
+			if lease.authScope != reqScope || !withinScopeDir(lease.scopeDir, cwd) {
 				continue
 			}
 			for _, entry := range lease.entries {
@@ -407,7 +399,7 @@ func (a *LeaseAgent) handleGet(now time.Time, req agentRequest) agentResponse {
 	}
 	a.mu.Unlock()
 	for leaseID, keys := range hits {
-		a.appendLeaseLog(now, leaseID, keys, cwd)
+		appendAgentLeaseLog(a.logPath, now, leaseID, keys, cwd)
 	}
 	return agentResponse{OK: true, Values: found}
 }
@@ -466,32 +458,4 @@ func (a *LeaseAgent) handleRevoke(req agentRequest) agentResponse {
 	}
 	a.mu.Unlock()
 	return agentResponse{OK: true, Removed: removed}
-}
-
-func (a *LeaseAgent) appendLeaseLog(now time.Time, leaseID string, envs []string, cwd string) {
-	if strings.TrimSpace(a.logPath) == "" {
-		return
-	}
-	f, err := os.OpenFile(a.logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_ = f.Chmod(0o600)
-	_ = hardenPrivateFile(a.logPath)
-	sort.Strings(envs)
-	line, err := json.Marshal(struct {
-		Time    string   `json:"time"`
-		LeaseID string   `json:"lease_id"`
-		Envs    []string `json:"envs"`
-		Cwd     string   `json:"cwd,omitempty"`
-	}{
-		Time:    now.Format(time.RFC3339),
-		LeaseID: leaseID,
-		Envs:    envs,
-		Cwd:     cwd,
-	})
-	if err == nil {
-		_, _ = f.Write(append(line, '\n'))
-	}
 }

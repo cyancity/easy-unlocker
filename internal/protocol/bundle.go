@@ -37,15 +37,17 @@ type BundlePayload struct {
 	LeaseTTL int                 `json:"lease_ttl"`
 }
 
-// IsReservedItemName reports whether name (trimmed, case-insensitive) is a protocol-reserved item identifier.
+// IsReservedItemName reports whether name (stripped of any Unicode space/control/format chars,
+// case-insensitive) is a protocol-reserved item identifier.
 func IsReservedItemName(name string) bool {
-	trimmed := strings.TrimSpace(name)
+	trimmed := TrimSpaceOrFormat(name)
 	return strings.EqualFold(trimmed, ReservedListItem) || strings.EqualFold(trimmed, ReservedBundleItem)
 }
 
-// IsBundleItemName reports whether name (trimmed, case-insensitive) refers to the reserved #bundle item.
+// IsBundleItemName reports whether name (stripped of any Unicode space/control/format chars,
+// case-insensitive) refers to the reserved #bundle item.
 func IsBundleItemName(name string) bool {
-	return strings.EqualFold(strings.TrimSpace(name), ReservedBundleItem)
+	return strings.EqualFold(TrimSpaceOrFormat(name), ReservedBundleItem)
 }
 
 // ValidateEnvName checks ^[A-Za-z_][A-Za-z0-9_]*$ with length <= MaxEnvNameLen.
@@ -150,7 +152,9 @@ func (p BundlePayload) Validate(requestedLeaseTTL int) error {
 			return fmt.Errorf("bundle items[%d]: duplicate env %q", i, it.Env)
 		}
 		seen[it.Env] = struct{}{}
-		if strings.TrimSpace(it.Item) == "" || len(it.Item) > 256 || IsReservedItemName(it.Item) {
+		// Item display name in an approved bundle payload is advisory metadata (CLI uses env + value);
+		// do not discard an approved payload solely because the vault display name exceeds 256 bytes.
+		if TrimSpaceOrFormat(it.Item) == "" || IsReservedItemName(it.Item) {
 			return fmt.Errorf("bundle items[%d]: invalid item name", i)
 		}
 		if it.Field != "" && it.Field != FieldPassword && it.Field != FieldNote {

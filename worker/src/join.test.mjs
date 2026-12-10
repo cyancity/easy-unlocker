@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { sealToPublic } from "./box.ts";
 
@@ -558,4 +559,105 @@ test("JoinCore N1/N3: full IP table fails closed without evicting blocked IPs, a
     remoteIp: "2001:db8:abcd::1",
   });
   assert.equal(recovered.status, 200);
+});
+
+test("worker G2 & G6 shared HTTP join parity fixture matches Go Broker", async () => {
+  const fixture = JSON.parse(
+    readFileSync(new URL("../../internal/protocol/testdata/http_join_parity.json", import.meta.url), "utf8"),
+  );
+  const storage = new AsyncTransactionalStorage();
+  storage.delay = () => Promise.resolve();
+  let seq = 0;
+  const core = new JoinCore(storage, {
+    seal: sealToPublic,
+    prepareRequesterDevice: (tenant, name) => {
+      const token = `parity-tok-${++seq}`;
+      return { token, name, storageKey: `dev:${token}`, record: { tenant, name, role: "requester" } };
+    },
+    approverPushTokens: async () => [],
+  });
+  const dispatch = async (req) => {
+    const path = new URL(req.url).pathname;
+    const resp = await routeJoinRequest(req, path, {
+      requireApproverTenant: async (r) => (r.headers.get("authorization") === "Bearer approver-tok" ? "tenant-a" : null),
+      callDo: async (doPath, body) => {
+        if (doPath === "/join-link-create") return await core.createOrRotateLink(body.tenant, Boolean(body.rotate));
+        if (doPath === "/join-link-delete") return await core.deleteLink(body.tenant);
+        if (doPath === "/join-submit") return await core.submitJoin(body);
+        if (doPath === "/join-poll") return await core.pollJoin(body.session);
+        if (doPath === "/join-list") return await core.listJoinRequests(body.tenant);
+        if (doPath === "/join-decide") return await core.decideJoin(body.tenant, body.id, body.decision, body.pub);
+        throw new Error(`unexpected doPath ${doPath}`);
+      },
+      sendJoinPush: async () => {},
+      audit: () => {},
+    });
+    assert.notEqual(resp, null);
+    return resp;
+  };
+
+  const linkResp = await dispatch(
+    new Request("https://broker.example.com/v1/device/join-link", {
+      method: "POST",
+      headers: { Authorization: "Bearer approver-tok" },
+    }),
+  );
+  assert.equal(linkResp.status, 200);
+  const { join_id: joinId } = await linkResp.json();
+  const { pubB64: pub } = await generateX25519Pair();
+
+  const seedResp = await dispatch(
+    new Request("https://broker.example.com/v1/pair/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.50" },
+      body: JSON.stringify({ join_id: joinId, session: "sess-parity-seed-000", pub, name: "seed-host" }),
+    }),
+  );
+  assert.equal(seedResp.status, 200);
+  const seedBody = await seedResp.json();
+  assert.match(seedBody.broker_nonce, /^[0-9a-f]{32}$/);
+  const listResp = await dispatch(
+    new Request("https://broker.example.com/v1/device/join-requests", {
+      headers: { Authorization: "Bearer approver-tok" },
+    }),
+  );
+  const seededList = await listResp.json();
+  assert.equal(seededList.length, 1);
+  assert.equal(seededList[0].broker_nonce, seedBody.broker_nonce);
+  const reqId = seededList[0].id;
+  const seenNonces = new Set([seedBody.broker_nonce]);
+
+  for (const tc of fixture.cases) {
+    const path = tc.path.replaceAll("__REQ_ID__", reqId);
+    const bodyStr = tc.body.replaceAll("__JOIN_ID__", joinId).replaceAll("__PUB__", pub);
+    const headers = { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.55" };
+    if (tc.auth === "approver") headers.Authorization = "Bearer approver-tok";
+    const resp = await dispatch(
+      new Request(`https://broker.example.com${path}`, {
+        method: tc.method,
+        headers,
+        body: bodyStr,
+      }),
+    );
+    const respText = await resp.text();
+    assert.equal(resp.status, tc.expect_status, `${tc.name}: got ${resp.status} (${respText}), want ${tc.expect_status}`);
+    if (tc.expect_broker_nonce) {
+      const parsed = JSON.parse(respText);
+      assert.match(parsed.broker_nonce, /^[0-9a-f]{32}$/, `${tc.name}: expected 32-char hex broker_nonce`);
+      assert.equal(seenNonces.has(parsed.broker_nonce), false, `${tc.name}: duplicate broker_nonce`);
+      seenNonces.add(parsed.broker_nonce);
+      const curList = await (
+        await dispatch(
+          new Request("https://broker.example.com/v1/device/join-requests", {
+            headers: { Authorization: "Bearer approver-tok" },
+          }),
+        )
+      ).json();
+      const found = curList.find((x) => x.broker_nonce === parsed.broker_nonce);
+      assert.ok(found, `${tc.name}: listed join requests missing broker_nonce`);
+      if (tc.expect_listed_name) {
+        assert.equal(found.name, tc.expect_listed_name, `${tc.name}: listed name mismatch`);
+      }
+    }
+  }
 });
