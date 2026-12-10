@@ -11,9 +11,24 @@ import (
 )
 
 func checkConfigPrivate(path string, _ os.FileInfo) error {
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	sd, err := windows.GetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
 	if err != nil {
 		return err
+	}
+	current, err := currentUserSID()
+	if err != nil {
+		return err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return errors.New("config file has no verifiable owner")
+	}
+	if !owner.Equals(current) && !owner.IsWellKnown(windows.WinLocalSystemSid) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		return errors.New("config file owner is not private")
 	}
 	acl, _, err := sd.DACL()
 	if err != nil {
@@ -21,10 +36,6 @@ func checkConfigPrivate(path string, _ os.FileInfo) error {
 	}
 	if acl == nil {
 		return errors.New("config file has no private ACL")
-	}
-	current, err := currentUserSID()
-	if err != nil {
-		return err
 	}
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE

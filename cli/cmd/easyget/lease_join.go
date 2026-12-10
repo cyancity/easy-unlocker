@@ -61,7 +61,11 @@ func runLease(configPath string, args []string) error {
 			if scope == "" {
 				scope = "*"
 			}
-			fmt.Fprintf(os.Stdout, "%s\t%s\t剩余 %ds\t范围 %s\n", l.ID, strings.Join(l.Envs, ","), l.RemainingSeconds, scope)
+			labels := l.Envs
+			if len(labels) == 0 {
+				labels = l.Items
+			}
+			fmt.Fprintf(os.Stdout, "%s\t%s\t剩余 %ds\t范围 %s\n", l.ID, strings.Join(labels, ","), l.RemainingSeconds, scope)
 		}
 		return nil
 	case "revoke":
