@@ -60,7 +60,7 @@
 | `POST /v1/device/join-link` | approver | `{rotate?: bool}` → `{join_id, created_at}`。每租户同时只保留一个有效加入链接；Broker 仅持久化 `SHA-256(join_id)` |
 | `DELETE /v1/device/join-link` | approver | → `{ok:true}`，立即作废当前加入链接 |
 | `GET /v1/device/join-requests` | approver | 本租户待处理的设备加入申请列表 `[{id, session, pub, name, remote_ip, received_at, expires_at}]` |
-| `POST /v1/device/join-requests/{id}` | approver | `{decision: "approve"\|"deny", pub?}` → `{ok:true}`。批准时 `pub` 必须与申请记录里的公钥一致（防止中间人替换），Broker 签发 `requester` 令牌并用 `pub` 密封挂到 `session` 上（5 分钟 TTL、取一次即焚） |
+| `POST /v1/device/join-requests/{id}` | approver | `{decision: "approve"\|"deny", pub?}` → `{ok:true}`。批准时 `pub` 必须与申请记录里的公钥一致（防止中间人替换），Broker 签发 `requester` 令牌并用 `pub` 密封挂到 `session` 上（沿用申请的 10 分钟 TTL、取一次即焚） |
 
 ### 设备配对（无凭据入口）
 
@@ -68,7 +68,7 @@
 |---|---|---|
 | `POST /v1/pair/claim` | — | `{code, name}` → `{device_token, name, role, expires_at}`。response `role` 即配对码里烧录的角色 |
 | `GET /v1/pair/offer/{session}` | — | → `{envelope}`（v2 boxpayload 密封的 grant JSON）；无 offer/已过期返回 404。**响应只有密文**——拍到 QR 也拿不到令牌 |
-| `POST /v1/pair/join` | — | `{join_id, session, pub, name}` → `{expires_at}`。按 `join_id` 哈希查租户并建 10 分钟待批申请，触发 `kind=join` 推送（无通知栏直批签名）；限流：单 IP 5 次/10 分钟、单链接 10 次/10 分钟，超限返回 429 |
+| `POST /v1/pair/join` | — | `{join_id, session, pub, name}` → `{expires_at}`。按 `join_id` 哈希查租户并建 10 分钟待批申请，触发 `kind=join` 推送（无通知栏直批签名）；限流：单链接最多 3 条并发待批、单链接 10 次/小时、单 IP 10 次/小时，超限返回 429 |
 | `GET /v1/pair/join/{session}` | — | → `{status: "waiting"\|"approved"\|"denied"\|"expired", envelope?}`。`approved` 时返回密封 grant 并**读一次即焚** |
 
 #### QR 配对时序（手机扫桌面）
@@ -104,7 +104,7 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
   "ssh_user":        "（sign）证书 principal",
   "cert_ttl":        "（sign）证书有效期秒，≤86400；0 = 签发方默认",
   "request_key":     "客户端幂等键（≤128B，可空）",
-  "items":           "（#bundle 必填，1..32 条）[{env, item, field?}]，env 须匹配 ^[A-Za-z_][A-Za-z0-9_]*$ 且不重复",
+  "items":           "（#bundle 必填，1..16 条）[{env, item, field?}]，env 须匹配 ^[A-Za-z_][A-Za-z0-9_]*$ 且不重复",
   "lease_ttl":       "可选，请求方申请的本机内存租约秒数（0..28800；0 = 仅这次）"
 }
 ```
