@@ -282,16 +282,18 @@ func TestLeaseAgentMatchesEnvItemAndFieldStrictly(t *testing.T) {
 		t.Fatalf("Put: %v", err)
 	}
 
-	// Exact (env, item, field) hits.
+	// Exact (item, field) hits across env->run, run->env, and alternate env names for the same vault item.
 	vals, err := client.Get([]LeaseQuery{
 		{Env: "API_KEY", Item: "staging-key", Field: ""},
+		{Env: "OTHER_ENV", Item: "staging-key", Field: ""},
 		{Env: "DEPLOY_KEY", Item: "deploy", Field: "note"},
 		{Env: "", Item: "cf-token", Field: ""},
+		{Env: "CF_TOKEN", Item: "cf-token", Field: ""},
 	}, dir)
 	if err != nil {
 		t.Fatalf("Get exact: %v", err)
 	}
-	if vals["API_KEY"] != "STAGING_VAL" || vals["DEPLOY_KEY"] != "DEPLOY_NOTE" || vals["cf-token"] != "CF_HYPHEN_VAL" {
+	if vals["API_KEY"] != "STAGING_VAL" || vals["OTHER_ENV"] != "STAGING_VAL" || vals["DEPLOY_KEY"] != "DEPLOY_NOTE" || vals["cf-token"] != "CF_HYPHEN_VAL" || vals["CF_TOKEN"] != "CF_HYPHEN_VAL" {
 		t.Fatalf("unexpected exact hits: %v", vals)
 	}
 
@@ -301,10 +303,9 @@ func TestLeaseAgentMatchesEnvItemAndFieldStrictly(t *testing.T) {
 		t.Fatalf("Get password field = (%v, %v)", pwVals, err)
 	}
 
-	// Mismatched item, env, or field MUST miss.
+	// Mismatched item or field MUST miss (even when sharing the same env name).
 	missVals, err := client.Get([]LeaseQuery{
 		{Env: "API_KEY", Item: "prod-key", Field: ""},
-		{Env: "OTHER_ENV", Item: "staging-key", Field: ""},
 		{Env: "API_KEY", Item: "staging-key", Field: "note"},
 		{Env: "DEPLOY_KEY", Item: "deploy", Field: ""},
 		{Env: "", Item: "other-token", Field: ""},
@@ -417,5 +418,30 @@ func TestAgentRejectsOverlongSocketPath(t *testing.T) {
 	}
 	if err := client.EnsureRunning(filepath.Join(longDir, "config")); err == nil || !strings.Contains(err.Error(), "路径过长") {
 		t.Fatalf("AgentClient.EnsureRunning overlong path = %v, want explicit 路径过长 error", err)
+	}
+}
+
+func TestLeaseAgentTakesOverClosingAgentImmediately(t *testing.T) {
+	dir := shortSocketDir(t)
+	sockPath := filepath.Join(dir, "agent.sock")
+	agent1, err := StartLeaseAgent(LeaseAgentConfig{SocketPath: sockPath, IdleTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent1.Close()
+
+	// Simulate reaper marking agent1 closed before finishClose shuts down its listener.
+	agent1.mu.Lock()
+	agent1.markClosedLocked()
+	agent1.mu.Unlock()
+
+	agent2, err := StartLeaseAgent(LeaseAgentConfig{SocketPath: sockPath, IdleTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("expected StartLeaseAgent to take over closing agent immediately, got: %v", err)
+	}
+	defer agent2.Close()
+
+	if err := (AgentClient{SocketPath: sockPath}).Ping(); err != nil {
+		t.Fatalf("replacement agent Ping failed: %v", err)
 	}
 }
