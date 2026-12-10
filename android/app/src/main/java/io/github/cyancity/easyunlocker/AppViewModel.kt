@@ -10,6 +10,7 @@ import io.github.cyancity.easyunlocker.crypto.SshCert
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.ApprovalValidation
+import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.BundleApprovedItem
@@ -23,13 +24,18 @@ import io.github.cyancity.easyunlocker.data.ImportOption
 import io.github.cyancity.easyunlocker.data.ItemListWire
 import io.github.cyancity.easyunlocker.data.JoinRequest
 import io.github.cyancity.easyunlocker.data.LegacyMigrationDecision
+import io.github.cyancity.easyunlocker.data.OnboardingSource
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.Pairing
 import io.github.cyancity.easyunlocker.data.PairingStore
 import io.github.cyancity.easyunlocker.data.PendingRequest
 import io.github.cyancity.easyunlocker.data.PendingSelection
+import io.github.cyancity.easyunlocker.data.PostAuthDecision
+import io.github.cyancity.easyunlocker.data.PostAuthDestination
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.ReservedItem
+import io.github.cyancity.easyunlocker.data.UnlockMethod
+import io.github.cyancity.easyunlocker.data.VaultAuthFlow
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
 import io.github.cyancity.easyunlocker.data.VaultRepository
@@ -43,7 +49,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-enum class Screen { Setup, Unlock, Vault, Item, Edit, Pair, Pairings, Settings, Pending, Approved, History, HistoryDetail, Import, Devices, Scan }
+enum class Screen { Setup, SetupSecurity, Unlock, Vault, Item, Edit, Pair, Pairings, Settings, Pending, Approved, History, HistoryDetail, Import, Devices, Scan }
 
 /** 别的网关上有几条待批准。只报数量——批准必须在收到请求的那台网关上做，所以按钮是「切过去」。 */
 data class OtherPending(val pairingId: String, val count: Int)
@@ -72,6 +78,9 @@ data class UiState(
     val activePairingId: String = "",
     val canFingerprint: Boolean = false,
     val hasPassword: Boolean = false,
+    val biometricSealError: String = "",
+    val biometricSealRequestId: Int = 0,
+    val onboardingSource: OnboardingSource = OnboardingSource.CREATE,
     val legacyRecoveryFiles: List<String> = emptyList(),
     val legacyRecoveryDeleteFailedPaths: List<String> = emptyList(),
     val legacyRecoverySheetOpen: Boolean = false,
@@ -138,6 +147,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 待导入条目（含明文密码）。只活在内存里，绝不进 UiState / 日志 / 文件。 */
     private var pendingImport: List<ImportCandidate> = emptyList()
+    private var sealRequestSeq = 0
 
     init {
         // 库每次落盘都把密文推一份到当前网关：broker 只保管 blob，桌面端拿它+恢复码/密码本地解开。
@@ -365,6 +375,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message = if (_state.value.pending.isNotEmpty() || _state.value.fromNotification) "有请求待批准" else "",
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
+            biometricSealError = "",
+            biometricSealRequestId = 0,
             legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().displayPaths,
             legacyRecoverySheetOpen = false,
             legacyRecoveryCodeRevealed = "",
@@ -373,26 +385,176 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    fun createVault() {
+    fun prepareBiometricKey() {
+        repo.prepareBiometricKey()
+    }
+
+    fun createVault(authSucceeded: Boolean = true, biometricUnavailableReason: String = "") {
         val code = _state.value.recoveryPreview
         bg {
-            repo.create(code)
-            main.post { openVault(Screen.Vault) }
+            val sealOutcome = repo.create(code, sealBiometric = authSucceeded)
+            val decision = VaultAuthFlow.decideAfterCreate(
+                sealOutcome = sealOutcome,
+                authSucceeded = authSucceeded,
+                unavailableReason = biometricUnavailableReason,
+            )
+            val toast = if (sealOutcome is BiometricSealOutcome.Sealed) {
+                "指纹封存已启用，请继续设置解锁密码"
+            } else {
+                decision.biometricSealError
+            }
+            main.post { applyPostAuth(decision, preferred = Screen.Vault, toastOverride = toast) }
         }
     }
 
     fun unlock(code: String) {
+        val urgent = _state.value.fromNotification || _state.value.pending.isNotEmpty()
         bg {
             repo.unlock(code)
-            main.post { openVault() }
+            val decision = VaultAuthFlow.decideAfterUnlock(
+                via = UnlockMethod.RECOVERY,
+                canFingerprint = repo.canFingerprint(),
+                hasPassword = repo.hasPassword(),
+                hasPendingOrNotification = urgent,
+            )
+            main.post { applyPostAuth(decision) }
         }
     }
 
     fun unlockWithPassword(password: String) {
+        val urgent = _state.value.fromNotification || _state.value.pending.isNotEmpty()
         bg {
             repo.unlockWithPassword(password)
-            main.post { openVault() }
+            val decision = VaultAuthFlow.decideAfterUnlock(
+                via = UnlockMethod.PASSWORD,
+                canFingerprint = repo.canFingerprint(),
+                hasPassword = repo.hasPassword(),
+                hasPendingOrNotification = urgent,
+            )
+            main.post { applyPostAuth(decision) }
         }
+    }
+
+    fun consumeBiometricSealRequest(requestId: Int) {
+        if (_state.value.biometricSealRequestId == requestId) {
+            _state.value = _state.value.copy(biometricSealRequestId = 0)
+        }
+    }
+
+    fun sealBiometricAfterAuth() {
+        bg {
+            val outcome = repo.sealBiometricWrap()
+            val ready = repo.canFingerprint()
+            main.post {
+                when (outcome) {
+                    BiometricSealOutcome.Sealed -> _state.value = _state.value.copy(
+                        canFingerprint = ready,
+                        biometricSealError = "",
+                        toast = "已启用指纹封存，下次可直接指纹解锁",
+                    )
+                    BiometricSealOutcome.NotAttempted -> {
+                        val msg = "指纹封存尚未完成，请点击「立即启用指纹封存」重试"
+                        _state.value = _state.value.copy(
+                            canFingerprint = ready,
+                            biometricSealError = msg,
+                            toast = msg,
+                        )
+                    }
+                    is BiometricSealOutcome.Failed -> {
+                        val msg = VaultAuthFlow.formatBiometricSealError(outcome.error)
+                        _state.value = _state.value.copy(
+                            canFingerprint = ready,
+                            biometricSealError = msg,
+                            toast = msg,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onBiometricSealCancelled(reason: String = "") {
+        val msg = VaultAuthFlow.formatBiometricCancelMessage(reason)
+        _state.value = _state.value.copy(
+            canFingerprint = repo.canFingerprint(),
+            biometricSealError = msg,
+            toast = msg,
+        )
+    }
+
+    fun onBiometricSealUnavailable(reason: String) {
+        val msg = reason.ifBlank { "当前设备未录入指纹或未开启锁屏，暂无法启用指纹封存" }
+        _state.value = _state.value.copy(
+            canFingerprint = repo.canFingerprint(),
+            biometricSealError = msg,
+            toast = msg,
+        )
+    }
+
+    fun completeOnboardingWithPassword(password: String, confirm: String) {
+        VaultAuthFlow.validatePassword(password, confirm)?.let { err ->
+            _state.value = _state.value.copy(formError = err)
+            return
+        }
+        _state.value = _state.value.copy(formError = "")
+        bg {
+            repo.setPassword(password)
+            pushVaultQuiet()
+            val hasBio = repo.canFingerprint()
+            main.post {
+                openVault(Screen.Vault)
+                _state.value = _state.value.copy(
+                    hasPassword = true,
+                    canFingerprint = hasBio,
+                    toast = if (hasBio) "保险库已就绪：已启用指纹和解锁密码" else "解锁密码已设置（可随时开启指纹封存）",
+                )
+            }
+        }
+    }
+
+    fun skipOnboardingPassword() {
+        val hasBio = repo.canFingerprint()
+        openVault(Screen.Vault)
+        _state.value = _state.value.copy(
+            toast = if (hasBio) {
+                "已跳过密码设置，可随时在「设置 → 解锁密码」中补设"
+            } else {
+                "已跳过密码设置且未启用指纹封存，建议在「设置」中补设"
+            },
+        )
+    }
+
+    private fun applyPostAuth(
+        decision: PostAuthDecision,
+        preferred: Screen? = null,
+        toastOverride: String? = null,
+    ) {
+        val nextSealReq = if (decision.shouldAutoPromptBiometricSeal) ++sealRequestSeq else 0
+        if (decision.destination == PostAuthDestination.SECURITY_ONBOARDING) {
+            pushVaultQuiet()
+            _state.value = _state.value.copy(
+                screen = Screen.SetupSecurity,
+                onboardingSource = decision.onboardingSource ?: OnboardingSource.CREATE,
+                items = repo.items(),
+                message = "",
+                formError = "",
+                fromNotification = false,
+                canFingerprint = repo.canFingerprint(),
+                hasPassword = repo.hasPassword(),
+                biometricSealError = decision.biometricSealError,
+                biometricSealRequestId = nextSealReq,
+                legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().displayPaths,
+                recoveryPreview = "",
+                toast = toastOverride ?: decision.biometricSealError.ifBlank { _state.value.toast },
+            )
+            return
+        }
+        openVault(preferred)
+        _state.value = _state.value.copy(
+            biometricSealError = decision.biometricSealError,
+            biometricSealRequestId = nextSealReq,
+            toast = toastOverride ?: _state.value.toast,
+        )
     }
 
     /** 解锁密码：批准时的兜底认证。设/改只在已解锁状态下进行。 */
@@ -472,6 +634,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             fromNotification = false,
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
+            biometricSealError = "",
+            biometricSealRequestId = 0,
             legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().displayPaths,
             recoveryPreview = "",
         )
@@ -596,15 +760,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(vaultImportPrompt = false)
     }
 
-    /** 覆盖式导入：写入备份文件、作废旧密码包，再用这份备份的恢复码解锁。 */
+    /** 覆盖式导入：写入备份文件、作废旧密码包与旧指纹封存，再用这份备份的恢复码解锁。 */
     fun confirmVaultImport(code: String) {
         val raw = pendingVaultBytes ?: return
         bg {
             repo.importBytes(raw, code)
+            val decision = VaultAuthFlow.decideAfterImport(
+                canFingerprint = repo.canFingerprint(),
+                hasPassword = repo.hasPassword(),
+            )
             main.post {
                 pendingVaultBytes = null
-                _state.value = _state.value.copy(vaultImportPrompt = false, toast = "备份已导入")
-                openVault(Screen.Vault)
+                _state.value = _state.value.copy(vaultImportPrompt = false)
+                applyPostAuth(decision, preferred = Screen.Vault, toastOverride = "备份已导入，请启用指纹并设置解锁密码")
             }
         }
     }

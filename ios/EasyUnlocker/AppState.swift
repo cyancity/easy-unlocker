@@ -19,6 +19,9 @@ final class AppState: ObservableObject {
     @Published var recoveryPreview = ""
     @Published var canFingerprint = false
     @Published var hasPassword = false
+    @Published var needsSecurityOnboarding = false
+    @Published var onboardingSource: OnboardingSource = .create
+    @Published var biometricSealError = ""
     @Published var legacyRecoveryFiles: [String] = []
     @Published var legacyRecoveryDeleteFailedPaths: [String] = []
     @Published var legacyRecoverySheetPresented = false
@@ -56,7 +59,7 @@ final class AppState: ObservableObject {
     @Published var lastExportAt = ""
     @Published var lastImportAt = ""
 
-    let repo = VaultRepository()
+    let repo: VaultRepository
     private let prefs = Prefs()
     private var historyStore: HistoryStore!
     private var pairingStore: PairingStore!
@@ -66,7 +69,8 @@ final class AppState: ObservableObject {
     private var pushToken = ""
     private var toastGen = 0
 
-    init() {
+    init(repo: VaultRepository = VaultRepository()) {
+        self.repo = repo
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("easy-unlocker", isDirectory: true)
         historyStore = HistoryStore(dir: dir)
@@ -84,6 +88,8 @@ final class AppState: ObservableObject {
         activePairingId = prefs.activePairingId
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
         hasPassword = repo.hasPassword()
+        needsSecurityOnboarding = false
+        biometricSealError = ""
         legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().paths
         haptics = prefs.haptics
         sound = prefs.sound
@@ -104,13 +110,62 @@ final class AppState: ObservableObject {
     func createVault() {
         let code = recoveryPreview
         holdVault()
-        confirmAuth("确认创建保险库") { [weak self] in
+        confirmAuth(
+            "启用 \(biometryName) 封存并创建保险库",
+            onCancel: { [weak self] reason in
+                guard let self else { return }
+                self.releaseVault()
+                let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                let msg = trimmed.isEmpty
+                    ? "已取消 \(self.biometryName) 确认，保险库尚未创建"
+                    : "未完成 \(self.biometryName) 确认（\(trimmed)），保险库尚未创建"
+                self.showToast(msg)
+            },
+            onUnavailable: { [weak self] in
+                guard let self else { return }
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let outcome = try await Task.detached {
+                            try self.repo.create(recoveryCode: code, sealBiometric: false)
+                        }.value
+                        self.releaseVault()
+                        let decision = VaultAuthFlow.decideAfterCreate(
+                            sealOutcome: outcome,
+                            authSucceeded: false,
+                            biometryName: self.biometryName,
+                            unavailableReason: "当前设备未开启或未录入 \(self.biometryName)，暂未启用生物识别封存"
+                        )
+                        self.applyPostAuth(decision, toastOverride: decision.biometricSealError)
+                    } catch {
+                        self.releaseVault()
+                        self.showToast(error.localizedDescription)
+                    }
+                }
+            }
+        ) { [weak self] in
             Task { [weak self] in
                 guard let self else { return }
                 do {
-                    try await Task.detached { try self.repo.create(recoveryCode: code) }.value
+                    let shouldSeal = !Self.uiTesting
+                    let outcome = try await Task.detached {
+                        try self.repo.create(recoveryCode: code, sealBiometric: shouldSeal)
+                    }.value
                     self.releaseVault()
-                    self.openVault()
+                    let decision = VaultAuthFlow.decideAfterCreate(
+                        sealOutcome: outcome,
+                        authSucceeded: true,
+                        biometryName: self.biometryName
+                    )
+                    let toast: String?
+                    if Self.uiTesting {
+                        toast = nil
+                    } else if outcome == .sealed {
+                        toast = "\(self.biometryName) 封存已启用，请继续设置解锁密码"
+                    } else {
+                        toast = decision.biometricSealError
+                    }
+                    self.applyPostAuth(decision, toastOverride: toast)
                 } catch {
                     self.releaseVault()
                     self.showToast(error.localizedDescription)
@@ -120,10 +175,17 @@ final class AppState: ObservableObject {
     }
 
     func unlock(recoveryCode: String) {
+        let hasPendingNow = !pending.isEmpty
         Task {
             do {
                 try await Task.detached { try self.repo.unlock(recoveryCode: recoveryCode) }.value
-                openVault()
+                let decision = VaultAuthFlow.decideAfterUnlock(
+                    via: .recovery,
+                    canFingerprint: !Self.uiTesting && repo.canFingerprint(),
+                    hasPassword: repo.hasPassword(),
+                    hasPending: hasPendingNow
+                )
+                applyPostAuth(decision)
             } catch { showToast(error.localizedDescription) }
         }
     }
@@ -138,11 +200,100 @@ final class AppState: ObservableObject {
     }
 
     func unlockWithPassword(_ password: String) {
+        let hasPendingNow = !pending.isEmpty
         Task {
             do {
                 try await Task.detached { try self.repo.unlockWithPassword(password) }.value
-                openVault()
+                let decision = VaultAuthFlow.decideAfterUnlock(
+                    via: .password,
+                    canFingerprint: !Self.uiTesting && repo.canFingerprint(),
+                    hasPassword: repo.hasPassword(),
+                    hasPending: hasPendingNow
+                )
+                applyPostAuth(decision)
             } catch { showToast(error.localizedDescription) }
+        }
+    }
+
+    func enableBiometricSeal(auto: Bool = false) {
+        if Self.uiTesting { return }
+        if canFingerprint {
+            if !auto { showToast("\(biometryName) 封存已启用") }
+            return
+        }
+        holdVault()
+        confirmAuth(
+            "启用 \(biometryName) 快速解锁",
+            onCancel: { [weak self] reason in
+                guard let self else { return }
+                self.releaseVault()
+                let msg = VaultAuthFlow.formatBiometricCancelMessage(reason, biometryName: self.biometryName)
+                self.canFingerprint = !Self.uiTesting && self.repo.canFingerprint()
+                self.biometricSealError = msg
+                self.showToast(msg)
+            },
+            onUnavailable: { [weak self] in
+                guard let self else { return }
+                self.releaseVault()
+                let msg = "当前设备未开启或未录入 \(self.biometryName)，暂无法启用生物识别封存"
+                self.canFingerprint = !Self.uiTesting && self.repo.canFingerprint()
+                self.biometricSealError = msg
+                self.showToast(msg)
+            }
+        ) { [weak self] in
+            Task { [weak self] in
+                guard let self else { return }
+                let outcome = await Task.detached { self.repo.sealBiometricWrap() }.value
+                self.releaseVault()
+                self.applyBiometricSealOutcome(outcome)
+            }
+        }
+    }
+
+    func applyBiometricSealOutcome(_ outcome: BiometricSealOutcome) {
+        let ready = !Self.uiTesting && repo.canFingerprint()
+        canFingerprint = ready
+        switch outcome {
+        case .sealed:
+            biometricSealError = ""
+            showToast("已启用 \(biometryName) 封存，下次可直接快速解锁")
+        case .notAttempted:
+            let msg = "尚未完成 \(biometryName) 封存，请点击「立即启用 \(biometryName) 封存」重试"
+            biometricSealError = msg
+            showToast(msg)
+        case .failed(let detail):
+            let msg = VaultAuthFlow.formatBiometricSealError(detail, biometryName: biometryName)
+            biometricSealError = msg
+            showToast(msg)
+        }
+    }
+
+    @discardableResult
+    func completeOnboardingWithPassword(_ password: String, confirm: String) -> String? {
+        if let err = VaultAuthFlow.validatePassword(password, confirm: confirm) {
+            return err
+        }
+        Task {
+            do {
+                try await Task.detached { try self.repo.setPassword(password) }.value
+                hasPassword = true
+                needsSecurityOnboarding = false
+                let bioReady = !Self.uiTesting && repo.canFingerprint()
+                canFingerprint = bioReady
+                showToast(bioReady ? "保险库已就绪：已启用 \(biometryName) 和解锁密码" : "解锁密码已设置（可随时启用 \(biometryName) 封存）")
+            } catch {
+                showToast(error.localizedDescription)
+            }
+        }
+        return nil
+    }
+
+    func skipOnboardingPassword() {
+        needsSecurityOnboarding = false
+        if canFingerprint {
+            showToast("已跳过密码设置，可随时在「设置 → 解锁密码」中补设")
+        } else {
+            showToast("已跳过密码设置且未启用 \(biometryName) 封存，建议在「设置」中补设")
         }
     }
 
@@ -170,6 +321,8 @@ final class AppState: ObservableObject {
         message = pending.isEmpty ? "" : "有请求待批准"
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
         hasPassword = repo.hasPassword()
+        needsSecurityOnboarding = false
+        biometricSealError = ""
         legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().paths
         legacyRecoverySheetPresented = false
         legacyRecoveryCodeRevealed = ""
@@ -253,8 +406,26 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func openVault() {
-        let bioWasReady = canFingerprint
+    private func applyPostAuth(_ decision: PostAuthDecision, toastOverride: String? = nil) {
+        let showOnboarding = decision.destination == .securityOnboarding
+            && (!Self.uiTesting || decision.onboardingSource == .create)
+        openVault(
+            enterOnboarding: showOnboarding,
+            source: decision.onboardingSource ?? .create,
+            sealError: decision.biometricSealError,
+            toastOverride: toastOverride
+        )
+        if decision.shouldAutoPromptBiometricSeal && !Self.uiTesting {
+            enableBiometricSeal(auto: true)
+        }
+    }
+
+    private func openVault(
+        enterOnboarding: Bool = false,
+        source: OnboardingSource = .create,
+        sealError: String = "",
+        toastOverride: String? = nil
+    ) {
         vaultExists = true
         unlocked = true
         recoveryPreview = ""
@@ -262,13 +433,15 @@ final class AppState: ObservableObject {
         items = repo.items()
         message = ""
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
-        // 密码/恢复码解锁成功后若刚写好生物封存，提示一句——下次开 app 直接刷脸/指纹。
-        if !bioWasReady && canFingerprint && !Self.uiTesting {
-            showToast("已启用 \(biometryName) 快速解锁")
-        }
         hasPassword = repo.hasPassword()
-        // 有遗留 pending 时跳到待批准；UI 测试里禁止自动跳 tab（会把设置页顶掉）
-        if !pending.isEmpty && !Self.uiTesting { selectedTab = 1 }
+        needsSecurityOnboarding = enterOnboarding
+        onboardingSource = source
+        biometricSealError = canFingerprint ? "" : sealError
+        if let toastOverride, !toastOverride.isEmpty {
+            showToast(toastOverride)
+        }
+        // 有遗留 pending 时跳到待批准；UI 测试里或正在引导配密码时禁止自动跳 tab
+        if !pending.isEmpty && !enterOnboarding && !Self.uiTesting { selectedTab = 1 }
         startPolling()
         silentRefresh(showLoading: pending.isEmpty)
     }
@@ -723,19 +896,32 @@ final class AppState: ObservableObject {
     }
 
     /// 生物认证闸门（对齐 Android confirmBiometric）：有 Face ID/Touch ID 就过，
-    /// 没有生物认证的设备直接放行（密码批准是另一条路）。
-    func confirmAuth(_ reason: String, completion: @escaping () -> Void) {
+    /// 取消或不可用时通过回调明确告知调用方，绝不静默丢弃失败或泄漏 vaultHold。
+    func confirmAuth(
+        _ reason: String,
+        onCancel: ((String) -> Void)? = nil,
+        onUnavailable: (() -> Void)? = nil,
+        completion: @escaping () -> Void
+    ) {
         if Self.uiTesting { completion(); return }
         let ctx = LAContext()
         var err: NSError?
         guard ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) else {
-            completion()
+            if let onUnavailable {
+                onUnavailable()
+            } else {
+                completion()
+            }
             return
         }
         ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
-                           localizedReason: reason) { ok, _ in
+                           localizedReason: reason) { ok, authErr in
             Task { @MainActor in
-                if ok { completion() }
+                if ok {
+                    completion()
+                } else {
+                    onCancel?(authErr?.localizedDescription ?? "")
+                }
             }
         }
     }

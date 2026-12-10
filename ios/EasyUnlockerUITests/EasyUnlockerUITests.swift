@@ -175,7 +175,7 @@ final class EasyUnlockerUITests: XCTestCase {
         }
     }
 
-    /// 三种初始态：未建库（建库+FaceID信号兜底）/ 已锁（恢复码或密码）/ 已解锁。
+    /// 三种初始态：未建库（建库→安全引导→跳过密码）/ 已锁（恢复码或密码）/ 已解锁。
     func ensureVault() {
         captureRecoveryCode()
         if app.buttons["创建保险库"].waitForExistence(timeout: 4) {
@@ -184,8 +184,12 @@ final class EasyUnlockerUITests: XCTestCase {
                 confirm.tap()
             }
             app.buttons["创建保险库"].tap()
+            let skipPw = app.buttons["onboarding.skipPassword"]
+            if skipPw.waitForExistence(timeout: 8) {
+                skipPw.tap()
+            }
         }
-        // 已锁：输入框藏在「用解锁密码/用恢复码」后面，先展开再输
+        // 已锁：主入口按可用状态直接展开（密码或恢复码），否则先点次级入口展开
         let pwField = app.secureTextFields["unlock.pw"]
         let recField = app.textFields["unlock.recovery"]
         if !pwField.waitForExistence(timeout: 2) && app.buttons["用解锁密码"].exists {
@@ -194,7 +198,8 @@ final class EasyUnlockerUITests: XCTestCase {
         if pwField.waitForExistence(timeout: 2) {
             pwField.tap()
             pwField.typeText(Self.unlockPw)
-            app.buttons["确认"].tap()
+            let submit = app.buttons["unlock.pw.submit"]
+            if submit.exists { submit.tap() } else { app.buttons["确认"].tap() }
         } else {
             if !recField.waitForExistence(timeout: 2) && app.buttons["用恢复码"].exists {
                 app.buttons["用恢复码"].tap()
@@ -202,8 +207,13 @@ final class EasyUnlockerUITests: XCTestCase {
             if let code = Self.recoveryCode, recField.waitForExistence(timeout: 2) {
                 recField.tap()
                 recField.typeText(code)
-                app.buttons["解锁"].tap()
+                let submit = app.buttons["unlock.recovery.submit"]
+                if submit.exists { submit.tap() } else { app.buttons["解锁"].tap() }
             }
+        }
+        let skipPwAfterUnlock = app.buttons["onboarding.skipPassword"]
+        if skipPwAfterUnlock.waitForExistence(timeout: 2) {
+            skipPwAfterUnlock.tap()
         }
         if !exists("条目", timeout: 45) {
             let shot = XCTAttachment(screenshot: app.screenshot())

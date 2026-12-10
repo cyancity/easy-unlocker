@@ -36,6 +36,33 @@ class VaultRepository internal constructor(
     fun exists(): Boolean = file.exists()
     fun canFingerprint(): Boolean = wrap.hasWrap()
 
+    /**
+     * Ensures the Keystore wrap key exists before launching BiometricPrompt,
+     * so the hardware authentication token timestamp is guaranteed >= key creation time.
+     */
+    fun prepareBiometricKey() {
+        runCatching { wrap.prepareKey() }
+    }
+
+    /**
+     * Explicitly seals the in-memory vault key into Keystore-backed vault.wrap.
+     * Never swallows failures: returns Sealed only after wrapFile exists on disk.
+     */
+    @Synchronized
+    fun sealBiometricWrap(): BiometricSealOutcome {
+        val k = key ?: return BiometricSealOutcome.Failed(IllegalStateException("保险库已上锁，请先解锁"))
+        return try {
+            wrap.wrap(k)
+            if (wrap.hasWrap()) {
+                BiometricSealOutcome.Sealed
+            } else {
+                BiometricSealOutcome.Failed(IllegalStateException("指纹封存文件未写入"))
+            }
+        } catch (e: Throwable) {
+            BiometricSealOutcome.Failed(e)
+        }
+    }
+
     fun inspectLegacyRecoveryFiles(): LegacyRecoveryStatus =
         RecoveryStorage.inspectLegacyPlaintextFiles(filesDir, externalDocsDir)
 
@@ -54,22 +81,32 @@ class VaultRepository internal constructor(
 
     fun isUnlocked(): Boolean = key != null
 
-    fun create(recoveryCode: String) {
+    @Synchronized
+    fun create(recoveryCode: String, sealBiometric: Boolean = true): BiometricSealOutcome {
         val salt = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
         val recovery = VaultCrypto.normalizeRecovery(recoveryCode)
-        val derived = VaultCrypto.deriveKey(recovery, salt, 3, 64 * 1024)
-        recovery.fill(0)
+        val derived = try {
+            VaultCrypto.deriveKey(recovery, salt, 3, 64 * 1024)
+        } finally {
+            recovery.fill(0)
+        }
         val fresh = VaultPlaintext(vaultId = UUID.randomUUID().toString())
-        persist(derived, salt, 3, 64 * 1024, fresh)
+        try {
+            persist(derived, salt, 3, 64 * 1024, fresh)
+        } catch (e: Throwable) {
+            derived.fill(0)
+            throw e
+        }
+        key?.fill(0)
         key = derived
         cache = fresh
         passwordWrap.clear()
-        runCatching { wrap.wrap(derived) }
+        wrap.clear()
+        return if (sealBiometric) sealBiometricWrap() else BiometricSealOutcome.NotAttempted
     }
 
     fun unlock(recoveryCode: String) {
         openWithDerived(unlockFromRecovery(recoveryCode))
-        runCatching { wrap.wrap(key!!) }
     }
 
     fun unlockWithFingerprint() {
@@ -87,6 +124,9 @@ class VaultRepository internal constructor(
     fun setPassword(password: String) {
         val k = key ?: error("locked")
         require(password.isNotBlank()) { "密码不能为空" }
+        require(password.length >= VaultAuthFlow.MIN_PASSWORD_LENGTH) {
+            "解锁密码至少 ${VaultAuthFlow.MIN_PASSWORD_LENGTH} 位"
+        }
         passwordWrap.wrap(k, password)
     }
 
@@ -101,7 +141,6 @@ class VaultRepository internal constructor(
             error("密码不对")
         }
         openWithDerived(derived)
-        runCatching { wrap.wrap(key!!) }
     }
 
     /**
@@ -124,17 +163,32 @@ class VaultRepository internal constructor(
     private fun unlockFromRecovery(recoveryCode: String): ByteArray {
         val parsed = readFile()
         val recovery = VaultCrypto.normalizeRecovery(recoveryCode)
-        val derived = VaultCrypto.deriveKey(recovery, VaultCrypto.unb64(parsed.salt), parsed.ops, parsed.memKiB)
-        recovery.fill(0)
-        return derived
+        return try {
+            VaultCrypto.deriveKey(recovery, VaultCrypto.unb64(parsed.salt), parsed.ops, parsed.memKiB)
+        } finally {
+            recovery.fill(0)
+        }
     }
 
     @Synchronized
     private fun openWithDerived(derived: ByteArray) {
         val parsed = readFile()
-        val plain = VaultCrypto.decryptVault(derived, VaultCrypto.unb64(parsed.nonce), VaultCrypto.unb64(parsed.ciphertext))
+        val plain = try {
+            VaultCrypto.decryptVault(derived, VaultCrypto.unb64(parsed.nonce), VaultCrypto.unb64(parsed.ciphertext))
+        } catch (e: Throwable) {
+            derived.fill(0)
+            throw e
+        }
+        var decoded = try {
+            decodePlain(String(plain, Charsets.UTF_8))
+        } catch (e: Throwable) {
+            derived.fill(0)
+            throw e
+        } finally {
+            plain.fill(0)
+        }
+        key?.fill(0)
         key = derived
-        var decoded = decodePlain(String(plain, Charsets.UTF_8))
         // 老库没有 vault_id：解锁时补一个并落盘，之后配对就能声明租户。
         if (decoded.vaultId.isBlank()) {
             decoded = decoded.copy(vaultId = UUID.randomUUID().toString())
@@ -280,12 +334,42 @@ class VaultRepository internal constructor(
      */
     var onSaved: (() -> Unit)? = null
 
+    @Synchronized
     fun importBytes(raw: ByteArray, recoveryCode: String) {
+        val parsed = parseVaultFile(String(raw, Charsets.UTF_8))
+        val recovery = VaultCrypto.normalizeRecovery(recoveryCode)
+        val derived = try {
+            VaultCrypto.deriveKey(recovery, VaultCrypto.unb64(parsed.salt), parsed.ops, parsed.memKiB)
+        } finally {
+            recovery.fill(0)
+        }
+        val plain = try {
+            VaultCrypto.decryptVault(derived, VaultCrypto.unb64(parsed.nonce), VaultCrypto.unb64(parsed.ciphertext))
+        } catch (e: Throwable) {
+            derived.fill(0)
+            throw e
+        }
+        val decoded = try {
+            decodePlain(String(plain, Charsets.UTF_8))
+        } catch (e: Throwable) {
+            derived.fill(0)
+            throw e
+        } finally {
+            plain.fill(0)
+        }
+        // 解密校验通过后才覆盖原库并作废旧密码包和旧指纹封存，避免输错恢复码毁掉原库。
         file.writeBytes(raw)
-        // 换库等于换钥匙：旧密码包出来的还是上一个库的 key，必须作废。
         passwordWrap.clear()
-        unlock(recoveryCode)
-        onSaved?.invoke()
+        wrap.clear()
+        key?.fill(0)
+        key = derived
+        if (decoded.vaultId.isBlank()) {
+            val withId = decoded.copy(vaultId = UUID.randomUUID().toString())
+            save(withId)
+        } else {
+            cache = decoded
+            onSaved?.invoke()
+        }
     }
 
     @Synchronized
@@ -311,8 +395,10 @@ class VaultRepository internal constructor(
         onSaved?.invoke()
     }
 
-    private fun readFile(): VaultFile {
-        val obj = JSONObject(file.readText())
+    private fun readFile(): VaultFile = parseVaultFile(file.readText())
+
+    private fun parseVaultFile(raw: String): VaultFile {
+        val obj = JSONObject(raw)
         return VaultFile(
             v = obj.optInt("v", 1),
             kdf = obj.optString("kdf", "argon2id"),

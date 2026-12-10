@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.cyancity.easyunlocker.R
 import io.github.cyancity.easyunlocker.UiState
+import io.github.cyancity.easyunlocker.data.VaultAuthFlow
 
 @Composable
 fun SetupPane(
@@ -109,6 +110,13 @@ fun SetupPane(
                 lineHeight = 18.sp,
                 modifier = Modifier.padding(top = 6.dp),
             )
+            Text(
+                "下一步将立即引导启用指纹封存并设置解锁密码，完成后即可日常快捷解锁。",
+                color = Tokens.muted,
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -140,7 +148,7 @@ fun SetupPane(
             }
         }
         ActionsColumn {
-            PrimaryButton("指纹确认并创建", enabled = savedConfirmed, onClick = onCreate)
+            PrimaryButton("下一步：指纹封存并创建", enabled = savedConfirmed, onClick = onCreate)
             QuietButton("导入已有备份", onClick = onImport)
         }
     }
@@ -332,9 +340,13 @@ fun UnlockPane(
     onUnlock: (String) -> Unit,
     onUnlockPassword: (String) -> Unit,
 ) {
+    val plan = VaultAuthFlow.resolveUnlockScreen(
+        canFingerprint = state.canFingerprint,
+        hasPassword = state.hasPassword,
+    )
     val auto = state.canFingerprint && (state.pending.isNotEmpty() || state.fromNotification)
     var asked by remember { mutableStateOf(false) }
-    var showRecovery by remember { mutableStateOf(false) }
+    var showRecovery by remember(plan.expandRecoveryByDefault) { mutableStateOf(plan.expandRecoveryByDefault) }
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     LaunchedEffect(auto) {
@@ -350,23 +362,42 @@ fun UnlockPane(
     val pending = state.pending
     Column(Modifier.fillMaxSize()) {
         Column(
-            Modifier.weight(1f).fillMaxWidth().padding(horizontal = Dimens.page),
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = Dimens.page, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Box(Modifier.size(148.dp).clip(CircleShape).background(Tokens.accentQuiet))
-                Box(
-                    Modifier
-                        .size(132.dp)
-                        .clip(CircleShape)
-                        .border(1.5.dp, Tokens.accent, CircleShape)
-                        .clickable(role = Role.Button, onClick = onFingerprint)
-                        .semantics { contentDescription = "指纹解锁" }
-                        .focusRing(66.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(UnlockerIcons.Fingerprint, contentDescription = null, tint = Tokens.accentText, modifier = Modifier.size(52.dp))
+            if (plan.showFingerprintPrimary) {
+                Box(contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(148.dp).clip(CircleShape).background(Tokens.accentQuiet))
+                    Box(
+                        Modifier
+                            .size(132.dp)
+                            .clip(CircleShape)
+                            .border(1.5.dp, Tokens.accent, CircleShape)
+                            .clickable(role = Role.Button, onClick = onFingerprint)
+                            .semantics { contentDescription = "指纹解锁" }
+                            .focusRing(66.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(UnlockerIcons.Fingerprint, contentDescription = null, tint = Tokens.accentText, modifier = Modifier.size(52.dp))
+                    }
+                }
+            } else {
+                Box(contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(116.dp).clip(CircleShape).background(Tokens.raised))
+                    Box(
+                        Modifier
+                            .size(100.dp)
+                            .clip(CircleShape)
+                            .border(1.dp, Tokens.borderStrong, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(UnlockerIcons.Lock, contentDescription = null, tint = Tokens.muted, modifier = Modifier.size(40.dp))
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))
@@ -389,16 +420,51 @@ fun UnlockPane(
                     modifier = Modifier.padding(top = 8.dp),
                 )
             }
+            if (plan.fingerprintUnavailableHint.isNotBlank()) {
+                Text(
+                    plan.fingerprintUnavailableHint,
+                    color = Tokens.muted,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 10.dp, start = 12.dp, end = 12.dp),
+                )
+            }
         }
         ActionsColumn {
-            PrimaryButton("指纹解锁", onClick = onFingerprint)
-            if (state.hasPassword) {
-                Field(password, { password = it }, "解锁密码", placeholder = "输入解锁密码", secret = true)
-                QuietButton("密码解锁") { onUnlockPassword(password) }
+            if (plan.showFingerprintPrimary) {
+                PrimaryButton("指纹解锁", onClick = onFingerprint)
             }
-            if (showRecovery) {
+            if (plan.showPasswordSection) {
+                Field(password, { password = it }, "解锁密码", placeholder = "输入解锁密码", secret = true)
+                if (plan.passwordIsPrimary) {
+                    PrimaryButton("密码解锁", enabled = password.isNotBlank()) {
+                        val pw = password
+                        password = ""
+                        onUnlockPassword(pw)
+                    }
+                } else {
+                    QuietButton("密码解锁") {
+                        val pw = password
+                        password = ""
+                        onUnlockPassword(pw)
+                    }
+                }
+            }
+            if (plan.recoveryIsPrimary) {
                 Field(code, { code = it }, "恢复码", placeholder = "粘贴恢复码")
-                QuietButton("用恢复码解锁") { onUnlock(code) }
+                PrimaryButton("用恢复码解锁", enabled = code.isNotBlank()) {
+                    val c = code
+                    code = ""
+                    onUnlock(c)
+                }
+            } else if (showRecovery) {
+                Field(code, { code = it }, "恢复码", placeholder = "粘贴恢复码")
+                QuietButton("用恢复码解锁") {
+                    val c = code
+                    code = ""
+                    onUnlock(c)
+                }
             } else {
                 DeclineButton("用恢复码") { showRecovery = true }
             }

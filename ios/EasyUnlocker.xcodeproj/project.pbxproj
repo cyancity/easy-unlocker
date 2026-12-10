@@ -12,6 +12,7 @@
 		1B7045B1B1A75B9790E2E265 /* PendingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBA9AD5B34DC57B398846192 /* PendingView.swift */; };
 		1BF58379621D5097BE975CD8 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFF32D017FA45973913F18D6 /* Theme.swift */; };
 		2227A707114C550F8123C15C /* encoding.c in Sources */ = {isa = PBXBuildFile; fileRef = 217D7EF5A3A75970ACBE1C28 /* encoding.c */; };
+		2E322D1CAC9B52AF8E6E8A31 /* VaultAuthFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E08EAEE2E965969A979D4EA /* VaultAuthFlow.swift */; };
 		311019EE5DAB5A34B93CCA2C /* argon2.c in Sources */ = {isa = PBXBuildFile; fileRef = 239DC66B3B3F5CB2AFCDE3C7 /* argon2.c */; };
 		32A68CBFCC6A5BB2956DE226 /* ref.c in Sources */ = {isa = PBXBuildFile; fileRef = BB19799D3542516597A6AA78 /* ref.c */; };
 		3DC06DAC0A435AE79867731B /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D876CACEFDF5A488095A36B /* Components.swift */; };
@@ -31,6 +32,7 @@
 		74615DFC90675B2BAC0EEE0D /* HistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 554F962CF55B5E7F980425DA /* HistoryView.swift */; };
 		77C4C2FB88D959AEA57127A8 /* VaultCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC8C76AE302450949777A7CD /* VaultCrypto.swift */; };
 		87F7DBED1B345E3B88E52D54 /* Argon2.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58AF9023FBB152D4BB422DD8 /* Argon2.swift */; };
+		97E658CF256E59319669AFA5 /* SetupSecurityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21F2BDEEBEEA56DD8D9A9689 /* SetupSecurityView.swift */; };
 		A8EE9CAEBBC953D69EB71847 /* VaultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDA27A82DC675544BA73646C /* VaultView.swift */; };
 		AD9095295E9153F79BA0A5D5 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73ED1A11455958C5B8E57B20 /* SettingsView.swift */; };
 		AF390623A2F25981962FB2A6 /* EasyUnlockerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B623060F6D2591A83C9AC30 /* EasyUnlockerUITests.swift */; };
@@ -50,9 +52,11 @@
 /* Begin PBXFileReference section */
 		03F510BE0D12553B8043648E /* EasyUnlockerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyUnlockerApp.swift; sourceTree = "<group>"; };
 		0DDF2755A68B50E892547E95 /* thread.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = thread.c; sourceTree = "<group>"; };
+		0E08EAEE2E965969A979D4EA /* VaultAuthFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultAuthFlow.swift; sourceTree = "<group>"; };
 		0FFE535C64E85503A48D2241 /* EasyUnlockerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = EasyUnlockerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		1A2D03BA79955E5991F3781D /* BrokerClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrokerClient.swift; sourceTree = "<group>"; };
 		217D7EF5A3A75970ACBE1C28 /* encoding.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = encoding.c; sourceTree = "<group>"; };
+		21F2BDEEBEEA56DD8D9A9689 /* SetupSecurityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupSecurityView.swift; sourceTree = "<group>"; };
 		239DC66B3B3F5CB2AFCDE3C7 /* argon2.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = argon2.c; sourceTree = "<group>"; };
 		242DACA7862F57369E4CDEF6 /* PairingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingStore.swift; sourceTree = "<group>"; };
 		27FFA7067A68540E9DC869F2 /* EasyUnlockerUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = EasyUnlockerUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -193,6 +197,7 @@
 				C27B339B95595772B71D7EFE /* KeychainWrap.swift */,
 				242DACA7862F57369E4CDEF6 /* PairingStore.swift */,
 				F59F7E8557A0519194E93464 /* Prefs.swift */,
+				0E08EAEE2E965969A979D4EA /* VaultAuthFlow.swift */,
 				9FA45FBD71FD5890A1FBE9C4 /* VaultRepository.swift */,
 			);
 			path = Data;
@@ -228,6 +233,7 @@
 				BBA9AD5B34DC57B398846192 /* PendingView.swift */,
 				DBCA472B6E0A5B9E844C85EA /* RootView.swift */,
 				73ED1A11455958C5B8E57B20 /* SettingsView.swift */,
+				21F2BDEEBEEA56DD8D9A9689 /* SetupSecurityView.swift */,
 				90BF294DDB3457C09EEE722C /* UnlockView.swift */,
 				FDA27A82DC675544BA73646C /* VaultView.swift */,
 			);
@@ -387,6 +393,7 @@
 				F4DC0820446F5F91B431641D /* KeychainWrap.swift in Sources */,
 				FF52AAC7687D54E88FF70534 /* PairingStore.swift in Sources */,
 				4F79D96620045D46813A1A4C /* Prefs.swift in Sources */,
+				2E322D1CAC9B52AF8E6E8A31 /* VaultAuthFlow.swift in Sources */,
 				F30EB38604155137BF5C0817 /* VaultRepository.swift in Sources */,
 				5A8F9E3875145BBD9162DA56 /* EasyUnlockerApp.swift in Sources */,
 				114A2853514E59D2B3F2D682 /* Models.swift in Sources */,
@@ -407,6 +414,7 @@
 				1B7045B1B1A75B9790E2E265 /* PendingView.swift in Sources */,
 				DCA38E439CC75A0ABC890A3C /* RootView.swift in Sources */,
 				AD9095295E9153F79BA0A5D5 /* SettingsView.swift in Sources */,
+				97E658CF256E59319669AFA5 /* SetupSecurityView.swift in Sources */,
 				5FC139D4E1785E87BDDA2ECC /* UnlockView.swift in Sources */,
 				A8EE9CAEBBC953D69EB71847 /* VaultView.swift in Sources */,
 			);

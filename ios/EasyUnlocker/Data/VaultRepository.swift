@@ -61,7 +61,7 @@ final class VaultRepository {
     private let dir: URL
     private let publicDocsDir: URL
     private let file: URL
-    private let wrap = KeychainWrap()
+    private let wrap: VaultKeyWrapping
     private let passwordWrapFile: URL
     private let recoveryInternal: URL
 
@@ -73,10 +73,10 @@ final class VaultRepository {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("easy-unlocker", isDirectory: true)
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        self.init(baseDir: dir, publicDocsDir: docs)
+        self.init(baseDir: dir, publicDocsDir: docs, wrap: KeychainWrap())
     }
 
-    init(baseDir: URL, publicDocsDir: URL) {
+    init(baseDir: URL, publicDocsDir: URL, wrap: VaultKeyWrapping = KeychainWrap()) {
         var dir = baseDir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var values = URLResourceValues()
@@ -84,6 +84,7 @@ final class VaultRepository {
         try? dir.setResourceValues(values)
         self.dir = dir
         self.publicDocsDir = publicDocsDir
+        self.wrap = wrap
         file = dir.appendingPathComponent("vault.eu1")
         passwordWrapFile = dir.appendingPathComponent("password.wrap")
         recoveryInternal = dir.appendingPathComponent("recovery.txt")
@@ -161,24 +162,44 @@ final class VaultRepository {
         cache = nil
     }
 
-    func create(recoveryCode: String) throws {
+    /// 显式执行生物识别封存并验证结果；绝不静默吞错。
+    func sealBiometricWrap() -> BiometricSealOutcome {
+        guard let k = key else {
+            return .failed("保险库已上锁，请先解锁")
+        }
+        do {
+            try wrap.wrapKey(k)
+            return wrap.hasWrap() ? .sealed : .failed("生物识别封存未写入")
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func create(recoveryCode: String, sealBiometric: Bool = true) throws -> BiometricSealOutcome {
         var salt = Data(count: 16)
         _ = salt.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
         var recovery = try VaultCrypto.normalizeRecovery(recoveryCode)
-        let derived = try VaultCrypto.deriveKey(recovery: recovery, salt: salt, ops: 3, memKiB: 64 * 1024)
-        recovery.resetBytes(in: 0..<recovery.count)
+        defer { recovery.resetBytes(in: 0..<recovery.count) }
+        var derived = try VaultCrypto.deriveKey(recovery: recovery, salt: salt, ops: 3, memKiB: 64 * 1024)
         let fresh = VaultPlaintext(vaultId: UUID().uuidString)
-        try persist(derived: derived, salt: salt, ops: 3, memKiB: 64 * 1024, vault: fresh)
+        do {
+            try persist(derived: derived, salt: salt, ops: 3, memKiB: 64 * 1024, vault: fresh)
+        } catch {
+            derived.resetBytes(in: 0..<derived.count)
+            throw error
+        }
+        if let count = key?.count { key?.resetBytes(in: 0..<count) }
         key = derived
         cache = fresh
         clearPassword()
-        wrap.wrap(derived)
+        wrap.clear()
+        return sealBiometric ? sealBiometricWrap() : .notAttempted
     }
 
     func unlock(recoveryCode: String) throws {
         let derived = try unlockFromRecovery(recoveryCode)
         try openWithDerived(derived)
-        wrap.wrap(key!)
     }
 
     func unlockWithFingerprint() throws {
@@ -213,7 +234,6 @@ final class VaultRepository {
             throw EuError.badInput("密码不对")
         }
         try openWithDerived(derived)
-        wrap.wrap(key!)
     }
 
     /// 批准时的密码兜底：解一层 wrap 与内存里的 key 常数时间比对。
@@ -231,7 +251,9 @@ final class VaultRepository {
     private func passwordWrap(vaultKey: Data, password: String) throws {
         var salt = Data(count: 16)
         _ = salt.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
-        var derived = try Argon2.deriveKey(password: Data(password.utf8), salt: salt, ops: 3, memKiB: 64 * 1024)
+        var pwData = Data(password.utf8)
+        defer { pwData.resetBytes(in: 0..<pwData.count) }
+        var derived = try Argon2.deriveKey(password: pwData, salt: salt, ops: 3, memKiB: 64 * 1024)
         defer { derived.resetBytes(in: 0..<derived.count) }
         let box = try AES.GCM.seal(vaultKey, using: SymmetricKey(data: derived), authenticating: passwordAAD)
         let obj: [String: Any] = [
@@ -252,8 +274,10 @@ final class VaultRepository {
               let ctB64 = obj["ct"] as? String, let ct = Data(base64Encoded: ctB64) else {
             throw EuError.badInput("密码文件损坏")
         }
+        var pwData = Data(password.utf8)
+        defer { pwData.resetBytes(in: 0..<pwData.count) }
         var derived = try Argon2.deriveKey(
-            password: Data(password.utf8), salt: salt,
+            password: pwData, salt: salt,
             ops: UInt32(obj["ops"] as? Int ?? 3), memKiB: UInt32(obj["memKiB"] as? Int ?? 64 * 1024)
         )
         defer { derived.resetBytes(in: 0..<derived.count) }
@@ -407,14 +431,30 @@ final class VaultRepository {
     }
 
     private func openWithDerived(_ derived: Data) throws {
+        var derivedCopy = derived
         let parsed = try readFile()
         guard let nonce = VaultCrypto.unb64(parsed.nonce),
               let ciphertext = VaultCrypto.unb64(parsed.ciphertext) else {
+            derivedCopy.resetBytes(in: 0..<derivedCopy.count)
             throw EuError.badInput("保险库文件损坏")
         }
-        let plain = try VaultCrypto.decryptVault(key: derived, nonce: nonce, ciphertext: ciphertext)
-        var decoded = try JSONDecoder().decode(VaultPlaintext.self, from: plain)
-        key = derived
+        var plain: Data
+        do {
+            plain = try VaultCrypto.decryptVault(key: derivedCopy, nonce: nonce, ciphertext: ciphertext)
+        } catch {
+            derivedCopy.resetBytes(in: 0..<derivedCopy.count)
+            throw error
+        }
+        defer { plain.resetBytes(in: 0..<plain.count) }
+        var decoded: VaultPlaintext
+        do {
+            decoded = try JSONDecoder().decode(VaultPlaintext.self, from: plain)
+        } catch {
+            derivedCopy.resetBytes(in: 0..<derivedCopy.count)
+            throw error
+        }
+        if let count = key?.count { key?.resetBytes(in: 0..<count) }
+        key = derivedCopy
         cache = decoded
         // 老库没有 vault_id：解锁时补一个并落盘，之后配对就能声明租户（对齐安卓）。
         if decoded.vaultId.isEmpty {

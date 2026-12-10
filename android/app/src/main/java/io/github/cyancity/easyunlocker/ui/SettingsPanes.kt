@@ -49,6 +49,7 @@ import io.github.cyancity.easyunlocker.data.HistoryEntry
 import io.github.cyancity.easyunlocker.data.ImportOption
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.Pairing
+import io.github.cyancity.easyunlocker.data.VaultAuthFlow
 import io.github.cyancity.easyunlocker.data.deviceDate
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -66,6 +67,7 @@ fun SettingsPane(
     onHaptics: (Boolean) -> Unit,
     onSound: (Boolean) -> Unit,
     onAutoClose: () -> Unit,
+    onEnableBiometricSeal: () -> Unit,
     onPassword: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize()) {
@@ -94,6 +96,11 @@ fun SettingsPane(
                         else -> "${state.devices.size} 台已配对"
                     },
                     onClick = onDevices,
+                )
+                SettingRow(
+                    label = "指纹封存",
+                    value = if (state.canFingerprint) "已启用" else "未启用 · 立即启用",
+                    onClick = onEnableBiometricSeal,
                 )
                 SettingRow(
                     label = "解锁密码",
@@ -401,8 +408,13 @@ fun PasswordSheet(hasPassword: Boolean, onSet: (String) -> Unit, onClear: () -> 
     }
     PrimaryButton(
         if (hasPassword) "更新密码" else "设置密码",
-        enabled = pw.length >= 6 && pw == confirm,
-    ) { onSet(pw) }
+        enabled = VaultAuthFlow.validatePassword(pw, confirm) == null,
+    ) {
+        val next = pw
+        pw = ""
+        confirm = ""
+        onSet(next)
+    }
     if (hasPassword) {
         Spacer(Modifier.height(10.dp))
         DeclineButton("清除密码", onClear)

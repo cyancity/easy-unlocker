@@ -5,7 +5,7 @@ import Security
 /// Face ID 封存 —— 安卓 KeystoreWrap 的 iOS 对应物。
 /// vault key 本体存进 Keychain，访问控制要求生物识别（Face ID）；
 /// 读这一条时系统自己弹认证，不用我们管 UI。
-final class KeychainWrap {
+final class KeychainWrap: VaultKeyWrapping {
     private let service = "io.github.cyancity.easyunlocker.vault-wrap"
     private let account = "vault-key"
 
@@ -26,16 +26,18 @@ final class KeychainWrap {
     }
 
     /// 把 vault key 封进 Keychain（生物识别才能取出；.biometryAny 同时覆盖
-    /// Face ID / Touch ID / Optic ID）。先删旧条目再写。返回是否写入成功。
-    @discardableResult
-    func wrap(_ vaultKey: Data) -> Bool {
-        // 失败（比如没有生物识别）只是没有这条快速解锁路径，不影响恢复码解锁。
+    /// Face ID / Touch ID / Optic ID）。先删旧条目再写；失败时抛出具体错误，不静默吞掉。
+    func wrapKey(_ vaultKey: Data) throws {
+        var error: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             nil,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             .biometryAny,
-            nil
-        ) else { return false }
+            &error
+        ) else {
+            let reason = error.map { ($0.takeRetainedValue() as Error).localizedDescription } ?? "无法创建生物识别访问控制"
+            throw EuError.crypto(reason)
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -45,7 +47,16 @@ final class KeychainWrap {
         var attrs = query
         attrs[kSecValueData as String] = vaultKey
         attrs[kSecAttrAccessControl as String] = access
-        return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
+        let status = SecItemAdd(attrs as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw EuError.crypto("Keychain 封存失败（\(status)）")
+        }
+    }
+
+    /// 兼容旧调用点；需要显式错误信息时走 wrapKey(_:)。
+    @discardableResult
+    func wrap(_ vaultKey: Data) -> Bool {
+        (try? wrapKey(vaultKey)) != nil
     }
 
     /// 取 vault key —— 系统自己弹生物识别；用户取消或失败抛错。
