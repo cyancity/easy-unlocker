@@ -54,7 +54,7 @@ func run(args []string) error {
 		return nil
 	}
 	if len(args) > 1 && isHelpArg(args[1]) &&
-		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent") {
+		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent" || args[0] == "import-env") {
 		printHelp()
 		return nil
 	}
@@ -118,6 +118,9 @@ func run(args []string) error {
 	}
 	if args[0] == "pair" {
 		return runPair(settings, configPath, args[1:])
+	}
+	if args[0] == "import-env" {
+		return runImportEnv(settings, args[1:], importStdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr})
 	}
 	return runGeneric(settings, args[0], args[1:])
 }
@@ -740,6 +743,10 @@ USAGE
   easyGet pair --code <code> --broker <url>                 pair this machine with a
                                                             one-time code from the app
   easyGet ssh <ca-item> --for "<reason>"                    short-lived SSH certificate
+  easyGet import-env <.env> [--dry-run] [--on-conflict skip|overwrite|fail]
+                                                            owner-only: merge a .env into the vault
+                                                            (needs an approver token and the unlock
+                                                            password; the .env is read, never changed)
   easyGet list [--refresh]                                  item names cached on this machine
                                                             (--refresh asks the phone: one approval)
   easyGet ping                                              check broker reachability
