@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/cyancity/easy-unlocker/internal/protocol"
 )
 
 // brokerClient 桌面端专用：待批准 / 决定 / vault 同步 / 设备管理。
@@ -76,21 +78,26 @@ func (c *brokerClient) call(method, path string, body any, out any) (int, error)
 // ---------- 待批准 ----------
 
 type pendingView struct {
-	RequestID     string `json:"request_id"`
-	Item          string `json:"item"`
-	Mode          string `json:"mode"`
-	Purpose       string `json:"purpose"`
-	TTL           int    `json:"ttl"`
-	Target        string `json:"target"`
-	Requester     string `json:"requester"`
-	State         string `json:"state"`
-	SealPublicKey string `json:"seal_public_key"`
-	PublicKey     string `json:"public_key"`
+	RequestID     string                `json:"request_id"`
+	Item          string                `json:"item"`
+	Mode          string                `json:"mode"`
+	Purpose       string                `json:"purpose"`
+	TTL           int                   `json:"ttl"`
+	Target        string                `json:"target"`
+	Requester     string                `json:"requester"`
+	Delivery      string                `json:"delivery"`
+	State         string                `json:"state"`
+	SealPublicKey string                `json:"seal_public_key"`
+	PublicKey     string                `json:"public_key"`
+	SSHUser       string                `json:"ssh_user"`
+	CertTTL       int                   `json:"cert_ttl"`
 	// Field 是请求方要的栏（password / note）；空 = 请求方没指定，批准端自己定。
-	Field        string `json:"field"`
-	ExpiresAt    string `json:"expires_at"`
-	ReceivedAt   string `json:"received_at"`
-	DeviceName   string `json:"device_name"`
+	Field      string                `json:"field"`
+	Items      []protocol.BundleItem `json:"items,omitempty"`
+	LeaseTTL   int                   `json:"lease_ttl"`
+	ExpiresAt  string                `json:"expires_at"`
+	ReceivedAt string                `json:"received_at"`
+	DeviceName string                `json:"device_name"`
 }
 
 func (c *brokerClient) pending() ([]pendingView, error) {

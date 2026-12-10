@@ -49,17 +49,26 @@ func TestReleaseFieldKeepsRequestedEmptyColumn(t *testing.T) {
 	}
 }
 
-func TestValidateApproveTargetRejectsBundle(t *testing.T) {
+func TestValidateApproveTargetRejectsSignAndBundle(t *testing.T) {
+	if err := validateApproveTarget(nil); err == nil {
+		t.Fatal("expected nil target to be rejected")
+	}
+	if err := validateApproveTarget(&pendingView{Item: "my-ca", Mode: "sign"}); err == nil {
+		t.Fatal("expected SSH sign approval to be rejected on desktop")
+	}
+	if err := validateApproveTarget(&pendingView{Item: "my-ca", Mode: " SIGN "}); err == nil {
+		t.Fatal("expected uppercase/whitespace SSH sign approval to be rejected on desktop")
+	}
 	if err := validateApproveTarget(&pendingView{Item: "#bundle"}); err == nil {
 		t.Fatal("expected #bundle approval to be rejected on desktop")
 	}
 	if err := validateApproveTarget(&pendingView{Item: " #bundle "}); err == nil {
 		t.Fatal("expected whitespace-padded #bundle approval to be rejected on desktop")
 	}
-	if err := validateApproveTarget(&pendingView{Item: "#items"}); err != nil {
+	if err := validateApproveTarget(&pendingView{Item: "#items", Mode: "write"}); err != nil {
 		t.Fatalf("#items should remain allowed: %v", err)
 	}
-	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY"}); err != nil {
+	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY", Mode: "write"}); err != nil {
 		t.Fatalf("ordinary item should remain allowed: %v", err)
 	}
 }

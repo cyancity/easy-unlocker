@@ -5,7 +5,9 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/cyancity/easy-unlocker/cli"
 	"github.com/cyancity/easy-unlocker/internal/boxpayload"
+	"github.com/cyancity/easy-unlocker/internal/protocol"
 )
 
 // ---------- 待批准 ----------
@@ -38,9 +40,8 @@ func (a *App) Approve(requestID, itemName, field string) error {
 	if err != nil {
 		return err
 	}
-	v, err := a.requireVault()
-	if err != nil {
-		return err
+	if !a.isVaultUnlocked() {
+		return errors.New("库已锁上，请先解锁")
 	}
 	list, err := client.pending()
 	if err != nil {
@@ -58,10 +59,19 @@ func (a *App) Approve(requestID, itemName, field string) error {
 	if err := validateApproveTarget(target); err != nil {
 		return err
 	}
+	if strings.TrimSpace(target.SealPublicKey) == "" {
+		return errors.New("这次请求没有传输公钥，请用新版 easyGet 重发")
+	}
+	pub, err := boxpayload.ParsePublic(target.SealPublicKey)
+	if err != nil {
+		return errors.New("请求公钥无法解析")
+	}
 	var value []byte
-	if target.Item == "#items" {
-		value = a.itemListWire(v)
-	} else {
+	err = a.withVault(func(v *vault) error {
+		if target.Item == protocol.ReservedListItem {
+			value = a.itemListWire(v)
+			return nil
+		}
 		name := strings.TrimSpace(itemName)
 		if name == "" {
 			name = target.Item
@@ -71,40 +81,71 @@ func (a *App) Approve(requestID, itemName, field string) error {
 			return errors.New("库里找不到这条凭据")
 		}
 		wanted := releaseField(field, target.Field, item)
+		var rawVal []byte
+		var protoField string
 		if wanted == "note" {
-			value = []byte(item.Note)
-			if len(value) == 0 {
+			rawVal = []byte(item.Note)
+			protoField = protocol.FieldNote
+			if len(rawVal) == 0 {
 				return errors.New("这条没有备注可放")
 			}
 		} else {
-			value = []byte(item.Secret)
-			if len(value) == 0 {
+			rawVal = []byte(item.Secret)
+			protoField = protocol.FieldPassword
+			if len(rawVal) == 0 {
 				return errors.New("这条没有密码——若值在备注里，切到「备注」再批准")
 			}
 		}
-	}
-	if strings.TrimSpace(target.SealPublicKey) == "" {
-		return errors.New("这次请求没有传输公钥，请用新版 easyGet 重发")
-	}
-	pub, err := boxpayload.ParsePublic(target.SealPublicKey)
+		if target.LeaseTTL > 0 && target.Delivery == protocol.DeliveryEphemeral {
+			leaseTTL := target.LeaseTTL
+			if leaseTTL > protocol.MaxLeaseTTLSeconds {
+				leaseTTL = protocol.MaxLeaseTTLSeconds
+			}
+			encoded, encErr := protocol.EncodeBundlePayload(protocol.BundlePayload{
+				Items: []protocol.BundlePayloadItem{{
+					Env:   safeSingleEnvName(item.Name),
+					Item:  item.Name,
+					Field: protoField,
+					Value: string(rawVal),
+				}},
+				LeaseTTL: leaseTTL,
+			})
+			cli.ClearBytes(rawVal)
+			if encErr != nil {
+				return errors.New("租约载荷编码失败")
+			}
+			value = encoded
+			return nil
+		}
+		value = rawVal
+		return nil
+	})
 	if err != nil {
-		return errors.New("请求公钥无法解析")
+		return err
 	}
 	envelope, err := boxpayload.Seal(pub, requestID, value)
-	for i := range value {
-		value[i] = 0
-	}
+	cli.ClearBytes(value)
 	if err != nil {
 		return errors.New("密封失败")
 	}
 	return client.decide(requestID, "approve", envelope)
 }
 
+func safeSingleEnvName(itemName string) string {
+	if protocol.ValidateEnvName(itemName) == nil {
+		return itemName
+	}
+	return "EASYGET_SECRET"
+}
+
 func validateApproveTarget(target *pendingView) error {
 	if target == nil {
 		return errors.New("请求已不在（过期或被其它设备处理）")
 	}
-	if strings.TrimSpace(target.Item) == "#bundle" {
+	if strings.EqualFold(strings.TrimSpace(target.Mode), protocol.ModeSign) {
+		return errors.New("SSH 签名请求请在手机上批准")
+	}
+	if protocol.IsBundleItemName(target.Item) {
 		return errors.New("批量请求请在 Android 上批准")
 	}
 	return nil

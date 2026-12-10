@@ -15,6 +15,11 @@ func checkConfigPrivate(_ string, info os.FileInfo) error {
 	return nil
 }
 
+// HardenPrivateFile restricts file permissions to owner read/write (0600 on Unix).
+func HardenPrivateFile(path string) error {
+	return hardenPrivateFile(path)
+}
+
 func hardenPrivateFile(path string) error {
 	return os.Chmod(path, 0o600)
 }

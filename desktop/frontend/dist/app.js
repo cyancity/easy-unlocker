@@ -358,6 +358,17 @@ if (window.runtime && window.runtime.EventsOn) {
       await refreshPending();
       A.SyncVault().catch(() => {});
     }
+    if (A && A.ConsumeStartupNotice) {
+      const notice = await A.ConsumeStartupNotice().catch(() => "");
+      if (notice) {
+        await dialog({
+          title: "安全升级提示",
+          body: esc(notice),
+          confirmText: "知道了",
+          hideCancel: true,
+        });
+      }
+    }
   } catch (e) {
     showSetup();
   }

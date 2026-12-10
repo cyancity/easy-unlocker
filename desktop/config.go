@@ -1,12 +1,19 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/cyancity/easy-unlocker/cli"
+)
+
+var (
+	configDirFn         = defaultConfigDir
+	easyGetConfigPathFn = func() string { return cli.DefaultConfigPath("") }
 )
 
 // config 是桌面端自己的配置：设备令牌 + 角色 + 网关地址。
@@ -20,12 +27,16 @@ type config struct {
 
 // configDir 桌面端配置目录：%APPDATA%/easy-unlocker（Windows）、
 // ~/Library/Application Support/easy-unlocker（macOS）、~/.config/easy-unlocker（linux）。
-func configDir() (string, error) {
+func defaultConfigDir() (string, error) {
 	base, err := os.UserConfigDir()
 	if err != nil {
 		return "", errors.New("找不到用户配置目录")
 	}
 	return filepath.Join(base, "easy-unlocker"), nil
+}
+
+func configDir() (string, error) {
+	return configDirFn()
 }
 
 func configPath() (string, error) {
@@ -52,44 +63,93 @@ func loadConfig() (config, error) {
 	return cfg, nil
 }
 
-// saveConfig 原子写 desktop.json，并把同一令牌写进 easyGet 配置——
-// 「GUI 配好后 easyGet 直接能用」是产品要求，不需要用户再跑一次 pair。
+// saveConfig 原子写 desktop.json（私有权限/ACL）。
+// 仅当桌面配对为 requester 角色时同步写 easyGet 配置；approver 高权限令牌严禁写入 easyGet 配置。
 func saveConfig(cfg config) error {
 	path, err := configPath()
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return errors.New("无法创建配置目录")
-	}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return errors.New("无法编码配置")
 	}
-	tmp, err := os.CreateTemp(dir, ".desktop-*")
+	if err := writePrivateFile(path, raw, 0o600); err != nil {
+		return err
+	}
+	if cfg.Role == "requester" {
+		return cli.WriteConfig(easyGetConfigPathFn(), cfg.BrokerURL, cfg.Token)
+	}
+	return nil
+}
+
+// cleanupLeakedApproverToken checks whether an upgraded desktop approver previously wrote
+// its high-privilege token into the easyGet CLI config and strips matching pairing_token lines.
+func cleanupLeakedApproverToken(cfg config, cliCfgPath string) (bool, error) {
+	approverToken := strings.TrimSpace(cfg.Token)
+	if approverToken == "" || cfg.Role == "requester" || strings.TrimSpace(cliCfgPath) == "" {
+		return false, nil
+	}
+	raw, err := os.ReadFile(cliCfgPath)
 	if err != nil {
-		return errors.New("无法写临时配置")
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
 	}
-	name := tmp.Name()
-	discard := func() {
-		_ = tmp.Close()
-		_ = os.Remove(name)
+	targetPerm := os.FileMode(0o600)
+	if info, statErr := os.Stat(cliCfgPath); statErr == nil {
+		if narrowed := info.Mode().Perm() & 0o600; narrowed != 0 {
+			targetPerm = narrowed
+		}
 	}
-	if _, err := tmp.Write(raw); err != nil {
-		discard()
-		return errors.New("无法写入配置")
+	cleaned, matched := stripMatchingPairingToken(string(raw), approverToken)
+	if !matched {
+		return false, nil
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
-		return errors.New("无法写入配置")
+	if err := writePrivateFile(cliCfgPath, []byte(cleaned), targetPerm); err != nil {
+		return false, err
 	}
-	if err := os.Rename(name, path); err != nil {
-		_ = os.Remove(name)
-		return errors.New("无法替换配置")
+	return true, nil
+}
+
+func stripMatchingPairingToken(content, approverToken string) (string, bool) {
+	lineEnding := "\n"
+	if strings.Contains(content, "\r\n") {
+		lineEnding = "\r\n"
 	}
-	// 令牌同时写进 easyGet 配置：approver 令牌也能发请求，easyGet 直接用。
-	return cli.WriteConfig(cli.DefaultConfigPath(""), cfg.BrokerURL, cfg.Token)
+	trimmed := strings.TrimSuffix(content, "\n")
+	trimmed = strings.TrimSuffix(trimmed, "\r")
+	if trimmed == "" {
+		return content, false
+	}
+	lines := strings.Split(trimmed, "\n")
+	out := make([]string, 0, len(lines))
+	matched := false
+	for _, raw := range lines {
+		line := strings.TrimSuffix(raw, "\r")
+		stripped := strings.TrimSpace(line)
+		if stripped != "" && !strings.HasPrefix(stripped, "#") {
+			if parts := strings.SplitN(stripped, "=", 2); len(parts) == 2 && strings.TrimSpace(parts[0]) == "pairing_token" {
+				val := strings.TrimSpace(parts[1])
+				if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+					val = val[1 : len(val)-1]
+				}
+				if subtle.ConstantTimeCompare([]byte(val), []byte(approverToken)) == 1 {
+					matched = true
+					continue
+				}
+			}
+		}
+		out = append(out, line)
+	}
+	if !matched {
+		return content, false
+	}
+	if len(out) == 0 {
+		return "", true
+	}
+	return strings.Join(out, lineEnding) + lineEnding, true
 }
 
 // wipeConfig 登出：清掉 GUI 配置与本地缓存的 vault 密文。不动 easyGet 配置——
