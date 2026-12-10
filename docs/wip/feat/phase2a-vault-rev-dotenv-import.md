@@ -5,8 +5,9 @@
 ## 已完成
 
 - Broker 双实现：`/v1/vault` 增加 `rev`、`expected_rev`（不等返回 409 + 当前 rev）、`since_rev`（未变返回 304）。Go 在 `broker/vault.go`，worker 在 `worker/src/vault.ts`，契约见 `docs/PROTOCOL.md`「vault 版本号」。
-- `internal/dotenv`：严格只读解析 + skip/overwrite/fail 策略 + 6 类分组建议（ai、cloud、database、messaging、auth、other）。
+- `internal/dotenv`：严格只读解析 + skip/overwrite/fail 策略 + 6 类分组建议（login、totp、api、token、db、key，对齐 v2 DESIGN.md 分类）。
 - `internal/vaultfile`：password.wrap 解包、vault.eu1 解密/重新加密（只换 nonce 与密文）、按条目合并且保留未知字段。
+- `internal/vaultfile` 写入条目时盖单调 `updated_at`、清对应 `deleted` 墓碑、标 `origin:"dotenv"`；overwrite 只动自己导入的单栏条目。
 - `easyGet import-env <file>`：`cli/cmd/easyget/importenv.go`、`importledger.go`、`cli/vaultsync.go`。
 
 ## 没做、要接着做
