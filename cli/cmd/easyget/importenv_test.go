@@ -41,13 +41,18 @@ var sentinelValues = []string{
 	"rotated-SENTINEL-0004",
 	"pem-line-SENTINEL-0005",
 	"db-SENTINEL-0006",
+	"gh-SENTINEL-0007",
+	manualValue,
 }
+
+const manualValue = "manual-SENTINEL-0008"
 
 const importDotEnv = "\xef\xbb\xbf# project env\r\n" +
 	"export OPENAI_API_KEY=\"sk-openai-SENTINEL-0003\"\r\n" +
 	"EXISTING=rotated-SENTINEL-0004 # rotated\r\n" +
 	"PEM=\"-----BEGIN-----\\npem-line-SENTINEL-0005\\n-----END-----\"\r\n" +
 	"DATABASE_URL='db-SENTINEL-0006'\r\n" +
+	"GH_TOKEN=gh-SENTINEL-0007\r\n" +
 	"EMPTY=\r\n"
 
 type importHarness struct {
@@ -103,7 +108,8 @@ func newImportHarness(t *testing.T) *importHarness {
 	iv, ct := gcmSeal(t, argon2.IDKey([]byte(importPassword), salt, 1, 1024, 1, 32), h.key, "easy-unlocker-password-wrap")
 	wrap, _ := json.Marshal(map[string]any{"v": 1, "kdf": "argon2id", "salt": b64s(salt), "ops": 1, "memKiB": 1024, "iv": b64s(iv), "ct": b64s(ct)})
 	h.wrap = string(wrap)
-	plain := `{"items":[{"id":"keep-id","name":"EXISTING","aliases":[],"secret":"` + existingValue + `","note":"keep-note"}],"vault_id":"vault-xyz"}`
+	plain := `{"items":[{"id":"keep-id","name":"EXISTING","aliases":[],"secret":"` + existingValue + `","note":"","origin":"dotenv","updated_at":1},` +
+		`{"id":"manual-id","name":"Prod Admin Login","aliases":["GH_TOKEN"],"secret":"` + manualValue + `","note":"manual-note"}],"vault_id":"vault-xyz"}`
 	nonce, vct := gcmSeal(t, h.key, []byte(plain), "easy-unlocker-vault")
 	blob, _ := json.Marshal(map[string]any{"v": 1, "kdf": "argon2id", "salt": b64s(salt), "nonce": b64s(nonce), "ciphertext": b64s(vct), "ops": 1, "memKiB": 1024})
 	if status, _ := h.call(t, http.MethodPost, "/v1/vault", h.approver, map[string]any{"blob": string(blob), "wrap": h.wrap}); status != http.StatusOK {
@@ -229,13 +235,13 @@ func TestImportEnvDryRunUploadsNothing(t *testing.T) {
 	}
 	assertNoPlaintext(t, stdout, stderr)
 	assertEnvUntouched(t, h.envPath, before)
-	for _, want := range []string{"ADD       OPENAI_API_KEY", "SKIP      EXISTING", "ADD       PEM", "ADD       DATABASE_URL", "SKIP      EMPTY", "[ai]", "[database]", "新增 3，更新 0，未变 0，跳过 2", "明文值出本机：0", "dry-run：没有上传", "rev=1"} {
+	for _, want := range []string{"ADD       OPENAI_API_KEY", "SKIP      EXISTING", "ADD       PEM", "ADD       DATABASE_URL", "SKIP      EMPTY", "SKIP      GH_TOKEN", "「Prod Admin Login」的别名", "[api]", "[db]", "[key]", "[token]", "分组建议：login 0，totp 0，api 1，token 1，db 1，key 3", "新增 3，更新 0，未变 0，跳过 3", "明文值出本机：0", "dry-run：没有上传", "rev=1"} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout)
 		}
 	}
 	rev, _, items := h.vault(t)
-	if rev != 1 || len(items) != 1 {
+	if rev != 1 || len(items) != 2 {
 		t.Fatalf("dry-run changed the broker: rev=%d items=%d", rev, len(items))
 	}
 }
@@ -249,11 +255,11 @@ func TestImportEnvUploadsWithExpectedRevAndKeepsSource(t *testing.T) {
 	}
 	assertNoPlaintext(t, stdout, stderr)
 	assertEnvUntouched(t, h.envPath, before)
-	if !strings.Contains(stdout, "rev 1 → 2") || !strings.Contains(stdout, "UPDATE    EXISTING") {
+	if !strings.Contains(stdout, "rev 1 → 2") || !strings.Contains(stdout, "UPDATE    EXISTING") || !strings.Contains(stdout, "SKIP      GH_TOKEN") || !strings.Contains(stdout, "Prod Admin Login") {
 		t.Fatalf("stdout:\n%s", stdout)
 	}
 	rev, vaultID, items := h.vault(t)
-	if rev != 2 || vaultID != "vault-xyz" || len(items) != 4 {
+	if rev != 2 || vaultID != "vault-xyz" || len(items) != 5 {
 		t.Fatalf("rev=%d vault_id=%s items=%d", rev, vaultID, len(items))
 	}
 	if items["OPENAI_API_KEY"]["secret"] != "sk-openai-SENTINEL-0003" || items["DATABASE_URL"]["secret"] != "db-SENTINEL-0006" {
@@ -263,8 +269,16 @@ func TestImportEnvUploadsWithExpectedRevAndKeepsSource(t *testing.T) {
 		t.Fatal("multi-line value must land in note")
 	}
 	existing := items["EXISTING"]
-	if existing["id"] != "keep-id" || existing["secret"] != "rotated-SENTINEL-0004" || existing["note"] != "keep-note" {
-		t.Fatalf("overwrite must update secret only and keep id and note: %v", existing["id"])
+	if existing["id"] != "keep-id" || existing["secret"] != "rotated-SENTINEL-0004" || existing["note"] != "" || existing["origin"] != "dotenv" {
+		t.Fatalf("overwrite must update the dotenv item in place: %v", existing["id"])
+	}
+	if manual := items["Prod Admin Login"]; manual["secret"] != manualValue || manual["note"] != "manual-note" {
+		t.Fatal("GH_TOKEN must not overwrite the manual item through its alias")
+	}
+	for _, name := range []string{"OPENAI_API_KEY", "PEM", "DATABASE_URL"} {
+		if items[name]["origin"] != "dotenv" {
+			t.Fatalf("%s must be tagged origin dotenv", name)
+		}
 	}
 
 	stdout, _, err = runImport(t, h.brokerURL, h.envPath, "--on-conflict", "overwrite")
@@ -302,7 +316,7 @@ func TestImportEnvConflictRefusesToOverwrite(t *testing.T) {
 		t.Fatalf("conflict message must say nothing was overwritten: %s", stderr)
 	}
 	rev, _, items := h.vault(t)
-	if rev != 2 || len(items) != 1 {
+	if rev != 2 || len(items) != 2 {
 		t.Fatalf("conflicting import must not land: rev=%d items=%d", rev, len(items))
 	}
 }
@@ -359,5 +373,19 @@ func TestImportEnvWrongPasswordAndRequesterToken(t *testing.T) {
 	err := runImportEnv(cli.Settings{BrokerURL: h.brokerURL}, []string{h.envPath, "--password-stdin"}, importStdio{In: stdin, Out: io.Discard, Err: io.Discard})
 	if err == nil || !strings.Contains(err.Error(), "解锁密码不对") {
 		t.Fatalf("wrong password err=%v", err)
+	}
+}
+
+func TestImportEnvPasswordStdinIsBounded(t *testing.T) {
+	h := newImportHarness(t)
+	stdin, _ := os.CreateTemp(t.TempDir(), "pw-*")
+	_, _ = stdin.WriteString(strings.Repeat("p", 64<<10))
+	_, _ = stdin.Seek(0, io.SeekStart)
+	err := runImportEnv(cli.Settings{BrokerURL: h.brokerURL}, []string{h.envPath, "--password-stdin", "--dry-run"}, importStdio{In: stdin, Out: io.Discard, Err: io.Discard})
+	if err == nil || !strings.Contains(err.Error(), "4096 字节上限") {
+		t.Fatalf("oversized stdin password must be refused, err=%v", err)
+	}
+	if rev, _, _ := h.vault(t); rev != 1 {
+		t.Fatalf("rev changed to %d", rev)
 	}
 }

@@ -18,6 +18,9 @@ import (
 	"github.com/cyancity/easy-unlocker/internal/vaultfile"
 )
 
+// maxPasswordBytes caps how much --password-stdin reads, newline included.
+const maxPasswordBytes = 4096
+
 const importEnvUsage = "用法：easyGet import-env <.env 路径> [--dry-run] [--on-conflict skip|overwrite|fail] [--password-stdin]"
 
 // importStdio is the terminal the import talks to. Values never reach Out or Err.
@@ -171,9 +174,13 @@ func clearEntries(entries []dotenv.Entry) {
 // prompts on the terminal without echo. It never falls back to an echoing read.
 func readUnlockPassword(stdio importStdio, fromStdin bool) ([]byte, error) {
 	if fromStdin {
-		line, err := bufio.NewReader(stdio.In).ReadBytes('\n')
+		line, err := bufio.NewReader(io.LimitReader(stdio.In, maxPasswordBytes+1)).ReadBytes('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, errors.New("读取解锁密码失败")
+		}
+		if len(line) > maxPasswordBytes {
+			cli.ClearBytes(line)
+			return nil, fmt.Errorf("解锁密码超过 %d 字节上限", maxPasswordBytes)
 		}
 		password := []byte(strings.TrimRight(string(line), "\r\n"))
 		cli.ClearBytes(line)

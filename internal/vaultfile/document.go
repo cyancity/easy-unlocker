@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/cyancity/easy-unlocker/internal/dotenv"
 )
@@ -27,6 +28,9 @@ type Decision struct {
 	Change Change
 	Reason string
 }
+
+// originDotenv marks items created by import-env; overwrite only touches these.
+const originDotenv = "dotenv"
 
 // ErrConflict is returned by ImportEnv under PolicyFail when any key collides.
 var ErrConflict = errors.New("库里已有同名条目且值不同，按 fail 策略整批放弃")
@@ -79,21 +83,68 @@ func (d *Document) text(item int, field string) string {
 	return value
 }
 
-// match returns the indexes of items whose name or any alias equals key, case-insensitively.
-func (d *Document) match(key string) []int {
-	var hits []int
+// hit is an existing item whose name or alias equals an imported key.
+type hit struct {
+	index    int
+	viaAlias bool
+}
+
+// match returns items whose name or any alias equals key, case-insensitively.
+func (d *Document) match(key string) []hit {
+	var hits []hit
 	for i := range d.items {
-		names := []string{d.text(i, "name")}
+		if strings.EqualFold(strings.TrimSpace(d.text(i, "name")), key) {
+			hits = append(hits, hit{index: i})
+			continue
+		}
 		var aliases []string
 		_ = json.Unmarshal(d.items[i]["aliases"], &aliases)
-		for _, name := range append(names, aliases...) {
-			if strings.EqualFold(strings.TrimSpace(name), key) {
-				hits = append(hits, i)
+		for _, alias := range aliases {
+			if strings.EqualFold(strings.TrimSpace(alias), key) {
+				hits = append(hits, hit{index: i, viaAlias: true})
 				break
 			}
 		}
 	}
 	return hits
+}
+
+// overwriteBlock explains why an existing item must not be overwritten by an
+// import, or returns "" when overwriting it is safe.
+func (d *Document) overwriteBlock(h hit) string {
+	name := d.text(h.index, "name")
+	switch {
+	case h.viaAlias:
+		return fmt.Sprintf("命中已有条目「%s」的别名，不经别名覆写", name)
+	case d.text(h.index, "origin") != originDotenv:
+		return fmt.Sprintf("命中手工条目「%s」的主名，不覆写非 .env 导入的条目", name)
+	case d.text(h.index, "secret") != "" && d.text(h.index, "note") != "":
+		return fmt.Sprintf("条目「%s」同时有密码和备注两栏，不自动覆写", name)
+	}
+	return ""
+}
+
+// stamp sets a monotonic updated_at (Unix ms) on item and drops its id from
+// the top-level deleted tombstone table, so multi-device merge keeps this write.
+func (d *Document) stamp(item map[string]json.RawMessage) {
+	var previous int64
+	_ = json.Unmarshal(item["updated_at"], &previous)
+	item["updated_at"], _ = json.Marshal(max(time.Now().UnixMilli(), previous+1))
+	var id string
+	_ = json.Unmarshal(item["id"], &id)
+	var deleted map[string]json.RawMessage
+	if json.Unmarshal(d.top["deleted"], &deleted) != nil || deleted == nil {
+		return
+	}
+	if _, ok := deleted[id]; ok {
+		delete(deleted, id)
+		top := make(map[string]json.RawMessage, len(d.top))
+		for k, v := range d.top {
+			top[k] = v
+		}
+		top["deleted"], _ = json.Marshal(deleted)
+		d.top = top
+	}
 }
 
 // fieldFor puts multi-line values into note and single-line values into secret.
@@ -138,7 +189,7 @@ func (d *Document) ImportEnv(entries []dotenv.Entry, policy dotenv.Policy) ([]De
 	if conflicted {
 		return decisions, ErrConflict
 	}
-	d.items = work.items
+	d.top, d.items = work.top, work.items
 	return decisions, nil
 }
 
@@ -162,8 +213,10 @@ func (d *Document) importOne(entry dotenv.Entry, policy dotenv.Policy) (Decision
 			"aliases": json.RawMessage("[]"),
 			"secret":  json.RawMessage(`""`),
 			"note":    json.RawMessage(`""`),
+			"origin":  jsonString([]byte(originDotenv)),
 		}
 		item[field] = jsonString(entry.Value)
+		d.stamp(item)
 		d.items = append(d.items, item)
 		decision.Change, decision.Reason = ChangeAdd, "新条目，存入 "+field
 		return decision, nil
@@ -174,26 +227,46 @@ func (d *Document) importOne(entry dotenv.Entry, policy dotenv.Policy) (Decision
 		}
 		return decision, nil
 	}
-	at := hits[0]
-	if d.text(at, field) == string(entry.Value) {
+	h := hits[0]
+	at := h.index
+	if d.text(at, field) == string(entry.Value) && d.text(at, otherField(field)) == "" {
 		decision.Change, decision.Reason = ChangeUnchanged, "库里的值相同"
 		return decision, nil
 	}
-	switch policy {
-	case dotenv.PolicyOverwrite:
-		updated := make(map[string]json.RawMessage, len(d.items[at]))
-		for k, v := range d.items[at] {
-			updated[k] = v
-		}
-		updated[field] = jsonString(entry.Value)
-		d.items[at] = updated
-		decision.Change, decision.Reason = ChangeUpdate, "覆盖已有条目的 "+field
-		return decision, nil
-	case dotenv.PolicyFail:
-		decision.Change, decision.Reason = ChangeSkip, "库里已有同名条目且值不同"
+	block := d.overwriteBlock(h)
+	switch {
+	case policy == dotenv.PolicyFail:
+		decision.Change, decision.Reason = ChangeSkip, joinReason("库里已有同名条目且值不同", block)
 		return decision, ErrConflict
-	default:
-		decision.Change, decision.Reason = ChangeSkip, "库里已有同名条目且值不同，按 skip 保留库里的值"
+	case policy == dotenv.PolicySkip:
+		decision.Change, decision.Reason = ChangeSkip, joinReason("库里已有同名条目且值不同，按 skip 保留库里的值", block)
+		return decision, nil
+	case block != "":
+		decision.Change, decision.Reason = ChangeSkip, block
 		return decision, nil
 	}
+	updated := make(map[string]json.RawMessage, len(d.items[at])+1)
+	for k, v := range d.items[at] {
+		updated[k] = v
+	}
+	updated[field] = jsonString(entry.Value)
+	updated[otherField(field)] = json.RawMessage(`""`)
+	d.stamp(updated)
+	d.items[at] = updated
+	decision.Change, decision.Reason = ChangeUpdate, "覆盖 .env 导入条目的 "+field+"，清空另一栏"
+	return decision, nil
+}
+
+func otherField(field string) string {
+	if field == "note" {
+		return "secret"
+	}
+	return "note"
+}
+
+func joinReason(base, detail string) string {
+	if detail == "" {
+		return base
+	}
+	return base + "；" + detail
 }

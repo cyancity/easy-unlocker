@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cyancity/easy-unlocker/internal/dotenv"
 	"golang.org/x/crypto/argon2"
@@ -44,7 +46,7 @@ func sealRaw(t *testing.T, key, plain []byte, aad string) ([]byte, []byte) {
 	return nonce, aead.Seal(nil, nonce, plain, []byte(aad))
 }
 
-const samplePlain = `{"items":[{"id":"i1","name":"OPENAI_API_KEY","aliases":["openai"],"secret":"old","note":"","future_field":{"x":1}},{"id":"i2","name":"dup","aliases":[],"secret":"a","note":""},{"id":"i3","name":"other","aliases":["DUP"],"secret":"b","note":""}],"vault_id":"vault-123","extra_top":true}`
+const samplePlain = `{"items":[{"id":"i1","name":"OPENAI_API_KEY","aliases":["openai"],"secret":"old","note":"","origin":"dotenv","future_field":{"x":1}},{"id":"i2","name":"dup","aliases":[],"secret":"a","note":""},{"id":"i3","name":"other","aliases":["DUP"],"secret":"b","note":""}],"vault_id":"vault-123","extra_top":true}`
 
 func TestUnwrapOpenSealRoundTrip(t *testing.T) {
 	wrap, blob, want := fixture(t, "correct horse", samplePlain)
@@ -111,7 +113,7 @@ func TestImportEnvPolicies(t *testing.T) {
 	input := entries("OPENAI_API_KEY", "new", "NEW_KEY", "v", "PEM", "line1\nline2", "EMPTY", "", "Dup", "x", "OPENAI", "old")
 	cases := map[dotenv.Policy]string{
 		dotenv.PolicySkip:      "OPENAI_API_KEY:skip,NEW_KEY:add,PEM:add,EMPTY:skip,Dup:skip,OPENAI:unchanged",
-		dotenv.PolicyOverwrite: "OPENAI_API_KEY:update,NEW_KEY:add,PEM:add,EMPTY:skip,Dup:skip,OPENAI:update",
+		dotenv.PolicyOverwrite: "OPENAI_API_KEY:update,NEW_KEY:add,PEM:add,EMPTY:skip,Dup:skip,OPENAI:skip",
 	}
 	for policy, want := range cases {
 		doc, _ := ParseDocument([]byte(samplePlain))
@@ -186,5 +188,107 @@ func TestParseDocumentRejectsGarbage(t *testing.T) {
 	doc, err := ParseDocument([]byte(`{"vault_id":"v"}`))
 	if err != nil || doc.ItemCount() != 0 {
 		t.Fatalf("empty vault err=%v", err)
+	}
+}
+
+func itemsOf(t *testing.T, doc *Document) map[string]map[string]any {
+	t.Helper()
+	raw, err := doc.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]map[string]any{}
+	for _, item := range parsed.Items {
+		out[item["name"].(string)] = item
+	}
+	return out
+}
+
+func TestOverwriteSwitchingLineShapeClearsTheOtherField(t *testing.T) {
+	doc, _ := ParseDocument([]byte(`{"items":[{"id":"a","name":"CERT","aliases":[],"secret":"one-line","note":"","origin":"dotenv"}]}`))
+	ds, err := doc.ImportEnv(entries("CERT", "line1\nline2"), dotenv.PolicyOverwrite)
+	if err != nil || changes(ds) != "CERT:update" {
+		t.Fatalf("single->multi: %s err=%v", changes(ds), err)
+	}
+	if got := itemsOf(t, doc)["CERT"]; got["note"] != "line1\nline2" || got["secret"] != "" {
+		t.Fatalf("single->multi must clear the stale secret, got secret=%q", got["secret"])
+	}
+	ds, err = doc.ImportEnv(entries("CERT", "back-to-one"), dotenv.PolicyOverwrite)
+	if err != nil || changes(ds) != "CERT:update" {
+		t.Fatalf("multi->single: %s err=%v", changes(ds), err)
+	}
+	if got := itemsOf(t, doc)["CERT"]; got["secret"] != "back-to-one" || got["note"] != "" {
+		t.Fatalf("multi->single must clear the stale note, got note=%q", got["note"])
+	}
+}
+
+func TestOverwriteNeverTouchesManualAliasOrTwoFieldItems(t *testing.T) {
+	plain := `{"items":[` +
+		`{"id":"m1","name":"Prod Admin Login","aliases":["GH_TOKEN"],"secret":"manual-secret","note":""},` +
+		`{"id":"m2","name":"MANUAL_KEY","aliases":[],"secret":"manual-key","note":""},` +
+		`{"id":"m3","name":"DUAL","aliases":[],"secret":"dual-secret","note":"dual-note","origin":"dotenv"}]}`
+	doc, _ := ParseDocument([]byte(plain))
+	ds, err := doc.ImportEnv(entries("GH_TOKEN", "env-gh", "MANUAL_KEY", "env-manual", "DUAL", "env-dual"), dotenv.PolicyOverwrite)
+	if err != nil || changes(ds) != "GH_TOKEN:skip,MANUAL_KEY:skip,DUAL:skip" {
+		t.Fatalf("got %s err=%v", changes(ds), err)
+	}
+	wantReason := []string{"「Prod Admin Login」的别名", "手工条目「MANUAL_KEY」的主名", "「DUAL」同时有密码和备注两栏"}
+	for i, d := range ds {
+		if !strings.Contains(d.Reason, wantReason[i]) || strings.Contains(d.Reason, "env-") || strings.Contains(d.Reason, "manual-") {
+			t.Fatalf("reason %d = %q", i, d.Reason)
+		}
+	}
+	items := itemsOf(t, doc)
+	if items["Prod Admin Login"]["secret"] != "manual-secret" || items["MANUAL_KEY"]["secret"] != "manual-key" || items["DUAL"]["note"] != "dual-note" {
+		t.Fatal("manual items must be left untouched")
+	}
+	ds, _ = doc.ImportEnv(entries("GH_TOKEN", "env-gh"), dotenv.PolicySkip)
+	if !strings.Contains(ds[0].Reason, "Prod Admin Login") {
+		t.Fatalf("skip reason must name the matched item: %q", ds[0].Reason)
+	}
+}
+
+func TestImportStampsMonotonicUpdatedAtAndClearsTombstone(t *testing.T) {
+	future := time.Now().Add(24 * time.Hour).UnixMilli()
+	plain := fmt.Sprintf(`{"items":[{"id":"t1","name":"ROTATE","aliases":[],"secret":"a","note":"","origin":"dotenv","updated_at":%d}],"deleted":{"t1":5,"gone":7}}`, future)
+	doc, _ := ParseDocument([]byte(plain))
+	before := time.Now().UnixMilli()
+	if _, err := doc.ImportEnv(entries("ROTATE", "b", "FRESH", "c"), dotenv.PolicyOverwrite); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := doc.Marshal()
+	var got struct {
+		Items []struct {
+			Name      string `json:"name"`
+			Origin    string `json:"origin"`
+			UpdatedAt int64  `json:"updated_at"`
+		} `json:"items"`
+		Deleted map[string]int64 `json:"deleted"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Items[0].UpdatedAt != future+1 {
+		t.Fatalf("overwrite must stamp max(now, previous+1), got %d want %d", got.Items[0].UpdatedAt, future+1)
+	}
+	if got.Items[1].Name != "FRESH" || got.Items[1].Origin != "dotenv" || got.Items[1].UpdatedAt < before {
+		t.Fatalf("new item must carry origin dotenv and a current updated_at: %+v", got.Items[1])
+	}
+	if _, still := got.Deleted["t1"]; still || got.Deleted["gone"] != 7 {
+		t.Fatalf("tombstone for the written id must go, others stay: %v", got.Deleted)
+	}
+
+	failDoc, _ := ParseDocument([]byte(plain))
+	if _, err := failDoc.ImportEnv(entries("ROTATE", "b"), dotenv.PolicyFail); !errors.Is(err, ErrConflict) {
+		t.Fatalf("fail policy err=%v", err)
+	}
+	if raw, _ := failDoc.Marshal(); !strings.Contains(string(raw), `"t1":5`) {
+		t.Fatal("a failed batch must not touch the tombstone table")
 	}
 }
