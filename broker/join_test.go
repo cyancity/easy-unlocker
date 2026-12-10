@@ -4,46 +4,65 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cyancity/easy-unlocker/internal/boxpayload"
 )
 
-func newJoinTestServer(t *testing.T) (*Server, *httptest.Server, *chanNotifier, string) {
+func pairApproverForTenant(t *testing.T, baseURL, name, vaultID string) string {
 	t.Helper()
-	notifier := &chanNotifier{ch: make(chan Notification, 32)}
+	raw, _ := json.Marshal(map[string]string{"name": name, "vault_id": vaultID})
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/device/pair", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer pairing-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var paired struct {
+		DeviceToken string `json:"device_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&paired)
+	if paired.DeviceToken == "" {
+		t.Fatalf("failed to pair approver for vault %q", vaultID)
+	}
+	return paired.DeviceToken
+}
+
+func newJoinTestServerWithConfig(t *testing.T, trustHeader, joinLinksFile string) (*Server, *httptest.Server, *chanNotifier, *recordingAudit, string) {
+	t.Helper()
+	notifier := &chanNotifier{ch: make(chan Notification, 64)}
+	audit := &recordingAudit{}
 	srv, err := NewServer(ServerConfig{
 		PairingToken:     "pairing-token",
 		AdminToken:       "admin-token",
 		Store:            NewMapStore(map[string][]byte{}),
 		Notifier:         notifier,
+		Audit:            audit,
 		MaxTTL:           time.Minute,
-		TrustProxyHeader: "X-Forwarded-For",
+		TrustProxyHeader: trustHeader,
+		JoinLinksFile:    joinLinksFile,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
+	approver := pairApproverForTenant(t, ts.URL, "phone", "tenant-a")
+	return srv, ts, notifier, audit, approver
+}
 
-	pairReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/device/pair", bytes.NewBufferString(`{"name":"phone"}`))
-	pairReq.Header.Set("Authorization", "Bearer pairing-token")
-	resp, err := http.DefaultClient.Do(pairReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var paired struct {
-		DeviceToken string `json:"device_token"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&paired)
-	resp.Body.Close()
-	if paired.DeviceToken == "" {
-		t.Fatal("failed to pair approver")
-	}
-	return srv, ts, notifier, paired.DeviceToken
+func newJoinTestServer(t *testing.T) (*Server, *httptest.Server, *chanNotifier, *recordingAudit, string) {
+	return newJoinTestServerWithConfig(t, "X-Forwarded-For", "")
 }
 
 func createJoinLink(t *testing.T, baseURL, approverToken string, rotate bool) (int, string) {
@@ -66,7 +85,19 @@ func createJoinLink(t *testing.T, baseURL, approverToken string, rotate bool) (i
 	return resp.StatusCode, out.JoinID
 }
 
-func submitJoinReq(t *testing.T, baseURL, joinID, session, pub, name, ip string) *http.Response {
+func deleteJoinLink(t *testing.T, baseURL, approverToken string) int {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodDelete, baseURL+"/v1/device/join-link", nil)
+	req.Header.Set("Authorization", "Bearer "+approverToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func submitJoinReq(t *testing.T, baseURL, joinID, session, pub, name, xff string) *http.Response {
 	t.Helper()
 	raw, _ := json.Marshal(map[string]string{
 		"join_id": joinID,
@@ -76,8 +107,8 @@ func submitJoinReq(t *testing.T, baseURL, joinID, session, pub, name, ip string)
 	})
 	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/pair/join", bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
-	if ip != "" {
-		req.Header.Set("X-Forwarded-For", ip)
+	if xff != "" {
+		req.Header.Set("X-Forwarded-For", xff)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -86,28 +117,106 @@ func submitJoinReq(t *testing.T, baseURL, joinID, session, pub, name, ip string)
 	return resp
 }
 
-func TestBrokerJoinFlowParityCases(t *testing.T) {
-	t.Run("approve flow and read-once grant burn", func(t *testing.T) {
-		_, ts, notifier, approver := newJoinTestServer(t)
-		status, joinID := createJoinLink(t, ts.URL, approver, false)
-		if status != http.StatusOK || len(joinID) != joinIDLength {
-			t.Fatalf("create join-link status=%d id=%q", status, joinID)
-		}
+func listJoinRequests(t *testing.T, baseURL, approverToken string) (int, []map[string]string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/device/join-requests", nil)
+	req.Header.Set("Authorization", "Bearer "+approverToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var list []map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&list)
+	return resp.StatusCode, list
+}
 
+func decideJoinReq(t *testing.T, baseURL, approverToken, id, decision, pub string) int {
+	t.Helper()
+	payload, _ := json.Marshal(map[string]string{"decision": decision, "pub": pub})
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/device/join-requests/"+id, bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+approverToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func pollJoinReq(t *testing.T, baseURL, session string) (int, string, string) {
+	t.Helper()
+	resp, err := http.Get(baseURL + "/v1/pair/join/" + session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Status   string `json:"status"`
+		Envelope string `json:"envelope"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out.Status, out.Envelope
+}
+
+func TestBrokerJoinFlowParityCases(t *testing.T) {
+	t.Run("approve flow, read-once burn, requester RBAC, cross-tenant isolation, audit redaction", func(t *testing.T) {
+		_, ts, notifier, audit, approverA := newJoinTestServer(t)
+		approverB := pairApproverForTenant(t, ts.URL, "phone-b", "tenant-b")
+
+		// Empty chunked body (ContentLength == -1) on POST /v1/device/join-link succeeds.
+		emptyReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/device/join-link", io.NopCloser(strings.NewReader("")))
+		emptyReq.ContentLength = -1
+		emptyReq.Header.Set("Authorization", "Bearer "+approverA)
+		emptyResp, err := http.DefaultClient.Do(emptyReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var linkOut struct {
+			JoinID string `json:"join_id"`
+		}
+		_ = json.NewDecoder(emptyResp.Body).Decode(&linkOut)
+		emptyResp.Body.Close()
+		if emptyResp.StatusCode != http.StatusOK || len(linkOut.JoinID) != joinIDLength {
+			t.Fatalf("empty chunked join-link status=%d id=%q", emptyResp.StatusCode, linkOut.JoinID)
+		}
+		joinID := linkOut.JoinID
+
+		// Boundary checks: empty poll path -> 404, session with slash -> 400, role injection -> 400, all-zero pub -> 400.
+		if code, _, _ := pollJoinReq(t, ts.URL, ""); code != http.StatusNotFound {
+			t.Fatalf("empty poll path status=%d, want 404", code)
+		}
 		kp, err := boxpayload.Generate()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer kp.Clear()
-		session := "session-approve-0000000001"
+		if r := submitJoinReq(t, ts.URL, joinID, "bad/session/000000001", kp.PublicBase64(), "dev", "203.0.113.1"); r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("slash session status=%d, want 400", r.StatusCode)
+		}
+		if r := submitJoinReq(t, ts.URL, joinID, "zero-pub-session-00001", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "dev", "203.0.113.1"); r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("all-zero low-order pub status=%d, want 400", r.StatusCode)
+		}
+		roleReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/pair/join", bytes.NewBufferString(fmt.Sprintf(`{"join_id":%q,"session":"role-inject-sess-0001","pub":%q,"name":"dev","role":"approver"}`, joinID, kp.PublicBase64())))
+		roleReq.Header.Set("Content-Type", "application/json")
+		roleResp, err := http.DefaultClient.Do(roleReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roleResp.Body.Close()
+		if roleResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("role injection status=%d, want 400", roleResp.StatusCode)
+		}
 
-		resp := submitJoinReq(t, ts.URL, joinID, session, kp.PublicBase64(), "dev@example-vps", "203.0.113.10")
+		// Happy path submit + FCM check.
+		session := "session-approve-0000000001"
+		resp := submitJoinReq(t, ts.URL, joinID, session, kp.PublicBase64(), "dev@example-vps", "10.0.0.99, 203.0.113.10")
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("submit join status=%d", resp.StatusCode)
 		}
 
-		// Verify join push notification carries kind=join and no sig.
 		select {
 		case note := <-notifier.ch:
 			if note.Kind != "join" || note.JoinRequestID == "" || note.ApproveSig != "" || note.DenySig != "" {
@@ -120,64 +229,41 @@ func TestBrokerJoinFlowParityCases(t *testing.T) {
 				t.Fatalf("unexpected FCM join data: %+v", data)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("missing join notification")
+			t.Fatal("expected join push notification")
 		}
 
-		// Approver lists join requests.
-		listReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/device/join-requests", nil)
-		listReq.Header.Set("Authorization", "Bearer "+approver)
-		listResp, err := http.DefaultClient.Do(listReq)
-		if err != nil {
-			t.Fatal(err)
+		// Cross-tenant isolation: tenant B cannot see or decide tenant A's request.
+		_, listB := listJoinRequests(t, ts.URL, approverB)
+		if len(listB) != 0 {
+			t.Fatalf("tenant B saw tenant A join requests: %+v", listB)
 		}
-		var reqs []struct {
-			ID       string `json:"id"`
-			Session  string `json:"session"`
-			Pub      string `json:"pub"`
-			Name     string `json:"name"`
-			RemoteIP string `json:"remote_ip"`
+		_, listA := listJoinRequests(t, ts.URL, approverA)
+		if len(listA) != 1 || listA[0]["remote_ip"] != "203.0.113.10" {
+			t.Fatalf("expected rightmost XFF IP 203.0.113.10 in listA, got %+v", listA)
 		}
-		_ = json.NewDecoder(listResp.Body).Decode(&reqs)
-		listResp.Body.Close()
-		if len(reqs) != 1 || reqs[0].Session != session || reqs[0].RemoteIP != "203.0.113.10" {
-			t.Fatalf("unexpected join requests: %+v", reqs)
+		reqID := listA[0]["id"]
+		if st := decideJoinReq(t, ts.URL, approverB, reqID, "approve", kp.PublicBase64()); st != http.StatusNotFound {
+			t.Fatalf("tenant B approve status=%d, want 404", st)
 		}
 
-		// Approver approves with wrong pub -> rejected.
-		wrongBody, _ := json.Marshal(map[string]string{"decision": "approve", "pub": "wrong-pub"})
-		wrongReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/device/join-requests/"+reqs[0].ID, bytes.NewReader(wrongBody))
-		wrongReq.Header.Set("Authorization", "Bearer "+approver)
-		wrongResp, _ := http.DefaultClient.Do(wrongReq)
-		wrongResp.Body.Close()
-		if wrongResp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("mismatched pub status=%d, want 400", wrongResp.StatusCode)
+		// Pub mismatch rejected.
+		kpOther, _ := boxpayload.Generate()
+		defer kpOther.Clear()
+		if st := decideJoinReq(t, ts.URL, approverA, reqID, "approve", kpOther.PublicBase64()); st != http.StatusBadRequest {
+			t.Fatalf("mismatched pub status=%d, want 400", st)
 		}
 
-		// Approver approves with matching pub -> 200.
-		okBody, _ := json.Marshal(map[string]string{"decision": "approve", "pub": kp.PublicBase64()})
-		okReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/device/join-requests/"+reqs[0].ID, bytes.NewReader(okBody))
-		okReq.Header.Set("Authorization", "Bearer "+approver)
-		okResp, _ := http.DefaultClient.Do(okReq)
-		okResp.Body.Close()
-		if okResp.StatusCode != http.StatusOK {
-			t.Fatalf("approve status=%d, want 200", okResp.StatusCode)
+		// Approve with matching pub.
+		if st := decideJoinReq(t, ts.URL, approverA, reqID, "approve", kp.PublicBase64()); st != http.StatusOK {
+			t.Fatalf("approve status=%d, want 200", st)
 		}
 
-		// First poll returns sealed grant; second poll sees expired (read-once burn).
-		poll1, err := http.Get(ts.URL + "/v1/pair/join/" + session)
-		if err != nil {
-			t.Fatal(err)
+		// Poll once -> approved + sealed requester grant; second poll -> expired.
+		_, st1, env1 := pollJoinReq(t, ts.URL, session)
+		if st1 != "approved" || env1 == "" {
+			t.Fatalf("first poll status=%q envLen=%d", st1, len(env1))
 		}
-		var out1 struct {
-			Status   string `json:"status"`
-			Envelope string `json:"envelope"`
-		}
-		_ = json.NewDecoder(poll1.Body).Decode(&out1)
-		poll1.Body.Close()
-		if out1.Status != "approved" || out1.Envelope == "" {
-			t.Fatalf("poll1 = %+v", out1)
-		}
-		plain, err := boxpayload.Open(kp, session, out1.Envelope)
+		plain, err := boxpayload.Open(kp, session, env1)
 		if err != nil {
 			t.Fatalf("boxpayload.Open: %v", err)
 		}
@@ -187,26 +273,38 @@ func TestBrokerJoinFlowParityCases(t *testing.T) {
 			Name        string `json:"name"`
 		}
 		if err := json.Unmarshal(plain, &grant); err != nil || grant.DeviceToken == "" || grant.Role != "requester" {
-			t.Fatalf("invalid grant: %+v err=%v", grant, err)
+			t.Fatalf("unexpected grant: %+v err=%v", grant, err)
+		}
+		_, st2, env2 := pollJoinReq(t, ts.URL, session)
+		if st2 != "expired" || env2 != "" {
+			t.Fatalf("second poll must burn grant: status=%q envLen=%d", st2, len(env2))
 		}
 
-		poll2, err := http.Get(ts.URL + "/v1/pair/join/" + session)
-		if err != nil {
-			t.Fatal(err)
+		// Requester role must be rejected on approver join endpoints.
+		if st, _ := createJoinLink(t, ts.URL, grant.DeviceToken, false); st != http.StatusUnauthorized {
+			t.Fatalf("requester create join-link status=%d, want 401", st)
 		}
-		var out2 struct {
-			Status   string `json:"status"`
-			Envelope string `json:"envelope"`
+		if st, _ := listJoinRequests(t, ts.URL, grant.DeviceToken); st != http.StatusUnauthorized {
+			t.Fatalf("requester list join-requests status=%d, want 401", st)
 		}
-		_ = json.NewDecoder(poll2.Body).Decode(&out2)
-		poll2.Body.Close()
-		if out2.Status != "expired" || out2.Envelope != "" {
-			t.Fatalf("second poll should burn grant, got %+v", out2)
+
+		// Audit redaction check: events present and zero secret material leaked.
+		rawAudit, _ := json.Marshal(audit.snapshot())
+		auditText := string(rawAudit)
+		for _, wantEv := range []string{"join_link_created", "join_request_created", "join_request_approved"} {
+			if !strings.Contains(auditText, wantEv) {
+				t.Fatalf("missing audit event %q in %s", wantEv, auditText)
+			}
+		}
+		for _, secret := range []string{joinID, grant.DeviceToken, env1, kp.PublicBase64(), session} {
+			if strings.Contains(auditText, secret) {
+				t.Fatalf("audit log leaked sensitive value %q", secret)
+			}
 		}
 	})
 
-	t.Run("deny and expire", func(t *testing.T) {
-		srv, ts, _, approver := newJoinTestServer(t)
+	t.Run("approved unpolled grant expires after 5m, rotate and delete invalidate pending", func(t *testing.T) {
+		srv, ts, _, _, approver := newJoinTestServer(t)
 		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 		srv.join.nowFn = func() time.Time { return now }
 
@@ -214,86 +312,225 @@ func TestBrokerJoinFlowParityCases(t *testing.T) {
 		kp, _ := boxpayload.Generate()
 		defer kp.Clear()
 
-		// Deny path
-		sDeny := "session-deny-000000000001"
-		r1 := submitJoinReq(t, ts.URL, joinID, sDeny, kp.PublicBase64(), "node-a", "198.51.100.1")
-		r1.Body.Close()
-		listReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/device/join-requests", nil)
-		listReq.Header.Set("Authorization", "Bearer "+approver)
-		listResp, _ := http.DefaultClient.Do(listReq)
-		var reqs []struct{ ID string `json:"id"` }
-		_ = json.NewDecoder(listResp.Body).Decode(&reqs)
-		listResp.Body.Close()
-
-		denyReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/device/join-requests/"+reqs[0].ID, bytes.NewBufferString(`{"decision":"deny"}`))
-		denyReq.Header.Set("Authorization", "Bearer "+approver)
-		denyResp, _ := http.DefaultClient.Do(denyReq)
-		denyResp.Body.Close()
-		if denyResp.StatusCode != http.StatusOK {
-			t.Fatalf("deny status=%d", denyResp.StatusCode)
+		// 1) Approve then let grant expire (>5m) without polling -> expired, no envelope.
+		sGrant := "session-grant-exp-000001"
+		r := submitJoinReq(t, ts.URL, joinID, sGrant, kp.PublicBase64(), "grant-exp", "198.51.100.1")
+		r.Body.Close()
+		_, list := listJoinRequests(t, ts.URL, approver)
+		if st := decideJoinReq(t, ts.URL, approver, list[0]["id"], "approve", kp.PublicBase64()); st != http.StatusOK {
+			t.Fatalf("approve status=%d", st)
 		}
-		pDeny, _ := http.Get(ts.URL + "/v1/pair/join/" + sDeny)
-		var dOut struct{ Status string `json:"status"` }
-		_ = json.NewDecoder(pDeny.Body).Decode(&dOut)
-		pDeny.Body.Close()
-		if dOut.Status != "denied" {
-			t.Fatalf("denied poll status=%q", dOut.Status)
+		now = now.Add(joinGrantTTL + time.Second)
+		_, pollSt, pollEnv := pollJoinReq(t, ts.URL, sGrant)
+		if pollSt != "expired" || pollEnv != "" {
+			t.Fatalf("unpolled approved grant should expire after 5m, got status=%q envLen=%d", pollSt, len(pollEnv))
 		}
 
-		// Expire path
-		sExp := "session-exp-0000000000002"
-		r2 := submitJoinReq(t, ts.URL, joinID, sExp, kp.PublicBase64(), "node-b", "198.51.100.2")
-		r2.Body.Close()
-		now = now.Add(joinRequestTTL + time.Second)
-		pExp, _ := http.Get(ts.URL + "/v1/pair/join/" + sExp)
-		var eOut struct{ Status string `json:"status"` }
-		_ = json.NewDecoder(pExp.Body).Decode(&eOut)
-		pExp.Body.Close()
-		if eOut.Status != "expired" {
-			t.Fatalf("expired poll status=%q", eOut.Status)
+		// 2) Rotate invalidates existing pending requests from old link.
+		sRot := "session-rotate-inv-00001"
+		r = submitJoinReq(t, ts.URL, joinID, sRot, kp.PublicBase64(), "rot-dev", "198.51.100.2")
+		r.Body.Close()
+		_, list = listJoinRequests(t, ts.URL, approver)
+		oldReqID := list[0]["id"]
+		stRot, joinID2 := createJoinLink(t, ts.URL, approver, true)
+		if stRot != http.StatusOK || joinID2 == joinID {
+			t.Fatalf("rotate failed: status=%d", stRot)
+		}
+		if _, afterRot := listJoinRequests(t, ts.URL, approver); len(afterRot) != 0 {
+			t.Fatalf("rotated link must clear old pending requests, got %+v", afterRot)
+		}
+		if st := decideJoinReq(t, ts.URL, approver, oldReqID, "approve", kp.PublicBase64()); st == http.StatusOK {
+			t.Fatal("approving pending request from rotated link must fail")
+		}
+		if _, st, _ := pollJoinReq(t, ts.URL, sRot); st != "expired" {
+			t.Fatalf("poll after rotate status=%q, want expired", st)
+		}
+
+		// 3) Delete invalidates pending requests and rejects subsequent submits.
+		sDel := "session-delete-inv-00001"
+		r = submitJoinReq(t, ts.URL, joinID2, sDel, kp.PublicBase64(), "del-dev", "198.51.100.3")
+		r.Body.Close()
+		if st := deleteJoinLink(t, ts.URL, approver); st != http.StatusOK {
+			t.Fatalf("delete link status=%d", st)
+		}
+		if _, afterDel := listJoinRequests(t, ts.URL, approver); len(afterDel) != 0 {
+			t.Fatalf("deleted link must clear pending requests, got %+v", afterDel)
+		}
+		rAfter := submitJoinReq(t, ts.URL, joinID2, "session-after-del-000001", kp.PublicBase64(), "del-dev2", "198.51.100.4")
+		rAfter.Body.Close()
+		if rAfter.StatusCode != http.StatusForbidden {
+			t.Fatalf("submit after delete status=%d, want 403", rAfter.StatusCode)
 		}
 	})
+}
 
-	t.Run("rate limit 429 and rotation invalidates old link", func(t *testing.T) {
-		_, ts, notifier, approver := newJoinTestServer(t)
-		_, oldID := createJoinLink(t, ts.URL, approver, false)
+func TestBrokerJoinConcurrencyAndRaceSafety(t *testing.T) {
+	srv, ts, _, _, approver := newJoinTestServer(t)
+	_, joinID := createJoinLink(t, ts.URL, approver, false)
+	kp, _ := boxpayload.Generate()
+	defer kp.Clear()
+
+	// 1) Concurrent submitJoin: 10 goroutines against max 3 pending per link.
+	var submitOK, submit429 atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			r := submitJoinReq(t, ts.URL, joinID, fmt.Sprintf("session-conc-sub-%08d", idx), kp.PublicBase64(), "conc", fmt.Sprintf("198.51.100.%d", idx+10))
+			r.Body.Close()
+			if r.StatusCode == http.StatusOK {
+				submitOK.Add(1)
+			} else if r.StatusCode == http.StatusTooManyRequests {
+				submit429.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if submitOK.Load() != joinMaxPendingPerLink || submit429.Load() != 7 {
+		t.Fatalf("concurrent submit: ok=%d 429=%d, want 3 / 7", submitOK.Load(), submit429.Load())
+	}
+
+	// 2) Concurrent decideJoin approve on the same request: exactly 1 succeeds and exactly 1 device is added.
+	_, list := listJoinRequests(t, ts.URL, approver)
+	reqID := list[0]["id"]
+	session := list[0]["session"]
+	srv.mu.Lock()
+	devsBefore := len(srv.devices)
+	srv.mu.Unlock()
+
+	var decOK atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if decideJoinReq(t, ts.URL, approver, reqID, "approve", kp.PublicBase64()) == http.StatusOK {
+				decOK.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	srv.mu.Lock()
+	devsAfter := len(srv.devices)
+	srv.mu.Unlock()
+	if decOK.Load() != 1 || devsAfter-devsBefore != 1 {
+		t.Fatalf("concurrent decide: ok=%d newDevices=%d, want 1 / 1", decOK.Load(), devsAfter-devsBefore)
+	}
+
+	// 3) Concurrent pollJoin on approved session: exactly 1 receives approved+envelope, others expired.
+	var pollApproved, pollExpired atomic.Int32
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, st, env := pollJoinReq(t, ts.URL, session)
+			if st == "approved" && env != "" {
+				pollApproved.Add(1)
+			} else if st == "expired" && env == "" {
+				pollExpired.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if pollApproved.Load() != 1 || pollExpired.Load() != 15 {
+		t.Fatalf("concurrent poll: approved=%d expired=%d, want 1 / 15", pollApproved.Load(), pollExpired.Load())
+	}
+}
+
+func TestBrokerJoinRateLimitsProxyAndPersistence(t *testing.T) {
+	t.Run("default TrustProxyHeader ignores spoofed XFF and invalid join_id hits per-IP 429", func(t *testing.T) {
+		srv, ts, _, _, approver := newJoinTestServerWithConfig(t, "", "")
+		_, joinID := createJoinLink(t, ts.URL, approver, false)
 		kp, _ := boxpayload.Generate()
 		defer kp.Clear()
 
-		// 3 active pending succeed; 4th returns 429 and does NOT push.
-		for i := range joinMaxPendingPerLink {
-			r := submitJoinReq(t, ts.URL, oldID, fmt.Sprintf("session-rate-pending-%02d", i), kp.PublicBase64(), "host", fmt.Sprintf("198.51.100.%d", i+10))
+		// Send 10 invalid join_id probes with rotating spoofed XFF headers: since TrustProxyHeader=="",
+		// all 10 count against loopback RemoteAddr and the 11th must return 429!
+		for i := 0; i < joinMaxPerIPPerHour; i++ {
+			r := submitJoinReq(t, ts.URL, "INVALIDJOINID0000000000000", fmt.Sprintf("session-probe-%010d", i), kp.PublicBase64(), "probe", fmt.Sprintf("10.0.0.%d", i+1))
+			r.Body.Close()
+			if r.StatusCode != http.StatusForbidden {
+				t.Fatalf("probe %d status=%d, want 403", i, r.StatusCode)
+			}
+		}
+		r11 := submitJoinReq(t, ts.URL, joinID, "session-probe-blocked-001", kp.PublicBase64(), "probe", "10.0.0.99")
+		r11.Body.Close()
+		if r11.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("11th request from same IP status=%d, want 429", r11.StatusCode)
+		}
+		srv.mu.Lock()
+		ipKeyCount := len(srv.join.ipRateHits)
+		srv.mu.Unlock()
+		if ipKeyCount != 1 {
+			t.Fatalf("spoofed XFF should not create extra ipRateHits keys, got %d", ipKeyCount)
+		}
+	})
+
+	t.Run("per-link hourly 10 limit and 429 never writes empty ipRateHits keys", func(t *testing.T) {
+		srv, ts, _, _, approver := newJoinTestServer(t)
+		_, joinID := createJoinLink(t, ts.URL, approver, false)
+		kp, _ := boxpayload.Generate()
+		defer kp.Clear()
+
+		// Submit and deny 10 requests from distinct IPs to hit per-link 10/hr while keeping pending < 3.
+		for i := 0; i < joinMaxPerLinkPerHour; i++ {
+			r := submitJoinReq(t, ts.URL, joinID, fmt.Sprintf("session-link-hr-%08d", i), kp.PublicBase64(), "n", fmt.Sprintf("198.51.100.%d", i+1))
 			r.Body.Close()
 			if r.StatusCode != http.StatusOK {
-				t.Fatalf("pending #%d status=%d", i, r.StatusCode)
+				t.Fatalf("link req %d status=%d, want 200", i, r.StatusCode)
 			}
-			<-notifier.ch
+			_, list := listJoinRequests(t, ts.URL, approver)
+			if len(list) > 0 {
+				decideJoinReq(t, ts.URL, approver, list[0]["id"], "deny", "")
+			}
 		}
-		r4 := submitJoinReq(t, ts.URL, oldID, "session-rate-pending-04", kp.PublicBase64(), "host", "198.51.100.99")
-		r4.Body.Close()
-		if r4.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("4th pending status=%d, want 429", r4.StatusCode)
+		// 5 more requests from brand-new IPs must get 429 AND must NOT insert empty keys in ipRateHits.
+		for i := 0; i < 5; i++ {
+			r := submitJoinReq(t, ts.URL, joinID, fmt.Sprintf("session-link-429-%07d", i), kp.PublicBase64(), "n", fmt.Sprintf("203.0.113.%d", i+50))
+			r.Body.Close()
+			if r.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("over-limit link req %d status=%d, want 429", i, r.StatusCode)
+			}
 		}
-		select {
-		case n := <-notifier.ch:
-			t.Fatalf("rate-limited request must not push: %+v", n)
-		case <-time.After(100 * time.Millisecond):
+		srv.mu.Lock()
+		for ip, hits := range srv.join.ipRateHits {
+			if len(hits) == 0 {
+				t.Fatalf("429 leaked empty ipRateHits key for %q", ip)
+			}
+		}
+		if len(srv.join.ipRateHits) != joinMaxPerLinkPerHour {
+			t.Fatalf("ipRateHits size = %d, want %d (no empty keys from 429)", len(srv.join.ipRateHits), joinMaxPerLinkPerHour)
+		}
+		srv.mu.Unlock()
+	})
+
+	t.Run("JoinLinksFile persists hashed join links across server restart without plaintext", func(t *testing.T) {
+		dir := t.TempDir()
+		linksFile := filepath.Join(dir, "join-links.json")
+		_, ts1, _, _, approver := newJoinTestServerWithConfig(t, "X-Forwarded-For", linksFile)
+		st, joinID := createJoinLink(t, ts1.URL, approver, false)
+		if st != http.StatusOK {
+			t.Fatalf("create link status=%d", st)
+		}
+		raw, err := os.ReadFile(linksFile)
+		if err != nil {
+			t.Fatalf("read join-links file: %v", err)
+		}
+		if strings.Contains(string(raw), joinID) {
+			t.Fatal("join-links.json leaked plaintext join_id")
+		}
+		if !strings.Contains(string(raw), hashJoinID(joinID)) {
+			t.Fatal("join-links.json missing hashed join_id")
 		}
 
-		// Rotate invalidates oldID; newID works.
-		st, newID := createJoinLink(t, ts.URL, approver, true)
-		if st != http.StatusOK || newID == "" || newID == oldID {
-			t.Fatalf("rotate failed: status=%d newID=%q", st, newID)
-		}
-		rOld := submitJoinReq(t, ts.URL, oldID, "session-after-rotate-old", kp.PublicBase64(), "host", "203.0.113.50")
-		rOld.Body.Close()
-		if rOld.StatusCode != http.StatusForbidden {
-			t.Fatalf("old join link status=%d, want 403", rOld.StatusCode)
-		}
-		rNew := submitJoinReq(t, ts.URL, newID, "session-after-rotate-new", kp.PublicBase64(), "host", "203.0.113.51")
-		rNew.Body.Close()
-		if rNew.StatusCode != http.StatusOK {
-			t.Fatalf("new join link status=%d, want 200", rNew.StatusCode)
+		// Restart a fresh Server pointing at the same JoinLinksFile.
+		_, ts2, _, _, _ := newJoinTestServerWithConfig(t, "X-Forwarded-For", linksFile)
+		kp, _ := boxpayload.Generate()
+		defer kp.Clear()
+		r := submitJoinReq(t, ts2.URL, joinID, "session-after-restart-01", kp.PublicBase64(), "restarted", "198.51.100.77")
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("join after server restart status=%d, want 200", r.StatusCode)
 		}
 	})
 }

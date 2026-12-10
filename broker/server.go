@@ -46,22 +46,25 @@ type ServerConfig struct {
 	VaultFile string
 	// TrustProxyHeader 可选反代 IP 头（如 X-Forwarded-For / CF-Connecting-IP），用于记录 join 来源 IP。
 	TrustProxyHeader string
+	// JoinLinksFile 是 join-link 哈希表的持久化文件（仅存 SHA-256 哈希，不存明文 join_id）；空则仅内存。
+	JoinLinksFile string
 }
 
 type Server struct {
-	pairingToken  []byte
-	adminToken    []byte
-	decisionKey   []byte
-	store         SecretStore
-	notifier      Notifier
-	audit         AuditSink
-	maxTTL        time.Duration
-	notifyTimeout time.Duration
-	deviceFile    string
-	fcm           *FCMClient
+	pairingToken     []byte
+	adminToken       []byte
+	decisionKey      []byte
+	store            SecretStore
+	notifier         Notifier
+	audit            AuditSink
+	maxTTL           time.Duration
+	notifyTimeout    time.Duration
+	deviceFile       string
+	fcm              *FCMClient
 	maxPending       int
 	version          string
 	trustProxyHeader string
+	joinLinksFile    string
 	join             *joinState
 
 	mu        sync.Mutex
@@ -209,30 +212,32 @@ func NewServer(config ServerConfig) (*Server, error) {
 		return nil, errors.New("cannot initialize decision signer")
 	}
 	s := &Server{
-		pairingToken:  []byte(config.PairingToken),
-		adminToken:    []byte(config.AdminToken),
-		decisionKey:   decisionKey,
-		store:         config.Store,
-		notifier:      config.Notifier,
-		audit:         config.Audit,
-		maxTTL:        config.MaxTTL,
-		notifyTimeout: config.NotifyTimeout,
-		deviceFile:    strings.TrimSpace(config.DeviceFile),
-		vaultFile:     strings.TrimSpace(config.VaultFile),
+		pairingToken:     []byte(config.PairingToken),
+		adminToken:       []byte(config.AdminToken),
+		decisionKey:      decisionKey,
+		store:            config.Store,
+		notifier:         config.Notifier,
+		audit:            config.Audit,
+		maxTTL:           config.MaxTTL,
+		notifyTimeout:    config.NotifyTimeout,
+		deviceFile:       strings.TrimSpace(config.DeviceFile),
+		vaultFile:        strings.TrimSpace(config.VaultFile),
 		fcm:              config.FCM,
 		version:          config.Version,
 		trustProxyHeader: strings.TrimSpace(config.TrustProxyHeader),
+		joinLinksFile:    strings.TrimSpace(config.JoinLinksFile),
 		join:             newJoinState(),
 		maxPending:       defaultMaxPending,
-		pending:       make(map[string]*pendingRequest),
-		pendingByKey:  make(map[string]*pendingRequest),
-		pairCodes:     make(map[string]pairCode),
-		offers:        make(map[string]pairOffer),
-		devices:       make(map[string]deviceRecord),
-		vaults:        make(map[string]vaultBlob),
+		pending:          make(map[string]*pendingRequest),
+		pendingByKey:     make(map[string]*pendingRequest),
+		pairCodes:        make(map[string]pairCode),
+		offers:           make(map[string]pairOffer),
+		devices:          make(map[string]deviceRecord),
+		vaults:           make(map[string]vaultBlob),
 	}
 	s.loadDevices()
 	s.loadVaults()
+	s.loadJoinLinks()
 	return s, nil
 }
 
