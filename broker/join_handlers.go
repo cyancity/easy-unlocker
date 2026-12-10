@@ -25,17 +25,15 @@ func (s *Server) handleDeviceJoinLink(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPost:
-		var body struct {
-			Rotate bool `json:"rotate"`
-		}
-		if err := decodeOptionalJSON(r, &body); err != nil {
+		rotateReq, err := decodeJoinLinkBody(r)
+		if err != nil {
 			writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid body"})
 			return
 		}
 		s.join.mu.Lock()
 		rotated := false
 		oldHash, exists := s.join.hashByTenant[tenant]
-		if exists && !body.Rotate {
+		if exists && !rotateReq {
 			created := s.join.linksByHash[oldHash].CreatedAt
 			s.join.mu.Unlock()
 			writeJSON(w, http.StatusConflict, map[string]string{
@@ -120,20 +118,15 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, protocol.Response{Status: protocol.StatusFailed, Message: "method not allowed"})
 		return
 	}
-	var body struct {
-		JoinID  string `json:"join_id"`
-		Session string `json:"session"`
-		Pub     string `json:"pub"`
-		Name    string `json:"name"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
+	body, err := decodePairJoinBody(r)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid join body"})
 		return
 	}
-	joinID := strings.TrimSpace(body.JoinID)
-	session := strings.TrimSpace(body.Session)
-	pubStr := strings.TrimSpace(body.Pub)
-	if joinID == "" || !isValidJoinSession(session) || pubStr == "" {
+	joinID := body.JoinID
+	session := body.Session
+	pubStr := body.Pub
+	if joinID == "" || hasSpaceOrFormatRune(joinID) || !isValidJoinSession(session) || pubStr == "" || hasSpaceOrFormatRune(pubStr) {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid join parameters"})
 		return
 	}
@@ -141,11 +134,11 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid public key"})
 		return
 	}
-	name := strings.TrimSpace(body.Name)
+	name := protocol.TrimSpaceOrFormat(body.Name)
 	if name == "" {
 		name = "device"
-	} else if len(name) > 64 {
-		name = name[:64]
+	} else {
+		name = protocol.TruncateCodePoints(name, 64)
 	}
 
 	now := s.joinNow()
@@ -195,25 +188,27 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	idBytes := make([]byte, 16)
-	if _, err := rand.Read(idBytes); err != nil {
+	randBytes := make([]byte, 32)
+	if _, err := rand.Read(randBytes); err != nil {
 		s.join.mu.Unlock()
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot create join request"})
 		return
 	}
-	id := hex.EncodeToString(idBytes)
+	id := hex.EncodeToString(randBytes[:16])
+	brokerNonce := hex.EncodeToString(randBytes[16:])
 	expires := now.Add(joinRequestTTL)
 	rec := &joinRequestRecord{
-		ID:         id,
-		Session:    session,
-		Pub:        pubStr,
-		Name:       name,
-		RemoteIP:   remoteIP,
-		Tenant:     link.Tenant,
-		JoinHash:   h,
-		ReceivedAt: now,
-		ExpiresAt:  expires,
-		Status:     joinStatusPending,
+		ID:          id,
+		Session:     session,
+		Pub:         pubStr,
+		BrokerNonce: brokerNonce,
+		Name:        name,
+		RemoteIP:    remoteIP,
+		Tenant:      link.Tenant,
+		JoinHash:    h,
+		ReceivedAt:  now,
+		ExpiresAt:   expires,
+		Status:      joinStatusPending,
 	}
 	s.join.reqByID[id] = rec
 	s.join.reqBySession[session] = rec
@@ -237,8 +232,9 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
-		"status":     joinStatusPending,
-		"expires_at": expires.Format(time.RFC3339),
+		"status":       joinStatusPending,
+		"expires_at":   expires.Format(time.RFC3339),
+		"broker_nonce": brokerNonce,
 	})
 }
 
@@ -320,17 +316,23 @@ func (s *Server) handleDeviceJoinRequests(w http.ResponseWriter, r *http.Request
 		}
 		list = append(list, rec)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ReceivedAt.Before(list[j].ReceivedAt) })
+	sort.SliceStable(list, func(i, j int) bool {
+		if list[i].ReceivedAt.Equal(list[j].ReceivedAt) {
+			return list[i].ID < list[j].ID
+		}
+		return list[i].ReceivedAt.Before(list[j].ReceivedAt)
+	})
 	out := make([]map[string]string, 0, len(list))
 	for _, rec := range list {
 		out = append(out, map[string]string{
-			"id":          rec.ID,
-			"session":     rec.Session,
-			"pub":         rec.Pub,
-			"name":        rec.Name,
-			"remote_ip":   rec.RemoteIP,
-			"received_at": rec.ReceivedAt.Format(time.RFC3339),
-			"expires_at":  rec.ExpiresAt.Format(time.RFC3339),
+			"id":           rec.ID,
+			"session":      rec.Session,
+			"pub":          rec.Pub,
+			"broker_nonce": rec.BrokerNonce,
+			"name":         rec.Name,
+			"remote_ip":    rec.RemoteIP,
+			"received_at":  rec.ReceivedAt.Format(time.RFC3339),
+			"expires_at":   rec.ExpiresAt.Format(time.RFC3339),
 		})
 	}
 	s.join.mu.Unlock()
@@ -347,17 +349,14 @@ func (s *Server) handleDeviceJoinDecision(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusNotFound, protocol.Response{Status: protocol.StatusFailed, Message: "join request not found"})
 		return
 	}
-	var body struct {
-		Decision string `json:"decision"`
-		Pub      string `json:"pub"`
-	}
-	if err := decodeJSON(r, &body); err != nil || (body.Decision != "approve" && body.Decision != "deny") {
-		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid join decision"})
-		return
-	}
 	caller, ok := s.authorizeApprover(r.Header.Get("Authorization"))
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "approver device required"})
+		return
+	}
+	body, err := decodeJoinDecisionBody(r)
+	if err != nil || (body.Decision != "approve" && body.Decision != "deny") {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid join decision"})
 		return
 	}
 
@@ -387,7 +386,7 @@ func (s *Server) handleDeviceJoinDecision(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	}
-	if strings.TrimSpace(body.Pub) != rec.Pub {
+	if body.Pub != rec.Pub {
 		s.join.mu.Unlock()
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "pub_mismatch", Message: "public key mismatch"})
 		return

@@ -65,7 +65,7 @@ func executeRunWithAgent(
 	scopeDir string,
 	allowPartial bool,
 ) (bool, error) {
-	agent := cli.NewAgentClient(configPath)
+	agent := cli.NewAgentClientWithScope(configPath, settings.BrokerURL, settings.PairingToken)
 	resolved := make(map[string]string, len(items))
 	queries := make([]cli.LeaseQuery, len(items))
 	for i, it := range items {

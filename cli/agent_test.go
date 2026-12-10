@@ -445,3 +445,91 @@ func TestLeaseAgentTakesOverClosingAgentImmediately(t *testing.T) {
 		t.Fatalf("replacement agent Ping failed: %v", err)
 	}
 }
+
+func TestLeaseAgentG3AuthScopeIsolation(t *testing.T) {
+	dir := shortSocketDir(t)
+	sockPath := filepath.Join(dir, "agent.sock")
+	cfgA := filepath.Join(dir, "tenant-a.conf")
+	cfgB := filepath.Join(dir, "tenant-b.conf")
+	agent, err := StartLeaseAgent(LeaseAgentConfig{SocketPath: sockPath, IdleTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+
+	clientA := NewAgentClientWithScope(cfgA, "https://broker-a.example.com/", "token-a")
+	clientASame := NewAgentClientWithScope(cfgA, "https://broker-a.example.com", "token-a")
+	clientBDiffToken := NewAgentClientWithScope(cfgB, "https://broker-a.example.com", "token-b")
+	clientBDiffBroker := NewAgentClientWithScope(cfgB, "https://broker-b.example.com", "token-a")
+
+	if _, _, err := clientA.Put([]LeaseEntryInput{
+		{Env: "API_KEY", Item: "shared-item", Value: "secret-tenant-a"},
+	}, 120, "host", dir); err != nil {
+		t.Fatalf("clientA Put: %v", err)
+	}
+
+	gotSame, err := clientASame.Get([]LeaseQuery{{Env: "API_KEY", Item: "shared-item"}}, dir)
+	if err != nil || gotSame["API_KEY"] != "secret-tenant-a" {
+		t.Fatalf("same scope Get = (%v, %v), want secret-tenant-a", gotSame, err)
+	}
+	gotDiffToken, err := clientBDiffToken.Get([]LeaseQuery{{Env: "API_KEY", Item: "shared-item"}}, dir)
+	if err != nil || len(gotDiffToken) != 0 {
+		t.Fatalf("different token scope must miss, got (%v, %v)", gotDiffToken, err)
+	}
+	gotDiffBroker, err := clientBDiffBroker.Get([]LeaseQuery{{Env: "API_KEY", Item: "shared-item"}}, dir)
+	if err != nil || len(gotDiffBroker) != 0 {
+		t.Fatalf("different broker scope must miss, got (%v, %v)", gotDiffBroker, err)
+	}
+}
+
+func TestLeaseAgentG5WipesAndExitsWhenDirWidened(t *testing.T) {
+	// 1) Missing socket in private directory returns ErrAgentNotRunning.
+	emptyDir := shortSocketDir(t)
+	missingClient := AgentClient{SocketPath: filepath.Join(emptyDir, "agent.sock")}
+	if _, err := missingClient.List(); !errors.Is(err, ErrAgentNotRunning) {
+		t.Fatalf("missing socket List err = %v, want ErrAgentNotRunning", err)
+	}
+
+	// 2) Server re-checks dir privacy on each connection; if privacy fails, wipes all leases and exits.
+	dir := shortSocketDir(t)
+	sockPath := filepath.Join(dir, "agent.sock")
+	var widened atomic.Bool
+	agent, err := StartLeaseAgent(LeaseAgentConfig{
+		SocketPath:  sockPath,
+		IdleTimeout: 5 * time.Second,
+		CheckDirFn: func(string) error {
+			if widened.Load() {
+				return errors.New("simulated widened dir")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+
+	client := AgentClient{SocketPath: sockPath}
+	if _, _, err := client.Put([]LeaseEntryInput{
+		{Env: "SECRET", Item: "sec", Value: "sentinel-g5"},
+	}, 120, "host", dir); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	widened.Store(true)
+	_, err = client.Get([]LeaseQuery{{Env: "SECRET", Item: "sec"}}, dir)
+	if err == nil || errors.Is(err, ErrAgentNotRunning) {
+		t.Fatalf("widened dir Get err = %v, want non-ErrAgentNotRunning security error", err)
+	}
+	select {
+	case <-agent.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("agent did not exit after directory privacy violation")
+	}
+	agent.mu.Lock()
+	remaining := len(agent.leases)
+	agent.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("agent still holds %d leases after privacy violation, want 0", remaining)
+	}
+}
