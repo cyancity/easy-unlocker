@@ -46,6 +46,7 @@
 - `v2.` boxpayload 采用匿名临时 X25519（未对发送方做长期私钥签名），发送方归属依赖 Broker 租户鉴权、`request_id` / `session` AAD 绑定，以及推送接入流程中手机端核对 6 位 SAS 并将 `pub` 回传 Broker 钉死。
 - pairing token 是「开租户」能力：持 token 者可用任意 vault_id 上岗并踢掉该租户原 approver（DoS 面）——Phase 2 计划 per-user 邀请码收敛。
 - FCM 推送通道把 request_id + 决策 sig 交给 Google 基础设施——sig 是一次性的，泄露窗口即请求 TTL。`#bundle` 批量请求与推送接入（`kind=join`）禁用通知栏直批，不附带批准 sig，必须进入 App 核对后生物识别确认。
+- `easyGet fill` 依赖 `ego-browser` 每次 `nodejs` 调用使用独立运行时；若未来改为常驻共享运行时需重新评估。
 
 ## 支持的版本
 

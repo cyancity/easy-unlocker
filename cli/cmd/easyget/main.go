@@ -49,6 +49,10 @@ func run(args []string) error {
 		return nil
 	}
 	// 子命令位置的 `-h`：`easyGet env -h` 里 "-h" 本来会被当成条目名。
+	if args[0] == "fill" && (len(args) == 1 || isHelpArg(args[1])) {
+		printFillHelp()
+		return nil
+	}
 	if len(args) > 1 && isHelpArg(args[1]) &&
 		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent") {
 		printHelp()
@@ -100,6 +104,13 @@ func run(args []string) error {
 	}
 	if args[0] == "list" {
 		err := runList(settings, configPath, args[1:])
+		if err == nil {
+			maybeNotifyUpdate(settings, configPath)
+		}
+		return err
+	}
+	if args[0] == "fill" {
+		err := runFill(settings, args[1:])
 		if err == nil {
 			maybeNotifyUpdate(settings, configPath)
 		}
@@ -680,6 +691,8 @@ USAGE
                                                             batch fetch via .easyget & run directly
   easyGet env <item> --write-to <path> --for "<reason>"     release to a FILE
   easyGet env <item> --exec "<command>" --for "<reason>"    release to a PROCESS
+  easyGet fill <item> --origin <url> --selector <css> --for "<reason>"
+                                                            fill a trusted browser form directly
   easyGet join <join-link> [--name <label>]                 request push-approved pairing
   easyGet lease ls | revoke <id> | revoke --all             inspect or revoke local memory leases
   easyGet agent                                             run the local AF_UNIX lease agent
