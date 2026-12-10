@@ -36,6 +36,7 @@
 - v1 securepayload（无 seal_public_key 的兼容路径）的机密性依赖 pairing token 不泄露——新请求一律 v2。
 - pairing token 是「开租户」能力：持 token 者可用任意 vault_id 上岗并踢掉该租户原 approver（DoS 面）——Phase 2 计划 per-user 邀请码收敛。
 - FCM 推送通道把 request_id + 决策 sig 交给 Google 基础设施——sig 是一次性的，泄露窗口即请求 TTL。
+- `easyGet fill` 依赖 `ego-browser` 每次 `nodejs` 调用使用独立运行时；若未来改为常驻共享运行时需重新评估。
 
 ## 支持的版本
 
