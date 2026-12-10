@@ -1,12 +1,10 @@
 package broker
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -16,39 +14,9 @@ import (
 	"github.com/cyancity/easy-unlocker/internal/protocol"
 )
 
-const maxJoinLinkBodyBytes = 4096
-
-func decodeOptionalJSON(r *http.Request, out *struct {
-	Rotate bool `json:"rotate"`
-}) error {
-	if r.Body == nil {
-		return nil
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJoinLinkBodyBytes+1))
-	if err != nil || len(raw) > maxJoinLinkBodyBytes {
-		return io.ErrUnexpectedEOF
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return err
-	}
-	var trailing json.RawMessage
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
-}
-
 func (s *Server) handleDeviceJoinLink(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	caller, ok := s.authorizedDeviceLocked(r.Header.Get("Authorization"))
-	if !ok || caller.role() != deviceRoleApprover {
-		s.mu.Unlock()
+	caller, ok := s.authorizeApprover(r.Header.Get("Authorization"))
+	if !ok {
 		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "approver device required"})
 		return
 	}
@@ -57,7 +25,6 @@ func (s *Server) handleDeviceJoinLink(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPost:
-		s.mu.Unlock()
 		var body struct {
 			Rotate bool `json:"rotate"`
 		}
@@ -65,12 +32,12 @@ func (s *Server) handleDeviceJoinLink(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid body"})
 			return
 		}
-		s.mu.Lock()
+		s.join.mu.Lock()
 		rotated := false
 		oldHash, exists := s.join.hashByTenant[tenant]
 		if exists && !body.Rotate {
 			created := s.join.linksByHash[oldHash].CreatedAt
-			s.mu.Unlock()
+			s.join.mu.Unlock()
 			writeJSON(w, http.StatusConflict, map[string]string{
 				"status":     "exists",
 				"created_at": created.Format(time.RFC3339),
@@ -80,7 +47,7 @@ func (s *Server) handleDeviceJoinLink(w http.ResponseWriter, r *http.Request) {
 		}
 		joinID, err := generateJoinID()
 		if err != nil {
-			s.mu.Unlock()
+			s.join.mu.Unlock()
 			writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot generate join link"})
 			return
 		}
@@ -101,14 +68,14 @@ func (s *Server) handleDeviceJoinLink(w http.ResponseWriter, r *http.Request) {
 				s.join.linksByHash[oldHash] = prevRec
 				s.join.hashByTenant[tenant] = oldHash
 			}
-			s.mu.Unlock()
+			s.join.mu.Unlock()
 			writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot persist join link"})
 			return
 		}
 		if exists {
 			s.expirePendingForLinkLocked(tenant, oldHash, now)
 		}
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		ev := "join_link_created"
 		if rotated {
 			ev = "join_link_rotated"
@@ -119,6 +86,7 @@ func (s *Server) handleDeviceJoinLink(w http.ResponseWriter, r *http.Request) {
 			"created_at": now.Format(time.RFC3339),
 		})
 	case http.MethodDelete:
+		s.join.mu.Lock()
 		removed := 0
 		if oldHash, exists := s.join.hashByTenant[tenant]; exists {
 			prevRec := s.join.linksByHash[oldHash]
@@ -127,14 +95,14 @@ func (s *Server) handleDeviceJoinLink(w http.ResponseWriter, r *http.Request) {
 			if err := s.saveJoinLinksLocked(); err != nil {
 				s.join.linksByHash[oldHash] = prevRec
 				s.join.hashByTenant[tenant] = oldHash
-				s.mu.Unlock()
+				s.join.mu.Unlock()
 				writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot persist join link"})
 				return
 			}
 			s.expirePendingForLinkLocked(tenant, oldHash, now)
 			removed = 1
 		}
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		if removed > 0 {
 			_ = s.audit.Record(AuditEvent{Event: "join_link_deleted", Tenant: tenant, Device: caller.ID})
 		}
@@ -143,7 +111,6 @@ func (s *Server) handleDeviceJoinLink(w http.ResponseWriter, r *http.Request) {
 			Removed int    `json:"removed"`
 		}{Status: "ok", Removed: removed})
 	default:
-		s.mu.Unlock()
 		writeJSON(w, http.StatusMethodNotAllowed, protocol.Response{Status: protocol.StatusFailed, Message: "method not allowed"})
 	}
 }
@@ -184,17 +151,16 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 	now := s.joinNow()
 	remoteIP := s.clientIP(r)
 	h := hashJoinID(joinID)
-
-	s.mu.Lock()
-	s.pruneJoinStateLocked(now)
-
-	// Per-IP rate limit runs BEFORE join_id lookup to prevent unauthenticated probing amplification.
 	cutoff := now.Add(-joinRateWindow)
-	ipHits := pruneWindow(s.join.ipRateHits[remoteIP], cutoff)
-	if len(ipHits) >= joinMaxPerIPPerHour {
-		saveRateHits(s.join.ipRateHits, remoteIP, ipHits)
-		s.mu.Unlock()
-		_ = s.audit.Record(AuditEvent{Event: "join_rate_limited", Reason: "ip:" + remoteIP})
+
+	s.join.mu.Lock()
+	s.pruneJoinStateLocked(now, false)
+
+	// Per-IP quota and table capacity check runs BEFORE join_id lookup.
+	ipHits, allowed, limitReason := s.checkIPQuotaLocked(remoteIP, now)
+	if !allowed {
+		s.join.mu.Unlock()
+		_ = s.audit.Record(AuditEvent{Event: "join_rate_limited", Reason: limitReason + ":" + remoteIP})
 		writeJSON(w, http.StatusTooManyRequests, protocol.Response{Status: "rate_limited", Message: "too many join requests"})
 		return
 	}
@@ -202,13 +168,13 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 	link, ok := s.join.linksByHash[h]
 	if !ok {
 		s.recordIPHitLocked(remoteIP, ipHits, now)
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		writeJSON(w, http.StatusForbidden, protocol.Response{Status: "invalid_join", Message: "invalid join link"})
 		return
 	}
 	if _, dup := s.join.reqBySession[session]; dup {
 		s.recordIPHitLocked(remoteIP, ipHits, now)
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		writeJSON(w, http.StatusConflict, protocol.Response{Status: "invalid_request", Message: "duplicate session"})
 		return
 	}
@@ -223,7 +189,7 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 	if activePending >= joinMaxPendingPerLink || len(linkHits) >= joinMaxPerLinkPerHour {
 		saveRateHits(s.join.linkRateHits, h, linkHits)
 		saveRateHits(s.join.ipRateHits, remoteIP, ipHits)
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		_ = s.audit.Record(AuditEvent{Event: "join_rate_limited", Tenant: link.Tenant, Reason: "link:" + remoteIP})
 		writeJSON(w, http.StatusTooManyRequests, protocol.Response{Status: "rate_limited", Message: "too many join requests"})
 		return
@@ -231,7 +197,7 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 
 	idBytes := make([]byte, 16)
 	if _, err := rand.Read(idBytes); err != nil {
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot create join request"})
 		return
 	}
@@ -253,7 +219,7 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 	s.join.reqBySession[session] = rec
 	s.join.linkRateHits[h] = append(linkHits, now)
 	s.recordIPHitLocked(remoteIP, ipHits, now)
-	s.mu.Unlock()
+	s.join.mu.Unlock()
 
 	_ = s.audit.Record(AuditEvent{
 		Event:     "join_request_created",
@@ -287,11 +253,11 @@ func (s *Server) handlePairJoinPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.joinNow()
-	s.mu.Lock()
-	s.pruneJoinStateLocked(now)
+	s.join.mu.Lock()
+	s.pruneJoinStateLocked(now, false)
 	rec, ok := s.join.reqBySession[session]
 	if !ok {
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]string{"status": joinStatusExpired})
 		return
 	}
@@ -303,11 +269,14 @@ func (s *Server) handlePairJoinPoll(w http.ResponseWriter, r *http.Request) {
 		rec.Envelope = ""
 		delete(s.join.reqBySession, session)
 		delete(s.join.reqByID, rec.ID)
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]string{"status": joinStatusExpired})
 		return
 	}
 	status := rec.Status
+	if status == joinStatusApproving {
+		status = joinStatusPending
+	}
 	envelope := rec.Envelope
 	if status == joinStatusApproved {
 		// Read-once grant: burn envelope and record immediately on first fetch.
@@ -315,7 +284,7 @@ func (s *Server) handlePairJoinPoll(w http.ResponseWriter, r *http.Request) {
 		delete(s.join.reqBySession, session)
 		delete(s.join.reqByID, rec.ID)
 	}
-	s.mu.Unlock()
+	s.join.mu.Unlock()
 
 	resp := map[string]string{"status": status}
 	if status == joinStatusApproved && envelope != "" {
@@ -329,16 +298,15 @@ func (s *Server) handleDeviceJoinRequests(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusMethodNotAllowed, protocol.Response{Status: protocol.StatusFailed, Message: "method not allowed"})
 		return
 	}
-	now := s.joinNow()
-	s.mu.Lock()
-	caller, ok := s.authorizedDeviceLocked(r.Header.Get("Authorization"))
-	if !ok || caller.role() != deviceRoleApprover {
-		s.mu.Unlock()
+	caller, ok := s.authorizeApprover(r.Header.Get("Authorization"))
+	if !ok {
 		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "approver device required"})
 		return
 	}
-	s.pruneJoinStateLocked(now)
+	now := s.joinNow()
 	tenant := caller.tenant()
+	s.join.mu.Lock()
+	s.pruneJoinStateLocked(now, false)
 	activeHash := s.join.hashByTenant[tenant]
 	var list []*joinRequestRecord
 	for _, rec := range s.join.reqByID {
@@ -365,7 +333,7 @@ func (s *Server) handleDeviceJoinRequests(w http.ResponseWriter, r *http.Request
 			"expires_at":  rec.ExpiresAt.Format(time.RFC3339),
 		})
 	}
-	s.mu.Unlock()
+	s.join.mu.Unlock()
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -387,27 +355,26 @@ func (s *Server) handleDeviceJoinDecision(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid join decision"})
 		return
 	}
-
-	now := s.joinNow()
-	s.mu.Lock()
-	caller, ok := s.authorizedDeviceLocked(r.Header.Get("Authorization"))
-	if !ok || caller.role() != deviceRoleApprover {
-		s.mu.Unlock()
+	caller, ok := s.authorizeApprover(r.Header.Get("Authorization"))
+	if !ok {
 		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "approver device required"})
 		return
 	}
-	s.pruneJoinStateLocked(now)
+
+	now := s.joinNow()
 	tenant := caller.tenant()
+	s.join.mu.Lock()
+	s.pruneJoinStateLocked(now, false)
 	rec, exists := s.join.reqByID[id]
 	if !exists || rec.Tenant != tenant || rec.Status != joinStatusPending {
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		writeJSON(w, http.StatusNotFound, protocol.Response{Status: protocol.StatusFailed, Message: "join request not found"})
 		return
 	}
 	if s.join.hashByTenant[tenant] != rec.JoinHash || !rec.ExpiresAt.After(now) {
 		rec.Status = joinStatusExpired
 		rec.TerminalAt = now
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		writeJSON(w, http.StatusGone, protocol.Response{Status: joinStatusExpired, Message: "join request expired"})
 		return
 	}
@@ -415,43 +382,50 @@ func (s *Server) handleDeviceJoinDecision(w http.ResponseWriter, r *http.Request
 		rec.Status = joinStatusDenied
 		rec.TerminalAt = now
 		name := rec.Name
-		s.mu.Unlock()
-		_ = s.audit.Record(AuditEvent{
-			Event:     "join_request_denied",
-			RequestID: id,
-			Requester: name,
-			Tenant:    tenant,
-			Decision:  "deny",
-		})
+		s.join.mu.Unlock()
+		_ = s.audit.Record(AuditEvent{Event: "join_request_denied", RequestID: id, Requester: name, Tenant: tenant, Decision: "deny"})
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	}
-
-	// Pin the approver's verified pub key against the original join request.
 	if strings.TrimSpace(body.Pub) != rec.Pub {
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "pub_mismatch", Message: "public key mismatch"})
 		return
 	}
 	if isLowOrderX25519Key(rec.Pub) {
-		s.mu.Unlock()
+		s.join.mu.Unlock()
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid public key"})
 		return
 	}
-	pub, err := boxpayload.ParsePublic(rec.Pub)
+	// Reserve record atomically under join.mu before releasing lock to avoid lock nesting with s.mu.
+	rec.Status = joinStatusApproving
+	recPub, recSession, recName := rec.Pub, rec.Session, rec.Name
+	s.join.mu.Unlock()
+
+	revertPending := func() {
+		s.join.mu.Lock()
+		if cur, ok := s.join.reqByID[id]; ok && cur.Status == joinStatusApproving {
+			cur.Status = joinStatusPending
+		}
+		s.join.mu.Unlock()
+	}
+
+	pub, err := boxpayload.ParsePublic(recPub)
 	if err != nil {
-		s.mu.Unlock()
+		revertPending()
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid public key"})
 		return
 	}
 	tokenRaw := make([]byte, 24)
 	if _, err := rand.Read(tokenRaw); err != nil {
-		s.mu.Unlock()
+		revertPending()
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot allocate device token"})
 		return
 	}
 	token := hex.EncodeToString(tokenRaw)
-	dev := s.newDeviceLocked(rec.Name, deviceRoleRequester)
+
+	s.mu.Lock()
+	dev := s.newDeviceLocked(recName, deviceRoleRequester)
 	dev.Tenant = tenant
 	grant, err := json.Marshal(map[string]string{
 		"device_token": token,
@@ -460,13 +434,15 @@ func (s *Server) handleDeviceJoinDecision(w http.ResponseWriter, r *http.Request
 	})
 	if err != nil {
 		s.mu.Unlock()
+		revertPending()
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot encode grant"})
 		return
 	}
-	envelope, err := boxpayload.Seal(pub, rec.Session, grant)
+	envelope, err := boxpayload.Seal(pub, recSession, grant)
 	clearBytes(grant)
 	if err != nil {
 		s.mu.Unlock()
+		revertPending()
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "cannot seal grant"})
 		return
 	}
@@ -474,19 +450,22 @@ func (s *Server) handleDeviceJoinDecision(w http.ResponseWriter, r *http.Request
 	if err := s.saveDevicesLocked(); err != nil {
 		delete(s.devices, token)
 		s.mu.Unlock()
+		revertPending()
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot persist device"})
 		return
 	}
+	s.mu.Unlock()
+
+	s.join.mu.Lock()
 	rec.Status = joinStatusApproved
 	rec.Envelope = envelope
-	rec.GrantExpiresAt = now.Add(joinGrantTTL)
-	name := rec.Name
-	s.mu.Unlock()
+	rec.GrantExpiresAt = s.joinNow().Add(joinGrantTTL)
+	s.join.mu.Unlock()
 
 	_ = s.audit.Record(AuditEvent{
 		Event:     "join_request_approved",
 		RequestID: id,
-		Requester: name,
+		Requester: recName,
 		Device:    dev.ID,
 		Tenant:    tenant,
 		Decision:  "approve",
