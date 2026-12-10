@@ -15,7 +15,9 @@ test("worker validateRequest matches Go protocol shared parity fixture", () => {
   const fixture = JSON.parse(readFileSync(PARITY_FIXTURE_PATH, "utf8"));
   assert.ok(Array.isArray(fixture.cases) && fixture.cases.length > 0);
   for (const tc of fixture.cases) {
-    const err = validateRequest(tc.body, fixture.max_ttl);
+    // Round-trip via JSON text to exercise the exact HTTP request parsing boundary.
+    const parsed = JSON.parse(JSON.stringify(tc.body));
+    const err = validateRequest(parsed, fixture.max_ttl);
     const gotOk = err === "";
     assert.equal(gotOk, tc.expect_ok, `parity case ${tc.name}: err=${err}`);
   }

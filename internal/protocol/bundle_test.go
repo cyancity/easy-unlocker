@@ -190,6 +190,23 @@ func TestBundlePayloadRoundTripAndValidation(t *testing.T) {
 	if _, err := DecodeBundlePayload([]byte(`{"v":1,"kind":"bundle","items":[],"lease_ttl":0}{}`), 0); err == nil {
 		t.Fatal("expected error for trailing JSON data")
 	}
+
+	// G8: approved bundle payload with >256-byte vault display item name must NOT discard the payload.
+	longDisplay := strings.Repeat("库", 90) // 270 UTF-8 bytes
+	longRaw, err := json.Marshal(map[string]interface{}{
+		"v": 1, "kind": "bundle", "lease_ttl": 7200,
+		"items": []map[string]string{{"env": "OPENAI_API_KEY", "item": longDisplay, "field": "password", "value": "sk-long-ok"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decodedLong, err := DecodeBundlePayload(longRaw, 7200)
+	if err != nil {
+		t.Fatalf("G8: DecodeBundlePayload rejected >256-byte vault display name: %v", err)
+	}
+	if len(decodedLong.Items) != 1 || decodedLong.Items[0].Value != "sk-long-ok" {
+		t.Fatalf("unexpected decoded long-name payload: %+v", decodedLong)
+	}
 }
 
 func TestProtocolRequestParityFixture(t *testing.T) {
@@ -213,8 +230,7 @@ func TestProtocolRequestParityFixture(t *testing.T) {
 	}
 	for _, tc := range fixture.Cases {
 		t.Run(tc.Name, func(t *testing.T) {
-			var req Request
-			err := json.Unmarshal(tc.Body, &req)
+			req, err := DecodeRequestJSON(tc.Body)
 			if err == nil {
 				err = req.Validate(fixture.MaxTTL)
 			}
