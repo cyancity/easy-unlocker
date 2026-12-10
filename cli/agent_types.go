@@ -146,15 +146,12 @@ func (l *storedLease) clear() {
 	l.entries = nil
 }
 
+// leaseEntryMatches matches strictly on (item, field). Env name is display/injection metadata
+// only so `easyGet env` and `easyGet run` (or two manifests mapping the same vault item to
+// different env variable names) share leases consistently without cross-item contamination.
 func leaseEntryMatches(e storedLeaseEntry, q LeaseQuery, qField string) bool {
 	if q.Item == "" || e.item != q.Item {
 		return false
 	}
-	if e.field != qField {
-		return false
-	}
-	if q.Env != "" {
-		return e.env == q.Env
-	}
-	return true
+	return e.field == qField
 }
