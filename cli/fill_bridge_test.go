@@ -456,3 +456,41 @@ func TestFillBridgeFrameOriginAndPolicyValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestMarshalSecretJSONBytesNoRealloc(t *testing.T) {
+	cases := [][]byte{
+		[]byte("Pass&Word<123>\"\\\t\r\n\b\f\x00\x01\x1f"),
+		[]byte("&&&&<<<<>>>>\x00\x02\x03\x1b\u2028\u2029中文"),
+		append([]byte("bad-utf8-&<>"), 0xff, 0xfe, 0x00),
+	}
+	for _, secret := range cases {
+		wantCap := len(secret)*6 + 16
+		payload := marshalSecretJSONBytes(secret)
+		if cap(payload) != wantCap {
+			t.Fatalf("marshalSecretJSONBytes reallocated: cap=%d, want %d (len=%d)", cap(payload), wantCap, len(payload))
+		}
+		var out struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(payload, &out); err != nil {
+			t.Fatalf("json.Unmarshal failed: %v (%q)", err, string(payload))
+		}
+		stdJSON, err := json.Marshal(struct {
+			Value string `json:"value"`
+		}{Value: string(secret)})
+		if err != nil {
+			t.Fatalf("std json.Marshal failed: %v", err)
+		}
+		var wantOut struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(stdJSON, &wantOut); err != nil {
+			t.Fatalf("unmarshal stdJSON: %v", err)
+		}
+		if out.Value != wantOut.Value {
+			t.Fatalf("decoded value = %q, want %q", out.Value, wantOut.Value)
+		}
+		ClearBytes(payload)
+		assertAllZero(t, payload)
+	}
+}

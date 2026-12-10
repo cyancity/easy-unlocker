@@ -240,11 +240,12 @@ func TestFillOutputRedaction(t *testing.T) {
 }
 
 type nodeIntegrationState struct {
-	FillCalls     int      `json:"fill_calls"`
-	ClickCalls    int      `json:"click_calls"`
-	FilledOrigins []string `json:"filled_origins"`
-	FilledValues  []string `json:"filled_values"`
-	FilledPages   []string `json:"filled_pages"`
+	FillCalls       int      `json:"fill_calls"`
+	ClickCalls      int      `json:"click_calls"`
+	ActiveListeners int      `json:"active_listeners"`
+	FilledOrigins   []string `json:"filled_origins"`
+	FilledValues    []string `json:"filled_values"`
+	FilledPages     []string `json:"filled_pages"`
 }
 
 func makeNodeIntegrationRunner(t *testing.T, nodeBin, mockSetupJS, stateFile string) FillCommandRunner {
@@ -255,7 +256,7 @@ func makeNodeIntegrationRunner(t *testing.T, nodeBin, mockSetupJS, stateFile str
 		statePathLit, _ := json.Marshal(stateFile)
 		harness := `
 import { writeFile } from 'node:fs/promises';
-const __state = { fill_calls: 0, click_calls: 0, filled_origins: [], filled_values: [], filled_pages: [] };
+const __state = { fill_calls: 0, click_calls: 0, active_listeners: 0, filled_origins: [], filled_values: [], filled_pages: [] };
 ` + mockSetupJS + `
 try {
   await import(` + string(scriptURLLit) + `);
@@ -303,7 +304,10 @@ func readNodeState(t *testing.T, path string) nodeIntegrationState {
 func TestFillInjectScriptIntegrationWithRealBridge(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
-		t.Skipf("node binary not found on PATH (%v); install Node.js to run embedded fill_inject.mjs integration tests", err)
+		if os.Getenv("EASYGET_SKIP_NODE_TESTS") == "1" {
+			t.Skipf("skipping embedded fill_inject.mjs integration tests because EASYGET_SKIP_NODE_TESTS=1 (node not found: %v)", err)
+		}
+		t.Fatalf("node binary not found on PATH (%v); install Node.js to run embedded fill_inject.mjs integration tests (or set EASYGET_SKIP_NODE_TESTS=1 to explicitly skip)", err)
 	}
 
 	const sentinel = "NODE_REAL_BRIDGE_SENTINEL_77"
@@ -403,6 +407,52 @@ globalThis.taskSpace = async () => ({
 		}
 	})
 
+	t.Run("1c_sandboxed_iframe_null_origin_rejected", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "state-sandbox.json")
+		mockJS := pwdNodeJS + `
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    url: async () => 'https://trusted.example.com/host',
+    frames: async () => [{
+      url: async () => 'https://frame.example.com/sandboxed',
+      evaluate: async (fn, arg) => {
+        globalThis.document = { querySelectorAll: () => [pwdNode] };
+        globalThis.window = { location: { origin: 'null' }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+        return fn(arg);
+      },
+      fill: async (_sel, val) => { __state.fill_calls++; __state.filled_values.push(val); },
+    }],
+  }),
+});`
+		var bridgeRef *FillBridge
+		res, err := Fill(context.Background(), FillOptions{
+			Item:          "sandbox-frame-item",
+			Purpose:       "frame login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			FrameOrigin:   "https://frame.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockJS, stateFile),
+			onBridge:      func(b *FillBridge) { bridgeRef = b },
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil || res.ErrorCode != ErrCodeOriginMismatch {
+			t.Fatalf("sandboxed null-origin iframe must fail with ERR_ORIGIN_MISMATCH, got err=%v res=%+v", err, res)
+		}
+		if bridgeRef == nil || bridgeRef.ConsumedCount() != 0 {
+			t.Fatalf("sandboxed null-origin iframe must not consume bridge, count=%d", bridgeRef.ConsumedCount())
+		}
+		st := readNodeState(t, stateFile)
+		if st.FillCalls != 0 {
+			t.Fatalf("sandboxed null-origin iframe must never receive fill, got %+v", st)
+		}
+	})
+
 	t.Run("2_toctou_navigation_after_consume_blocks_fill", func(t *testing.T) {
 		stateFile := filepath.Join(t.TempDir(), "state.json")
 		mockJS := pwdNodeJS + `
@@ -451,18 +501,22 @@ globalThis.taskSpace = async () => ({
 		stateFile := filepath.Join(t.TempDir(), "state-nav.json")
 		mockNavJS := pwdNodeJS + `
 let listeners = [];
+const mainFrameObj = { name: 'main' };
 globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
 globalThis.taskSpace = async () => ({
   ownership: 'agent',
   page: async () => ({
-    on: (ev, fn) => { if (ev === 'framenavigated') listeners.push(fn); },
-    off: (ev, fn) => { listeners = listeners.filter((x) => x !== fn); },
+    mainFrame: () => mainFrameObj,
+    on: (ev, fn) => { listeners.push({ ev, fn }); __state.active_listeners = listeners.length; },
+    off: (ev, fn) => { listeners = listeners.filter((x) => !(x.ev === ev && x.fn === fn)); __state.active_listeners = listeners.length; },
     url: async () => 'https://trusted.example.com/login',
     evaluate: async (fn, arg) => {
       globalThis.document = { querySelectorAll: () => [pwdNode] };
       globalThis.window = { location: { origin: 'https://trusted.example.com' }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
       const res = fn(arg);
-      for (const l of listeners) l();
+      for (const l of [...listeners]) {
+        if (l.ev === 'framenavigated') l.fn(mainFrameObj);
+      }
       return res;
     },
     fill: async () => { __state.fill_calls++; },
@@ -488,8 +542,92 @@ globalThis.taskSpace = async () => ({
 		if bridgeRef == nil || bridgeRef.ConsumedCount() != 0 {
 			t.Fatalf("navigation before consume must not consume bridge, count=%d", bridgeRef.ConsumedCount())
 		}
-		if st := readNodeState(t, stateFile); st.FillCalls != 0 {
-			t.Fatalf("navigation abort must not fill: %+v", st)
+		if st := readNodeState(t, stateFile); st.FillCalls != 0 || st.ActiveListeners != 0 {
+			t.Fatalf("navigation abort must not fill and must detach all listeners: %+v", st)
+		}
+
+		// Unrelated ad/captcha subframe navigation must not cause a false positive abort,
+		// and all listeners must be detached on normal exit.
+		stateFileSub := filepath.Join(t.TempDir(), "state-subframe-nav.json")
+		mockSubframeNavJS := pwdNodeJS + `
+let listeners = [];
+const mainFrameObj = { name: 'main' };
+const adFrameObj = { name: 'ad-subframe' };
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    mainFrame: () => mainFrameObj,
+    on: (ev, fn) => { listeners.push({ ev, fn }); __state.active_listeners = listeners.length; },
+    off: (ev, fn) => { listeners = listeners.filter((x) => !(x.ev === ev && x.fn === fn)); __state.active_listeners = listeners.length; },
+    url: async () => 'https://trusted.example.com/login',
+    evaluate: async (fn, arg) => {
+      globalThis.document = { querySelectorAll: () => [pwdNode] };
+      globalThis.window = { location: { origin: 'https://trusted.example.com' }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+      const res = fn(arg);
+      for (const l of [...listeners]) {
+        if (l.ev === 'framenavigated') l.fn(adFrameObj);
+      }
+      return res;
+    },
+    fill: async (_sel, val) => { __state.fill_calls++; __state.filled_values.push(val); },
+  }),
+});`
+		resSub, errSub := Fill(context.Background(), FillOptions{
+			Item:          "subframe-nav-item",
+			Purpose:       "login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockSubframeNavJS, stateFileSub),
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if errSub != nil || resSub.Status != "filled" {
+			t.Fatalf("unrelated subframe navigation must not abort fill: err=%v res=%+v", errSub, resSub)
+		}
+		if st := readNodeState(t, stateFileSub); st.FillCalls != 1 || st.ActiveListeners != 0 {
+			t.Fatalf("expected 1 fill and 0 remaining listeners: %+v", st)
+		}
+
+		// Partial listener registration failure must detach already-registered listeners.
+		stateFileErr := filepath.Join(t.TempDir(), "state-nav-regerr.json")
+		mockRegErrJS := pwdNodeJS + `
+let listeners = [];
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    on: (ev, fn) => {
+      if (ev === 'navigated') throw new Error('unsupported event');
+      listeners.push({ ev, fn });
+      __state.active_listeners = listeners.length;
+    },
+    off: (ev, fn) => { listeners = listeners.filter((x) => !(x.ev === ev && x.fn === fn)); __state.active_listeners = listeners.length; },
+    url: async () => 'https://trusted.example.com/login',
+    evaluate: async () => ({ ok: true, elementType: 'password', matchCount: 1 }),
+    fill: async () => { __state.fill_calls++; },
+  }),
+});`
+		resErr, errErr := Fill(context.Background(), FillOptions{
+			Item:          "nav-regerr-item",
+			Purpose:       "login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockRegErrJS, stateFileErr),
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if errErr == nil || resErr.ErrorCode != ErrCodeFillFailed {
+			t.Fatalf("partial nav listener registration error should fail cleanly, got err=%v res=%+v", errErr, resErr)
+		}
+		if st := readNodeState(t, stateFileErr); st.FillCalls != 0 || st.ActiveListeners != 0 {
+			t.Fatalf("partial registration failure must clean up prior listeners: %+v", st)
 		}
 
 		// Redirect between fill and submit must not click submit.

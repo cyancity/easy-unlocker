@@ -74,23 +74,52 @@ async function resolveTarget(page, cfg) {
 
 function attachNavGuard(page, target, onNav) {
   const cleanups = [];
+  const detach = () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      try { fn(); } catch {}
+    }
+  };
+  const shouldTrip = (frame) => {
+    if (!frame) return true;
+    if (frame === target || frame === page) return true;
+    if (typeof page?.mainFrame === 'function') {
+      try {
+        return frame === page.mainFrame();
+      } catch {
+        return true;
+      }
+    }
+    if (typeof frame.parentFrame === 'function') {
+      try {
+        return frame.parentFrame() === null;
+      } catch {
+        return true;
+      }
+    }
+    return target === page;
+  };
+  const handler = (frame) => {
+    if (shouldTrip(frame)) onNav(frame);
+  };
   const register = (obj) => {
     if (!obj || typeof obj.on !== 'function') return;
     for (const ev of ['framenavigated', 'navigated']) {
-      obj.on(ev, onNav);
-      cleanups.push(() => {
-        if (typeof obj.off === 'function') obj.off(ev, onNav);
-        else if (typeof obj.removeListener === 'function') obj.removeListener(ev, onNav);
-      });
+      try {
+        obj.on(ev, handler);
+        cleanups.push(() => {
+          if (typeof obj.off === 'function') obj.off(ev, handler);
+          else if (typeof obj.removeListener === 'function') obj.removeListener(ev, handler);
+        });
+      } catch (err) {
+        detach();
+        throw err;
+      }
     }
   };
   register(page);
   if (target && target !== page) register(target);
-  return () => {
-    for (const fn of cleanups) {
-      try { fn(); } catch {}
-    }
-  };
+  return detach;
 }
 
 async function verifyOrigins(page, target, cfg, navState) {
@@ -107,11 +136,12 @@ async function verifyOrigins(page, target, cfg, navState) {
 async function runPreflight(target, cfg, expectedDomOrigin) {
   return await target.evaluate(
     (arg) => {
-      if (typeof window !== 'undefined' && window.location && typeof window.location.origin === 'string') {
-        const domOrigin = window.location.origin.toLowerCase();
-        if (domOrigin && domOrigin !== 'null' && domOrigin !== arg.expectedOrigin) {
-          return { ok: false, errorCode: 'ERR_ORIGIN_MISMATCH' };
-        }
+      const domOrigin =
+        typeof window !== 'undefined' && window.location && typeof window.location.origin === 'string'
+          ? window.location.origin.toLowerCase()
+          : '';
+      if (domOrigin !== arg.expectedOrigin) {
+        return { ok: false, errorCode: 'ERR_ORIGIN_MISMATCH' };
       }
       const nodes = Array.from(document.querySelectorAll(arg.selector));
       if (nodes.length === 0) return { ok: false, errorCode: 'ERR_TARGET_NOT_FOUND' };
@@ -144,7 +174,8 @@ async function runPreflight(target, cfg, expectedDomOrigin) {
 function postBridgeConsume(bridgeUrl, nonce, payloadObj) {
   return new Promise((resolve, reject) => {
     const u = new URL(bridgeUrl);
-    if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1') {
+    const port = Number(u.port);
+    if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1' || !u.port || !Number.isInteger(port) || port <= 0 || port > 65535) {
       reject(new Error('non-loopback bridge'));
       return;
     }
@@ -152,7 +183,7 @@ function postBridgeConsume(bridgeUrl, nonce, payloadObj) {
     const req = http.request(
       {
         hostname: '127.0.0.1',
-        port: Number(u.port),
+        port,
         path: u.pathname,
         method: 'POST',
         agent: false,
@@ -165,9 +196,27 @@ function postBridgeConsume(bridgeUrl, nonce, payloadObj) {
       },
       (res) => {
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        const zeroChunks = () => {
+          for (const c of chunks) {
+            if (Buffer.isBuffer(c)) c.fill(0);
+          }
+          chunks.length = 0;
+        };
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('error', (err) => {
+          zeroChunks();
+          reject(err);
+        });
         res.on('end', () => {
-          resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') });
+          const raw = Buffer.concat(chunks);
+          zeroChunks();
+          let text = '';
+          try {
+            text = raw.toString('utf8');
+          } finally {
+            raw.fill(0);
+          }
+          resolve({ status: res.statusCode || 0, text });
         });
       },
     );
@@ -225,6 +274,7 @@ async function main() {
         const body = JSON.parse(resp.text);
         if (typeof body?.error_code === 'string') errCode = body.error_code;
       } catch {}
+      resp.text = '';
       return fail(errCode, cfg);
     }
 
@@ -233,6 +283,8 @@ async function main() {
       secretValue = String(JSON.parse(resp.text)?.value || '');
     } catch {
       return fail('ERR_BRIDGE_REJECTED', cfg);
+    } finally {
+      resp.text = '';
     }
     if (!secretValue) return fail('ERR_BRIDGE_REJECTED', cfg);
 

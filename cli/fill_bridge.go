@@ -312,8 +312,7 @@ func (b *FillBridge) validateElementType(elType string) bool {
 // marshalSecretJSONBytes encodes {"value":"..."} directly into a zeroizable []byte
 // without converting the secret slice into an immutable Go string on the heap.
 func marshalSecretJSONBytes(secret []byte) []byte {
-	var buf bytes.Buffer
-	buf.Grow(len(secret) + 16)
+	buf := bytes.NewBuffer(make([]byte, 0, len(secret)*6+16))
 	buf.WriteString(`{"value":"`)
 	for i := 0; i < len(secret); {
 		if secret[i] < utf8.RuneSelf {
@@ -335,7 +334,7 @@ func marshalSecretJSONBytes(secret []byte) []byte {
 				buf.WriteString(`\t`)
 			default:
 				if c < 0x20 || c == '<' || c == '>' || c == '&' {
-					fmt.Fprintf(&buf, `\u%04x`, c)
+					fmt.Fprintf(buf, `\u%04x`, c)
 				} else {
 					buf.WriteByte(c)
 				}
@@ -346,7 +345,7 @@ func marshalSecretJSONBytes(secret []byte) []byte {
 		if r == utf8.RuneError && size == 1 {
 			buf.WriteString(`\ufffd`)
 		} else if r == '\u2028' || r == '\u2029' {
-			fmt.Fprintf(&buf, `\u%04x`, r)
+			fmt.Fprintf(buf, `\u%04x`, r)
 		} else {
 			buf.Write(secret[i : i+size])
 		}
