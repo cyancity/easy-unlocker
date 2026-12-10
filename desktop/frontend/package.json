@@ -1,0 +1,14 @@
+{
+  "name": "easy-unlocker-desktop-frontend",
+  "private": true,
+  "description": "Wails 桌面端前端的自检与验收截图（前端本身是 dist/ 下的手写原生 HTML/CSS/JS，不需要构建）",
+  "scripts": {
+    "test": "node --test tests/contract.test.mjs tests/render.test.mjs",
+    "test:contract": "node --test tests/contract.test.mjs",
+    "test:render": "node --test tests/render.test.mjs",
+    "shots": "node tests/shots.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.65.2"
+  }
+}

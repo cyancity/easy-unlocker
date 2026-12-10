@@ -1,6 +1,6 @@
 "use strict";
 
-// approve.js — 待批准页渲染：卡片、倒计时、智能默认（有密码放密码，纯备注放备注）。
+// approve.js：待批准页渲染。卡片、倒计时、智能默认（有密码放密码，纯备注放备注）。
 
 // ---------- 待批准 ----------
 
@@ -102,7 +102,7 @@ function pendingCard(r, freshIds) {
        </div>
        <div class="req-alt" hidden>
          <select class="approve-item" aria-label="选哪条条目"></select>
-         <div class="seg small" role="group" aria-label="放出哪栏">
+         <div class="seg plain" role="group" aria-label="放出哪栏">
            <button type="button" class="seg-btn active" data-field="secret">密码</button>
            <button type="button" class="seg-btn" data-field="note">备注</button>
          </div>
@@ -167,7 +167,7 @@ function fieldDefaultFor(name, requested) {
     return requested === "note" ? "note" : "secret";
   }
   const m = state.itemMetas?.get(name);
-  if (m && !m.has_value && m.has_note) return "note";
+  if (m && !m.hasValue && m.hasNote) return "note";
   return "secret";
 }
 
@@ -181,15 +181,15 @@ function syncAltField(card) {
 async function fillItemSelects(wrap, list) {
   let metas = [];
   if (state.status?.vault_state === "unlocked") {
-    metas = state.items.length ? state.items : await A.Items().catch(() => []);
+    metas = state.itemsLoaded ? state.items : await loadItems();
   }
-  state.itemMetas = new Map(metas.map((m) => [m.name, m]));
+  state.itemMetas = new Map(metas.map((m) => [m.key, m]));
   wrap.querySelectorAll(".req-card").forEach((card) => {
     const sel = card.querySelector(".approve-item");
     if (!sel) return;
     const request = list.find((r) => r.request_id === card.dataset.rid);
     const want = request?.item;
-    sel.innerHTML = [want, ...metas.map((m) => m.name).filter((n) => n !== want)].map((n) => `<option>${esc(n)}</option>`).join("");
+    sel.innerHTML = [want, ...metas.map((m) => m.key).filter((n) => n !== want)].map((n) => `<option>${esc(n)}</option>`).join("");
     card.dataset.fieldRequested = request?.field || "";
     card.dataset.fieldDefault = fieldDefaultFor(want, card.dataset.fieldRequested);
     sel.addEventListener("change", () => syncAltField(card));
@@ -203,8 +203,8 @@ async function renderPending(freshIds = []) {
   const wrap = $("pending-list");
   const key = list.map((r) => [r.request_id, r.item, r.mode, r.delivery, r.target, r.lease_ttl, (r.items || []).length].join(":")).join("|");
   if (!list.length) {
-    wrap.innerHTML = `<div class="empty"><div class="glyph">${ic("shield-check")}</div>
-      现在没有等待批准的请求<div class="hint">窗口留在托盘；新请求到达时自动弹出并提醒</div></div>`;
+    wrap.innerHTML = `<div class="empty inline"><div><div class="ico">${ic("shield")}</div><h2>现在没有等待批准的请求</h2>
+      <p>窗口留在托盘；新请求到达时自动弹出并提醒。</p></div></div>`;
     lastPendingKey = key;
     return;
   }
@@ -247,16 +247,21 @@ setInterval(tickCountdowns, 1000);
 async function refreshPending() {
   if (!state.status?.paired) return;
   let list = [];
+  const wasOnline = brokerOnline;
   try { list = await A.Pending(); brokerOnline = true; }
-  catch (e) { brokerOnline = false; renderStatusLite(); return; }
+  catch (e) {
+    brokerOnline = false;
+    if (wasOnline) { renderNav(); if (page === "library") renderLibPanes(); }
+    return;
+  }
   const prev = new Set(state.pending.map((r) => r.request_id));
   const freshIds = list.filter((r) => !prev.has(r.request_id)).map((r) => r.request_id);
+  const changed = list.length !== state.pending.length || freshIds.length > 0 || !wasOnline;
   state.pending = list;
-  const badge = $("pending-badge");
-  badge.hidden = !list.length;
-  badge.textContent = list.length;
+  if (changed) {
+    renderNav();
+    if (page === "library") renderLibPanes();
+  }
   if (page === "approve") renderPending(freshIds);
 }
 
-// 网关状态变化只刷侧栏，不动页面。
-function renderStatusLite() { refreshStatus().catch(() => {}); }

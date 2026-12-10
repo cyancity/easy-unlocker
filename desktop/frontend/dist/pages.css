@@ -1,0 +1,46 @@
+/* 沿用页（待批准、取凭据、设备）换上 v2 外壳与令牌。 */
+.req-card { background: var(--surface); border: 1px solid var(--hair); border-radius: var(--r-card); padding: 18px 20px 16px; margin-bottom: var(--gap); }
+.req-card.fresh { animation: cardIn var(--t-std) var(--ease); }
+@keyframes cardIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; } }
+.req-top { display: flex; align-items: baseline; gap: 14px; }
+.req-item { font-family: var(--mono); font-size: var(--fs-sub); font-weight: var(--fw-strong); color: var(--fg); overflow-wrap: anywhere; }
+.req-ttl { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); color: var(--muted); white-space: nowrap; }
+.req-ttl .ic { width: 16px; height: 16px; }
+.req-ttl.urgent { color: var(--warn-text); }
+.req-meta { display: flex; gap: 12px 32px; flex-wrap: wrap; margin-top: 10px; }
+.req-meta > div { min-width: 0; }
+.req-meta dt { color: var(--muted); }
+.req-meta dd { overflow-wrap: anywhere; }
+.req-meta dd.mono { font-family: var(--mono); }
+.req-meta .ok { color: var(--ok-text); }
+.req-meta .warn { color: var(--warn-text); }
+.danger-text { color: var(--danger-text); }
+.req-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.req-items { margin-top: 10px; padding: 10px 12px; border-radius: var(--r-ctrl); background: var(--raised); }
+.req-items-title { color: var(--muted); font-weight: 600; margin-bottom: 4px; }
+.req-items ul { list-style: none; display: flex; flex-direction: column; gap: 3px; }
+.req-items li { font-family: var(--mono); }
+.req-bar { position: relative; height: 4px; border-radius: var(--r-pill); background: var(--fg-soft); margin: 14px 0 0; overflow: hidden; }
+.req-bar i { display: block; height: 100%; background: var(--accent); border-radius: inherit; transition: width 1s linear; }
+.req-bar.urgent i { background: var(--warn); }
+.req-actions { display: flex; gap: 10px; align-items: center; margin-top: 16px; flex-wrap: wrap; }
+.req-actions .small { color: var(--muted); }
+.req-alt { margin-top: 14px; padding: 14px; border-radius: var(--r-ctrl); background: var(--fg-soft); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.req-alt select { width: 240px; height: var(--h-ctrl-sm); border-radius: var(--r-ctrl); border: 1px solid var(--hair-strong); background: var(--surface); padding: 0 10px; font-family: var(--mono); }
+.req-alt .seg-btn { height: 32px; }
+
+.form-block { display: flex; flex-direction: column; gap: 18px; }
+.form-block .field-l { margin-bottom: 8px; }
+.inline-custom { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.inline-custom .input { width: 120px; }
+.form-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.form-foot .grow { color: var(--muted); }
+
+.dev-list { border-top: 1px solid var(--hair); border-bottom: 1px solid var(--hair); }
+.dev-row { display: flex; align-items: center; gap: 12px; min-height: var(--h-row); padding: 8px 4px; }
+.dev-row + .dev-row { border-top: 1px solid var(--hair); }
+.dev-row .grow .t1 { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-row .grow .t2 { color: var(--muted); }
+.self-row { display: flex; align-items: center; gap: 12px; margin-top: 24px; flex-wrap: wrap; }
+.self-row .grow { color: var(--muted); }
+.self-row .name { font-family: var(--mono); color: var(--fg); }
