@@ -1,7 +1,10 @@
 package protocol
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -174,11 +177,51 @@ func TestBundlePayloadRoundTripAndValidation(t *testing.T) {
 		t.Fatal("expected error for raw plaintext string")
 	}
 
-	// Reject wrong kind or missing items field.
+	// Reject wrong kind, unknown fields, trailing data, or missing items field.
 	if _, err := DecodeBundlePayload([]byte(`{"v":1,"kind":"other","items":[],"lease_ttl":0}`), 0); err == nil {
 		t.Fatal("expected error for wrong kind")
 	}
 	if _, err := DecodeBundlePayload([]byte(`{"v":1,"kind":"bundle","lease_ttl":0}`), 0); err == nil {
 		t.Fatal("expected error for missing items")
+	}
+	if _, err := DecodeBundlePayload([]byte(`{"v":1,"kind":"bundle","items":[],"lease_ttl":0,"extra":1}`), 0); err == nil {
+		t.Fatal("expected error for unknown JSON field")
+	}
+	if _, err := DecodeBundlePayload([]byte(`{"v":1,"kind":"bundle","items":[],"lease_ttl":0}{}`), 0); err == nil {
+		t.Fatal("expected error for trailing JSON data")
+	}
+}
+
+func TestProtocolRequestParityFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "request_parity.json"))
+	if err != nil {
+		t.Fatalf("read parity fixture: %v", err)
+	}
+	var fixture struct {
+		MaxTTL int `json:"max_ttl"`
+		Cases  []struct {
+			Name     string          `json:"name"`
+			Body     json.RawMessage `json:"body"`
+			ExpectOK bool            `json:"expect_ok"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("parse parity fixture: %v", err)
+	}
+	if len(fixture.Cases) == 0 {
+		t.Fatal("empty parity fixture")
+	}
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			var req Request
+			err := json.Unmarshal(tc.Body, &req)
+			if err == nil {
+				err = req.Validate(fixture.MaxTTL)
+			}
+			gotOK := err == nil
+			if gotOK != tc.ExpectOK {
+				t.Fatalf("case %s: got ok=%v (err=%v), want ok=%v", tc.Name, gotOK, err, tc.ExpectOK)
+			}
+		})
 	}
 }
