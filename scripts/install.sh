@@ -11,8 +11,26 @@ pairing_token=${EASY_UNLOCKER_PAIRING_TOKEN:-}
 source_binary=${EASYGET_BINARY:-}
 download_url=${EASYGET_URL:-}
 skill_dir=${EASYGET_SKILL_DIR:-}
+join_url=${EASYGET_JOIN_URL:-}
 build_dir=
 config_tmp=
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--join)
+			shift
+			join_url=${1:-}
+			;;
+		--join=*)
+			join_url=${1#--join=}
+			;;
+		*)
+			echo "未知参数：$1" >&2
+			exit 1
+			;;
+	esac
+	shift
+done
 
 cleanup() {
 	if [ -n "$config_tmp" ]; then
@@ -24,8 +42,8 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-if [ -z "$broker_url" ] || [ -z "$pairing_token" ]; then
-	echo "EASY_UNLOCKER_BROKER_URL 和 EASY_UNLOCKER_PAIRING_TOKEN 是必需的" >&2
+if [ -z "$join_url" ] && { [ -z "$broker_url" ] || [ -z "$pairing_token" ]; }; then
+	echo "请传 --join <加入链接>，或设置 EASY_UNLOCKER_BROKER_URL 和 EASY_UNLOCKER_PAIRING_TOKEN" >&2
 	exit 1
 fi
 
@@ -59,14 +77,18 @@ chmod 700 "$config_dir"
 cp "$source_binary" "$install_dir/easyGet"
 chmod 755 "$install_dir/easyGet"
 
-config_tmp=$(mktemp "$config_dir/config.XXXXXX")
-chmod 600 "$config_tmp"
-{
-	printf '%s\n' "broker_url=$broker_url"
-	printf '%s\n' "pairing_token=$pairing_token"
-} >"$config_tmp"
-mv -f "$config_tmp" "$config_path"
-config_tmp=
+if [ -n "$join_url" ]; then
+	PATH="$install_dir:$PATH" EASY_UNLOCKER_CONFIG="$config_path" "$install_dir/easyGet" join "$join_url"
+else
+	config_tmp=$(mktemp "$config_dir/config.XXXXXX")
+	chmod 600 "$config_tmp"
+	{
+		printf '%s\n' "broker_url=$broker_url"
+		printf '%s\n' "pairing_token=$pairing_token"
+	} >"$config_tmp"
+	mv -f "$config_tmp" "$config_path"
+	config_tmp=
+fi
 
 marker_start='<!-- easy-unlocker:begin -->'
 marker_end='<!-- easy-unlocker:end -->'

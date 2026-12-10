@@ -114,7 +114,7 @@ func TestEnvRequestCarriesRequestedField(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				done <- runEnv(settings, "fixture", args, "easyGet env")
+				done <- runEnv(settings, "", "fixture", args, "easyGet env")
 			}()
 			var notification broker.Notification
 			select {
@@ -144,7 +144,7 @@ func TestEnvRejectsUnknownFieldBeforeRequesting(t *testing.T) {
 	httpServer, notifications := listBroker(t)
 	settings := cli.Settings{BrokerURL: httpServer.URL, PairingToken: "pairing-token", Requester: "agent@test"}
 	target := filepath.Join(t.TempDir(), "value.env")
-	err := runEnv(settings, "fixture",
+	err := runEnv(settings, "", "fixture",
 		[]string{"--for", "取一条", "--write-to", target, "--field", "secret", "--ttl", "10"}, "easyGet env")
 	if err == nil {
 		t.Fatal("want error, got nil")
