@@ -10,6 +10,8 @@ export const MAX_TRACKED_JOIN_IPS = 4096;
 
 const JOIN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const JOIN_SESSION_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const SPACE_OR_FORMAT_RE = /[\s\p{Cf}\p{Cc}\u0085\uFEFF]/u;
+const SPACE_OR_FORMAT_EDGE_RE = /^[\s\p{Cf}\p{Cc}\u0085\uFEFF]+|[\s\p{Cf}\p{Cc}\u0085\uFEFF]+$/gu;
 const LINK_HASH_PREFIX = "jlink:";
 const LINK_TENANT_PREFIX = "jtenant:";
 const JOIN_REQ_PREFIX = "jreq:";
@@ -58,6 +60,7 @@ export interface JoinRequestRecord {
   id: string;
   session: string;
   pub: string;
+  brokerNonce: string;
   name: string;
   remoteIp: string;
   tenant: string;
@@ -264,16 +267,14 @@ export class JoinCore {
   }
 
   async submitJoin(input: { joinId: string; session: string; pub: string; name: string; remoteIp: string }) {
-    const joinId = input.joinId.trim();
-    const session = input.session.trim();
-    const pub = input.pub.trim();
-    if (joinId === "" || !isValidJoinSession(session) || pub === "") {
+    const { joinId, session, pub } = input;
+    if (joinId === "" || SPACE_OR_FORMAT_RE.test(joinId) || !isValidJoinSession(session) || pub === "" || SPACE_OR_FORMAT_RE.test(pub)) {
       return { status: 400 as const, body: { status: "invalid_request", message: "invalid join parameters" }, pushTokens: [] as string[] };
     }
     if (!isValidX25519PublicKey(pub)) {
       return { status: 400 as const, body: { status: "invalid_request", message: "invalid public key" }, pushTokens: [] as string[] };
     }
-    const name = (input.name.trim() || "device").slice(0, 64);
+    const name = Array.from(input.name.replace(SPACE_OR_FORMAT_EDGE_RE, "") || "device").slice(0, 64).join("");
     const remoteIp = input.remoteIp.trim() || "unknown";
     const hash = await hashJoinId(joinId);
     const now = this.now();
@@ -336,13 +337,14 @@ export class JoinCore {
         return { status: 429 as const, tenant: link.tenant, rateReason: "link" as const, scheduleRateAlarm: false, body: { status: "rate_limited", message: "too many join requests" } };
       }
       const id = randomId();
+      const brokerNonce = randomId();
       const expiresAt = now + JOIN_REQUEST_TTL_MS;
-      const rec: JoinRequestRecord = { id, session, pub, name, remoteIp, tenant: link.tenant, joinHash: hash, receivedAt: now, expiresAt, status: "pending" };
+      const rec: JoinRequestRecord = { id, session, pub, brokerNonce, name, remoteIp, tenant: link.tenant, joinHash: hash, receivedAt: now, expiresAt, status: "pending" };
       await txn.put(JOIN_REQ_PREFIX + id, rec);
       await txn.put(JOIN_SES_PREFIX + session, id);
       await txn.put(RATE_LINK_PREFIX + hash, [...linkHits, now]);
       await recordHit();
-      return { status: 200 as const, tenant: link.tenant, joinRequestId: id, expiresAt, scheduleRateAlarm: false, body: { status: "pending", expires_at: new Date(expiresAt).toISOString() } };
+      return { status: 200 as const, tenant: link.tenant, joinRequestId: id, expiresAt, scheduleRateAlarm: false, body: { status: "pending", expires_at: new Date(expiresAt).toISOString(), broker_nonce: brokerNonce } };
     });
 
     if (txRes.status !== 200) {
@@ -396,16 +398,8 @@ export class JoinCore {
         }
         pending.push(rec);
       }
-      pending.sort((a, b) => a.receivedAt - b.receivedAt);
-      return pending.map((r) => ({
-        id: r.id,
-        session: r.session,
-        pub: r.pub,
-        name: r.name,
-        remote_ip: r.remoteIp,
-        received_at: new Date(r.receivedAt).toISOString(),
-        expires_at: new Date(r.expiresAt).toISOString(),
-      }));
+      pending.sort((a, b) => a.receivedAt - b.receivedAt || a.id.localeCompare(b.id));
+      return pending.map((r) => ({ id: r.id, session: r.session, pub: r.pub, broker_nonce: r.brokerNonce, name: r.name, remote_ip: r.remoteIp, received_at: new Date(r.receivedAt).toISOString(), expires_at: new Date(r.expiresAt).toISOString() }));
     });
   }
 
@@ -446,7 +440,7 @@ export class JoinCore {
         await txn.put(JOIN_REQ_PREFIX + id, rec);
         return { ok: false as const, status: 410 as const, body: { status: "expired", message: "join request expired" } };
       }
-      if (pub.trim() !== rec.pub) {
+      if (pub !== rec.pub) {
         return { ok: false as const, status: 400 as const, body: { status: "pub_mismatch", message: "public key mismatch" } };
       }
       if (!isValidX25519PublicKey(rec.pub)) {
@@ -479,7 +473,7 @@ export class JoinCore {
         await txn.put(JOIN_REQ_PREFIX + id, rec);
         return { status: 410 as const, body: { status: "expired", message: "join request expired" } };
       }
-      if (pub.trim() !== rec.pub) {
+      if (pub !== rec.pub) {
         return { status: 400 as const, body: { status: "pub_mismatch", message: "public key mismatch" } };
       }
       await txn.put(prepared.storageKey, prepared.record);

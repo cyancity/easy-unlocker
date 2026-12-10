@@ -49,8 +49,11 @@ func runLease(configPath string, args []string) error {
 	case "ls":
 		leases, err := client.List()
 		if err != nil {
-			fmt.Fprintln(os.Stdout, "当前没有有效租约")
-			return nil
+			if errors.Is(err, cli.ErrAgentNotRunning) {
+				fmt.Fprintln(os.Stdout, "当前没有有效租约")
+				return nil
+			}
+			return fmt.Errorf("无法读取本机租约 agent（可能权限异常或不可信）: %w", err)
 		}
 		if len(leases) == 0 {
 			fmt.Fprintln(os.Stdout, "当前没有有效租约")
@@ -85,8 +88,11 @@ func runLease(configPath string, args []string) error {
 		}
 		removed, err := client.Revoke(id, *all)
 		if err != nil {
-			fmt.Fprintln(os.Stdout, "当前没有运行中的租约 agent")
-			return nil
+			if errors.Is(err, cli.ErrAgentNotRunning) {
+				fmt.Fprintln(os.Stdout, "当前没有运行中的租约 agent")
+				return nil
+			}
+			return fmt.Errorf("吊销租约失败（agent 不可信或无法连接）: %w", err)
 		}
 		fmt.Fprintf(os.Stdout, "已吊销 %d 条租约\n", removed)
 		return nil

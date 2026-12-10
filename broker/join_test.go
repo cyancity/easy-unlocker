@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cyancity/easy-unlocker/internal/boxpayload"
 )
@@ -657,4 +658,109 @@ func TestBrokerJoinRateTableFullProtectsBlockedIPAndMultiLineXFF(t *testing.T) {
 			t.Fatal("expected NewServer to reject invalid TrustProxyCIDRs")
 		}
 	})
+}
+
+func TestBrokerG2AndG6HTTPJoinParityFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "internal", "protocol", "testdata", "http_join_parity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Cases []struct {
+			Name              string `json:"name"`
+			Method            string `json:"method"`
+			Path              string `json:"path"`
+			Auth              string `json:"auth"`
+			Body              string `json:"body"`
+			ExpectStatus      int    `json:"expect_status"`
+			ExpectBrokerNonce bool   `json:"expect_broker_nonce"`
+			ExpectListedName  string `json:"expect_listed_name"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+
+	_, ts, _, _, approver := newJoinTestServer(t)
+	code, joinID := createJoinLink(t, ts.URL, approver, false)
+	if code != http.StatusOK || joinID == "" {
+		t.Fatalf("createJoinLink status=%d id=%q", code, joinID)
+	}
+	kp, err := boxpayload.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kp.Clear()
+	pub := kp.PublicBase64()
+
+	// Seed one pending join request for decision cases.
+	seedResp := submitJoinReq(t, ts.URL, joinID, "sess-parity-seed-000", pub, "seed-host", "203.0.113.50")
+	var seedOut struct {
+		BrokerNonce string `json:"broker_nonce"`
+	}
+	_ = json.NewDecoder(seedResp.Body).Decode(&seedOut)
+	seedResp.Body.Close()
+	if seedResp.StatusCode != http.StatusOK || len(seedOut.BrokerNonce) != 32 {
+		t.Fatalf("seed join status=%d broker_nonce=%q", seedResp.StatusCode, seedOut.BrokerNonce)
+	}
+	_, seededList := listJoinRequests(t, ts.URL, approver)
+	if len(seededList) != 1 || seededList[0]["broker_nonce"] != seedOut.BrokerNonce {
+		t.Fatalf("seeded list mismatch: %+v vs nonce %q", seededList, seedOut.BrokerNonce)
+	}
+	reqID := seededList[0]["id"]
+	seenNonces := map[string]bool{seedOut.BrokerNonce: true}
+
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			path := strings.ReplaceAll(tc.Path, "__REQ_ID__", reqID)
+			bodyStr := strings.ReplaceAll(tc.Body, "__JOIN_ID__", joinID)
+			bodyStr = strings.ReplaceAll(bodyStr, "__PUB__", pub)
+			req, _ := http.NewRequest(tc.Method, ts.URL+path, strings.NewReader(bodyStr))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Forwarded-For", "203.0.113.55")
+			if tc.Auth == "approver" {
+				req.Header.Set("Authorization", "Bearer "+approver)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			respBytes, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != tc.ExpectStatus {
+				t.Fatalf("%s status=%d, want %d (body=%s)", tc.Name, resp.StatusCode, tc.ExpectStatus, string(respBytes))
+			}
+			if tc.ExpectBrokerNonce {
+				var out struct {
+					BrokerNonce string `json:"broker_nonce"`
+				}
+				if err := json.Unmarshal(respBytes, &out); err != nil {
+					t.Fatal(err)
+				}
+				if len(out.BrokerNonce) != 32 {
+					t.Fatalf("expected 32-char hex broker_nonce, got %q", out.BrokerNonce)
+				}
+				if seenNonces[out.BrokerNonce] {
+					t.Fatalf("duplicate broker_nonce %q", out.BrokerNonce)
+				}
+				seenNonces[out.BrokerNonce] = true
+				_, curList := listJoinRequests(t, ts.URL, approver)
+				found := false
+				for _, item := range curList {
+					if item["broker_nonce"] == out.BrokerNonce {
+						found = true
+						if !utf8.ValidString(item["name"]) {
+							t.Fatalf("listed name invalid UTF-8: %q", item["name"])
+						}
+						if tc.ExpectListedName != "" && item["name"] != tc.ExpectListedName {
+							t.Fatalf("listed name = %q, want %q", item["name"], tc.ExpectListedName)
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("listed join requests missing broker_nonce %q: %+v", out.BrokerNonce, curList)
+				}
+			}
+		})
+	}
 }

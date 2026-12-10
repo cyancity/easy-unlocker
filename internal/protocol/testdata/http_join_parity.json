@@ -1,0 +1,136 @@
+{
+  "cases": [
+    {
+      "name": "join_link_null_body",
+      "method": "POST",
+      "path": "/v1/device/join-link",
+      "auth": "approver",
+      "body": "null",
+      "expect_status": 400
+    },
+    {
+      "name": "join_link_uppercase_rotate",
+      "method": "POST",
+      "path": "/v1/device/join-link",
+      "auth": "approver",
+      "body": "{\"ROTATE\":true}",
+      "expect_status": 400
+    },
+    {
+      "name": "join_link_non_bool_rotate",
+      "method": "POST",
+      "path": "/v1/device/join-link",
+      "auth": "approver",
+      "body": "{\"rotate\":\"true\"}",
+      "expect_status": 400
+    },
+    {
+      "name": "join_link_unauth_bad_body",
+      "method": "POST",
+      "path": "/v1/device/join-link",
+      "auth": "none",
+      "body": "null",
+      "expect_status": 401
+    },
+    {
+      "name": "pair_join_null_body",
+      "method": "POST",
+      "path": "/v1/pair/join",
+      "auth": "none",
+      "body": "null",
+      "expect_status": 400
+    },
+    {
+      "name": "pair_join_uppercase_keys",
+      "method": "POST",
+      "path": "/v1/pair/join",
+      "auth": "none",
+      "body": "{\"JOIN_ID\":\"__JOIN_ID__\",\"SESSION\":\"sess-parity-upper-01\",\"PUB\":\"__PUB__\",\"NAME\":\"ok\"}",
+      "expect_status": 400
+    },
+    {
+      "name": "pair_join_bom_in_join_id",
+      "method": "POST",
+      "path": "/v1/pair/join",
+      "auth": "none",
+      "body": "{\"join_id\":\"\\ufeff__JOIN_ID__\",\"session\":\"sess-parity-bom-0001\",\"pub\":\"__PUB__\",\"name\":\"ok\"}",
+      "expect_status": 400
+    },
+    {
+      "name": "pair_join_nel_in_session",
+      "method": "POST",
+      "path": "/v1/pair/join",
+      "auth": "none",
+      "body": "{\"join_id\":\"__JOIN_ID__\",\"session\":\"sess-parity-nel-0001\\u0085\",\"pub\":\"__PUB__\",\"name\":\"ok\"}",
+      "expect_status": 400
+    },
+    {
+      "name": "pair_join_space_in_pub",
+      "method": "POST",
+      "path": "/v1/pair/join",
+      "auth": "none",
+      "body": "{\"join_id\":\"__JOIN_ID__\",\"session\":\"sess-parity-pub-0001\",\"pub\":\" __PUB__\",\"name\":\"ok\"}",
+      "expect_status": 400
+    },
+    {
+      "name": "pair_join_cjk_30_name_preserved",
+      "method": "POST",
+      "path": "/v1/pair/join",
+      "auth": "none",
+      "body": "{\"join_id\":\"__JOIN_ID__\",\"session\":\"sess-parity-cjk30-01\",\"pub\":\"__PUB__\",\"name\":\"中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中\"}",
+      "expect_status": 200,
+      "expect_broker_nonce": true,
+      "expect_listed_name": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中"
+    },
+    {
+      "name": "pair_join_cjk_70_name_truncated_64_codepoints",
+      "method": "POST",
+      "path": "/v1/pair/join",
+      "auth": "none",
+      "body": "{\"join_id\":\"__JOIN_ID__\",\"session\":\"sess-parity-cjk70-02\",\"pub\":\"__PUB__\",\"name\":\"测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测\"}",
+      "expect_status": 200,
+      "expect_broker_nonce": true,
+      "expect_listed_name": "测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测"
+    },
+    {
+      "name": "join_decision_unauth_empty_body",
+      "method": "POST",
+      "path": "/v1/device/join-requests/__REQ_ID__",
+      "auth": "none",
+      "body": "{}",
+      "expect_status": 401
+    },
+    {
+      "name": "join_decision_unauth_null_body",
+      "method": "POST",
+      "path": "/v1/device/join-requests/__REQ_ID__",
+      "auth": "none",
+      "body": "null",
+      "expect_status": 401
+    },
+    {
+      "name": "join_decision_uppercase_key",
+      "method": "POST",
+      "path": "/v1/device/join-requests/__REQ_ID__",
+      "auth": "approver",
+      "body": "{\"DECISION\":\"deny\"}",
+      "expect_status": 400
+    },
+    {
+      "name": "join_decision_null_body",
+      "method": "POST",
+      "path": "/v1/device/join-requests/__REQ_ID__",
+      "auth": "approver",
+      "body": "null",
+      "expect_status": 400
+    },
+    {
+      "name": "join_decision_pub_trailing_space_rejected",
+      "method": "POST",
+      "path": "/v1/device/join-requests/__REQ_ID__",
+      "auth": "approver",
+      "body": "{\"decision\":\"approve\",\"pub\":\"__PUB__ \"}",
+      "expect_status": 400
+    }
+  ]
+}

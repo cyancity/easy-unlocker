@@ -75,13 +75,14 @@ data class JoinRequest(
     val id: String,
     val session: String,
     val pub: String,
+    val brokerNonce: String = "",
     val name: String,
     val remoteIp: String,
     val receivedAt: String,
     val expiresAt: String,
 ) {
-    /** 本地计算 6 位校验码，与 CLI ComputeJoinSAS 逐字节一致。 */
-    fun sasCode(): String = BundleWire.computeJoinSas(session, pub)
+    /** 本地计算 6 位校验码，与 CLI ComputeJoinSAS (eu-join/v2) 逐字节一致。 */
+    fun sasCode(): String = BundleWire.computeJoinSas(session, pub, brokerNonce)
 
     fun remainingSeconds(nowMillis: Long = System.currentTimeMillis()): Int {
         val exp = runCatching { java.time.Instant.parse(expiresAt) }.getOrNull() ?: return 0

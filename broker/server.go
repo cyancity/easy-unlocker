@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -348,8 +349,13 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "authorization required"})
 		return
 	}
-	var request protocol.Request
-	if err := decodeJSON(r, &request); err != nil {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
+	if err != nil || len(rawBody) > maxRequestBody {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid request body"})
+		return
+	}
+	request, err := protocol.DecodeRequestJSON(rawBody)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid request body"})
 		return
 	}
@@ -519,6 +525,12 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 		views = append(views, s.pendingView(pending, state))
 	}
 	s.mu.Unlock()
+	sort.Slice(views, func(i, j int) bool {
+		if !views[i].Received.Equal(views[j].Received) {
+			return views[i].Received.Before(views[j].Received)
+		}
+		return views[i].RequestID < views[j].RequestID
+	})
 	writeJSON(w, http.StatusOK, views)
 }
 
@@ -1165,6 +1177,12 @@ func (s *Server) handleDevicePending(w http.ResponseWriter, r *http.Request) {
 		views = append(views, s.pendingView(pending, state))
 	}
 	s.mu.Unlock()
+	sort.Slice(views, func(i, j int) bool {
+		if !views[i].Received.Equal(views[j].Received) {
+			return views[i].Received.Before(views[j].Received)
+		}
+		return views[i].RequestID < views[j].RequestID
+	})
 	writeJSON(w, http.StatusOK, views)
 }
 

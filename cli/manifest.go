@@ -55,14 +55,16 @@ func ParseManifestBytes(content []byte, source string) ([]protocol.BundleItem, e
 	if source == "" {
 		source = ManifestFilename
 	}
-	lines := strings.Split(string(content), "\n")
+	text := strings.TrimPrefix(string(content), "\xef\xbb\xbf")
+	lines := strings.Split(text, "\n")
 	var items []protocol.BundleItem
 	seen := make(map[string]int)
 
 	for idx, raw := range lines {
 		lineNo := idx + 1
 		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
-		if line == "" || strings.HasPrefix(line, "#") {
+		line = stripManifestInlineComment(line)
+		if line == "" {
 			continue
 		}
 		entry, err := parseManifestLine(line)
@@ -82,6 +84,15 @@ func ParseManifestBytes(content []byte, source string) ([]protocol.BundleItem, e
 		return nil, fmt.Errorf("%s: 清单为空", source)
 	}
 	return items, nil
+}
+
+func stripManifestInlineComment(line string) string {
+	for i := 0; i < len(line); i++ {
+		if line[i] == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return line
 }
 
 func parseManifestLine(line string) (protocol.BundleItem, error) {
