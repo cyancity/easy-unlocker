@@ -85,7 +85,10 @@ test("legacy client without expected_rev keeps last-write-wins and gets rev", as
   assert.equal((await call(storage, "GET", "approver")).status, 404);
   for (const [i, blob] of ["one", "two"].entries()) {
     const put = await call(storage, "POST", "approver", { body: { blob, wrap: "w" } });
-    assert.deepEqual(put, { status: 200, body: { status: "ok", rev: i + 1 } });
+    assert.equal(put.status, 200);
+    assert.equal(put.body.status, "ok");
+    assert.equal(put.body.rev, i + 1);
+    assert.match(put.body.updated_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/);
   }
   const got = await call(storage, "GET", "approver");
   assert.equal(got.status, 200);
@@ -144,4 +147,32 @@ test("legacy record without rev reads as rev 1; tenants are isolated; requester 
   assert.equal((await call(storage, "POST", "approverB", { body: { blob: "b", expected_rev: 0 } })).body.rev, 1);
   assert.equal((await call(storage, "GET", "approver")).body.blob, "new");
   assert.equal((await call(storage, "POST", "requester", { body: { blob: "x" } })).status, 401);
+});
+
+test("POST 200 returns updated_at equal to what GET then reports", async () => {
+  const storage = new SerializedStorage();
+  const put = await call(storage, "POST", "approver", { body: { blob: "one", wrap: "w", expected_rev: 0 } });
+  assert.equal(put.status, 200);
+  assert.ok(!Number.isNaN(Date.parse(put.body.updated_at)));
+  const got = await call(storage, "GET", "approver");
+  assert.equal(got.body.updated_at, put.body.updated_at);
+});
+
+test("non-string wrap is rejected with 400 and never clears the stored wrap", async () => {
+  const storage = new SerializedStorage();
+  await call(storage, "POST", "approver", { body: { blob: "one", wrap: "keep-wrap" } });
+  for (const bad of [123, null, { x: 1 }, ["w"], true]) {
+    const res = await call(storage, "POST", "approver", { body: { blob: "two", wrap: bad } });
+    assert.equal(res.status, 400, `wrap=${JSON.stringify(bad)}`);
+  }
+  const got = await call(storage, "GET", "approver");
+  assert.equal(got.body.wrap, "keep-wrap");
+  assert.equal(got.body.blob, "one");
+  assert.equal(got.body.rev, 1);
+});
+
+test("expected_rev above Number.MAX_SAFE_INTEGER is rejected", async () => {
+  const storage = new SerializedStorage();
+  const res = await call(storage, "POST", "approver", { body: { blob: "x", expected_rev: 9007199254740992 } });
+  assert.equal(res.status, 400);
 });

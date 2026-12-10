@@ -40,10 +40,14 @@ type vaultGetResponse struct {
 // vaultRevResponse answers POST /v1/vault: status "ok" with the new rev, or
 // status "conflict" with the rev the caller must merge against.
 type vaultRevResponse struct {
-	Status  string `json:"status"`
-	Message string `json:"message,omitempty"`
-	Rev     int64  `json:"rev"`
+	Status    string `json:"status"`
+	Message   string `json:"message,omitempty"`
+	Rev       int64  `json:"rev"`
+	UpdatedAt string `json:"updated_at,omitempty"`
 }
+
+// maxSafeRev 是 JS Number.MAX_SAFE_INTEGER，对齐 worker 的 Number.isSafeInteger 校验。
+const maxSafeRev = 1<<53 - 1
 
 func (s *Server) handleVault(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
@@ -91,7 +95,7 @@ func (s *Server) putVault(w http.ResponseWriter, r *http.Request, tenant string)
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "blob required"})
 		return
 	}
-	if body.ExpectedRev != nil && *body.ExpectedRev < 0 {
+	if body.ExpectedRev != nil && (*body.ExpectedRev < 0 || *body.ExpectedRev > maxSafeRev) {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "expected_rev must be a non-negative integer"})
 		return
 	}
@@ -117,7 +121,7 @@ func (s *Server) putVault(w http.ResponseWriter, r *http.Request, tenant string)
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot persist vault"})
 		return
 	}
-	writeJSON(w, http.StatusOK, vaultRevResponse{Status: "ok", Rev: next.Rev})
+	writeJSON(w, http.StatusOK, vaultRevResponse{Status: "ok", Rev: next.Rev, UpdatedAt: next.UpdatedAt.Format(time.RFC3339)})
 }
 
 // parseRev 解析可选的非负整数查询参数：空串表示没带。

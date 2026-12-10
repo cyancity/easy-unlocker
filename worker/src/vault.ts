@@ -20,7 +20,7 @@ export type VaultGetResult =
   | { found: true; blob: string; wrap: string; rev: number; updatedAt: number };
 
 export type VaultPutResult =
-  | { outcome: "ok"; rev: number }
+  | { outcome: "ok"; rev: number; updatedAt: number }
   | { outcome: "conflict"; rev: number }
   | { outcome: "invalid" };
 
@@ -55,13 +55,14 @@ export async function vaultPut(
     const current = revOf(await txn.get<VaultBlob>(key));
     if (expected !== null && expected !== current) return { outcome: "conflict", rev: current };
     const next = current + 1;
+    const updatedAt = Date.now();
     await txn.put(key, {
       blob,
       wrap: typeof wrap === "string" ? wrap : "",
       rev: next,
-      updatedAt: Date.now(),
+      updatedAt,
     } satisfies VaultBlob);
-    return { outcome: "ok", rev: next };
+    return { outcome: "ok", rev: next, updatedAt };
   });
 }
 
@@ -119,6 +120,9 @@ export async function handleVault(request: Request, deps: VaultHttpDeps): Promis
     if (body === null || typeof body.blob !== "string" || body.blob.trim() === "") {
       return jsonResp(400, { status: "invalid_request", message: "blob required" });
     }
+    if (body.wrap !== undefined && typeof body.wrap !== "string") {
+      return jsonResp(400, { status: "invalid_request", message: "wrap must be a string" });
+    }
     const expectedRev = body.expected_rev ?? null;
     if (expectedRev !== null && !isRev(expectedRev)) {
       return jsonResp(400, { status: "invalid_request", message: "expected_rev must be a non-negative integer" });
@@ -135,7 +139,7 @@ export async function handleVault(request: Request, deps: VaultHttpDeps): Promis
     if (put.outcome === "invalid") {
       return jsonResp(400, { status: "invalid_request", message: "blob required" });
     }
-    return jsonResp(200, { status: "ok", rev: put.rev });
+    return jsonResp(200, { status: "ok", rev: put.rev, updated_at: new Date(put.updatedAt).toISOString() });
   }
   return jsonResp(405, { status: "failed", message: "method not allowed" });
 }

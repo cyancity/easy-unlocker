@@ -2,10 +2,12 @@ package broker
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -183,4 +185,57 @@ func TestVaultLegacyFileLoadsAsRevOne(t *testing.T) {
 	if err := json.Unmarshal(raw, &persisted); err != nil || persisted["default"].Rev != 2 || persisted["default"].Blob != "new" {
 		t.Fatalf("persisted=%s", raw)
 	}
+}
+
+func TestVaultPutReturnsUpdatedAtMatchingGet(t *testing.T) {
+	_, httpServer := newTestServer(t, NewMapStore(nil), nil, &testAudit{}, 30*time.Second)
+	approver := pairApprover(t, httpServer.URL)
+
+	status, body := putVaultBody(t, httpServer.URL, approver, map[string]any{"blob": "one", "wrap": "w", "expected_rev": 0})
+	updatedAt, _ := body["updated_at"].(string)
+	if status != http.StatusOK || updatedAt == "" {
+		t.Fatalf("put status=%d body=%v", status, body)
+	}
+	if _, err := time.Parse(time.RFC3339, updatedAt); err != nil {
+		t.Fatalf("updated_at %q is not RFC3339: %v", updatedAt, err)
+	}
+	response, raw := doJSON(t, http.MethodGet, httpServer.URL+"/v1/vault", approver, nil)
+	var got struct {
+		UpdatedAt string `json:"updated_at"`
+	}
+	if err := json.Unmarshal(raw, &got); response.StatusCode != http.StatusOK || err != nil || got.UpdatedAt != updatedAt {
+		t.Fatalf("GET updated_at=%q, POST updated_at=%q", got.UpdatedAt, updatedAt)
+	}
+	if status, body := putVaultBody(t, httpServer.URL, approver, map[string]any{"blob": "stale", "expected_rev": 0}); status != http.StatusConflict || body["updated_at"] != nil {
+		t.Fatalf("conflict must not claim an updated_at, status=%d body=%v", status, body)
+	}
+}
+
+func TestVaultExpectedRevAboveSafeIntegerRejected(t *testing.T) {
+	_, httpServer := newTestServer(t, NewMapStore(nil), nil, &testAudit{}, 30*time.Second)
+	approver := pairApprover(t, httpServer.URL)
+	response, raw := doJSONRaw(t, httpServer.URL+"/v1/vault", approver, `{"blob":"x","expected_rev":9007199254740992}`)
+	if response != http.StatusBadRequest {
+		t.Fatalf("expected_rev 2^53 status=%d body=%s", response, raw)
+	}
+	if status, _ := putVaultBody(t, httpServer.URL, approver, map[string]any{"blob": "x", "expected_rev": 0}); status != http.StatusOK {
+		t.Fatalf("vault must stay empty after the rejected put, status=%d", status)
+	}
+}
+
+func doJSONRaw(t *testing.T, url, bearer, body string) (int, []byte) {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+bearer)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	raw, _ := io.ReadAll(response.Body)
+	return response.StatusCode, raw
 }
