@@ -40,7 +40,7 @@ class BrokerClient(
                         ssh_user = o.optString("ssh_user"),
                         cert_ttl = o.optInt("cert_ttl"),
                         items = parseBundleItems(o.optJSONArray("items")),
-                        lease_ttl = o.optInt("lease_ttl"),
+                        lease_ttl = BundleWire.clampLeaseTtl(o.optInt("lease_ttl")),
                     )
                 )
             }
