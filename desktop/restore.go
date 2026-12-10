@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -77,6 +76,7 @@ func (a *App) RestoreFrom(id string) error {
 	switch strings.TrimSpace(id) {
 	case "gateway":
 		a.mu.Lock()
+		a.epoch++
 		a.pendingRestore = nil
 		a.mu.Unlock()
 		found, err := a.SyncVault()
@@ -92,6 +92,7 @@ func (a *App) RestoreFrom(id string) error {
 		return nil
 	case "local":
 		a.mu.Lock()
+		a.epoch++
 		a.pendingRestore = nil
 		hasBlob := a.cached.Blob != ""
 		a.mu.Unlock()
@@ -136,21 +137,14 @@ func (a *App) RestorePickFile() (*restoreSource, error) {
 }
 
 func (a *App) stageRestoreBackupFile(path string) (*restoreSource, error) {
-	info, err := os.Lstat(path)
+	f, info, err := openRegularNoFollow(path)
 	if err != nil {
-		return nil, errors.New("无法读取所选备份文件")
+		return nil, errors.New("无法读取所选备份文件（仅支持普通文件，拒绝符号链接）")
 	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("备份路径不是普通文件")
-	}
+	defer f.Close()
 	if info.Size() > maxRestoreBackupBytes {
 		return nil, errors.New("备份文件超过 4 MiB 上限")
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, errors.New("无法打开备份文件")
-	}
-	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, maxRestoreBackupBytes+1))
 	if err != nil || len(raw) > maxRestoreBackupBytes {
 		return nil, errors.New("读取备份文件失败或文件过大")
@@ -166,6 +160,7 @@ func (a *App) stageRestoreBackupFile(path string) (*restoreSource, error) {
 		UpdatedAt: cache.UpdatedAt,
 	}
 	a.mu.Lock()
+	a.epoch++
 	a.pendingRestore = &pendingRestoreVault{source: src, cache: cache}
 	a.mu.Unlock()
 	return &src, nil

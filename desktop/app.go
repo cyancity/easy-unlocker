@@ -43,11 +43,13 @@ type App struct {
 	lastClipHash [32]byte
 	hasClipHash  bool
 
-	importMu       sync.Mutex
-	importCancelFn context.CancelFunc
-	importSeq      uint64
-	importSess     *importEnvSession
-	pendingRestore *pendingRestoreVault
+	importMu           sync.Mutex
+	importCancelFn     context.CancelFunc
+	importSeq          uint64
+	importSess         *importEnvSession
+	pendingRestore     *pendingRestoreVault
+	epoch              uint64 // 单调代次：Lock/Unpair/切换恢复源时递增，防 Unlock 并发复活
+	beforeUnlockCommit func() // 仅测试用：在 Argon2id 完成后、重新加锁提交前触发
 
 	windowHidden atomic.Bool         // 窗口被关到托盘
 	quitting     atomic.Bool         // 托盘「退出」= 真退出，绕过 hide-on-close
@@ -219,6 +221,7 @@ func (a *App) Unpair() error {
 		_ = client.revokeDevice(selfID)
 	}
 	a.mu.Lock()
+	a.epoch++
 	a.cfg = config{}
 	a.requester = nil
 	a.seenReqs = nil
@@ -229,6 +232,7 @@ func (a *App) Unpair() error {
 	a.cached = vaultCache{}
 	a.pendingRestore = nil
 	a.mu.Unlock()
+	a.clearClipHash()
 	a.resetImportState()
 	return wipeConfig()
 }
@@ -237,11 +241,14 @@ func (a *App) Unpair() error {
 
 func (a *App) Lock() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.epoch++
 	if a.vault != nil {
 		a.vault.clear()
 	}
 	a.vault = nil
+	a.mu.Unlock()
+	a.clearClipHash()
+	a.resetImportState()
 }
 
 func (a *App) isVaultUnlocked() bool {

@@ -14,6 +14,9 @@ import (
 
 // ImportEnvMore 核对页展开后按需只读拉回其余行（分页，绝不返回明文值）。
 func (a *App) ImportEnvMore(group string, offset, limit int) (importMoreResult, error) {
+	if !a.isVaultUnlocked() {
+		return importMoreResult{}, errVaultLocked
+	}
 	a.importMu.Lock()
 	sess := a.importSess
 	a.importMu.Unlock()
@@ -58,6 +61,9 @@ func (a *App) ImportEnvMore(group string, offset, limit int) (importMoreResult, 
 
 // ImportEnvPayload 返回脱敏后的示例原文结构（桌面本地规则分类不外发任何代码或明文值）。
 func (a *App) ImportEnvPayload() (importPayloadResult, error) {
+	if !a.isVaultUnlocked() {
+		return importPayloadResult{}, errVaultLocked
+	}
 	a.importMu.Lock()
 	sess := a.importSess
 	a.importMu.Unlock()
@@ -69,6 +75,9 @@ func (a *App) ImportEnvPayload() (importPayloadResult, error) {
 
 // ImportEnvCommit 按用户核对决策在本地只读读取 .env 值一次，经 internal/vaultfile 合并并加密上传云端。
 func (a *App) ImportEnvCommit(decisions map[string]string) (importCommitResult, error) {
+	if !a.isVaultUnlocked() {
+		return importCommitResult{}, errVaultLocked
+	}
 	a.importMu.Lock()
 	sess := a.importSess
 	a.importMu.Unlock()
@@ -251,7 +260,7 @@ func readSelectedDotenvEntries(files []string, skipSet map[string]bool, chosen m
 		if skipSet[normPathKey(f)] {
 			continue
 		}
-		entries, err := dotenv.ReadFile(f, dotenv.PolicyOverwrite)
+		entries, err := readDotenvNoFollow(f, dotenv.PolicyOverwrite)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err

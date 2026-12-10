@@ -19,18 +19,20 @@ function impReset() {
   Object.assign(imp, { step: 1, stats: {}, stage: 0, review: null, tab: "unsure", decided: dict(), take: dict(), expanded: dict(), ev: dict(), result: null, scanning: false });
 }
 
+function normLocation(l) {
+  const badFiles = (Array.isArray(l.bad_files) ? l.bad_files : []).map(String).filter(Boolean);
+  return {
+    path: String(l.path || ""), desc: String(l.desc || ""), error: String(l.error || ""), files: +l.files || 0,
+    badFiles, skipped: [], checked: l.checked !== false && (!l.error || badFiles.length > 0),
+  };
+}
+
 async function loadLocations() {
   imp.locs = null;
   imp.locErr = "";
   try {
     const r = (await B.importLocations()) || {};
-    imp.locs = (Array.isArray(r.locations) ? r.locations : []).map((l) => {
-      const badFiles = (Array.isArray(l.bad_files) ? l.bad_files : []).map(String).filter(Boolean);
-      return {
-        path: String(l.path || ""), desc: String(l.desc || ""), error: String(l.error || ""), files: +l.files || 0,
-        badFiles, skipped: [], checked: l.checked !== false && (!l.error || badFiles.length > 0),
-      };
-    });
+    imp.locs = (Array.isArray(r.locations) ? r.locations : []).map(normLocation);
     imp.repos = r.repos || null;
   } catch (e) {
     imp.locs = [];
@@ -352,7 +354,7 @@ function bindImport() {
     else if (a === "addfolder") {
       try {
         const f = await B.importPickFolder();
-        if (f && f.path) { imp.locs.push({ path: String(f.path), desc: String(f.desc || ""), error: "", files: 0, badFiles: [], skipped: [], checked: true }); renderImport(); }
+        if (f && f.path) { imp.locs.push(normLocation(f)); renderImport(); }
       } catch (err) { toast(errText(err), true); }
     } else if (a === "payload") openPayload();
     else if (a === "payload-example") openPayload(true);

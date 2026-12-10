@@ -128,6 +128,7 @@ type importEnvSession struct {
 
 func (a *App) resetImportState() {
 	a.importMu.Lock()
+	a.importSeq++
 	cancel := a.importCancelFn
 	a.importCancelFn = nil
 	a.importSess = nil
@@ -214,8 +215,15 @@ func (a *App) ImportEnvPendingCount() int {
 	}
 	seenKeys := map[string]bool{}
 	for _, loc := range locs.Locations {
-		files, _, _, _ := collectEnvFilesReadOnly(loc.Path, importMaxDepth)
+		files, bads, _, _ := collectEnvFilesReadOnly(loc.Path, importMaxDepth)
+		badNorm := make(map[string]bool, len(bads))
+		for _, b := range bads {
+			badNorm[normPathKey(b)] = true
+		}
 		for _, f := range files {
+			if badNorm[normPathKey(f)] {
+				continue
+			}
 			keys, rerr := readEnvKeySummaries(f)
 			if rerr != nil {
 				continue
@@ -247,6 +255,12 @@ func (a *App) ImportEnvCancel() error {
 
 // ImportEnvScan 严格只读扫描选定位置的 .env 键名并按 6 类整理，绝不返回或留存明文值。
 func (a *App) ImportEnvScan(paths []string, skipFiles []string) (importReviewResult, error) {
+	a.mu.Lock()
+	session, startEpoch := a.vault, a.epoch
+	a.mu.Unlock()
+	if session == nil {
+		return importReviewResult{}, errVaultLocked
+	}
 	if len(paths) == 0 {
 		return importReviewResult{}, errors.New("请至少选择一个扫描位置")
 	}
@@ -278,6 +292,7 @@ func (a *App) ImportEnvScan(paths []string, skipFiles []string) (importReviewRes
 	var allFiles []string
 	fileSeen := map[string]bool{}
 	badSet := map[string]bool{}
+	badNormSet := map[string]bool{}
 	var firstErr error
 	for _, p := range paths {
 		if ctx.Err() != nil {
@@ -285,7 +300,9 @@ func (a *App) ImportEnvScan(paths []string, skipFiles []string) (importReviewRes
 		}
 		found, bads, ferr, _ := collectEnvFilesReadOnly(p, importMaxDepth)
 		for _, b := range bads {
-			if !skipSet[normPathKey(b)] {
+			bk := normPathKey(b)
+			badNormSet[bk] = true
+			if !skipSet[bk] {
 				badSet[b] = true
 			}
 		}
@@ -294,7 +311,7 @@ func (a *App) ImportEnvScan(paths []string, skipFiles []string) (importReviewRes
 		}
 		for _, f := range found {
 			fk := normPathKey(f)
-			if skipSet[fk] || fileSeen[fk] {
+			if skipSet[fk] || badNormSet[fk] || fileSeen[fk] {
 				continue
 			}
 			fileSeen[fk] = true
@@ -414,11 +431,21 @@ func (a *App) ImportEnvScan(paths []string, skipFiles []string) (importReviewRes
 		Stats:      stats,
 		Payload:    buildRedactedPayload(order, byKey),
 	}
+	a.mu.Lock()
+	stillUnlocked := a.vault == session && a.epoch == startEpoch
+	a.mu.Unlock()
+	if !stillUnlocked {
+		return importReviewResult{}, errVaultLocked
+	}
 	a.importMu.Lock()
-	if a.importSeq == mySeq {
+	validSeq := a.importSeq == mySeq
+	if validSeq {
 		a.importSess = sess
 	}
 	a.importMu.Unlock()
+	if !validSeq {
+		return importReviewResult{}, errVaultLocked
+	}
 
 	return importReviewResult{
 		Stats:    stats,

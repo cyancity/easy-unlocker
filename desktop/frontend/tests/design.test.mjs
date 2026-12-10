@@ -99,6 +99,28 @@ test("导入第 1 步：一个文件读不了只跳过这个文件，位置保�
   await context.close();
 });
 
+test("导入第 1 步：添加文件夹时保留后端返回的 bad_files、error、files 和 checked", async () => {
+  const { page, errors, context } = await openApp(browser, {});
+  await nav(page, "import");
+  await page.waitForSelector("[data-act=addfolder]");
+  await page.evaluate(() => {
+    window.go.main.App.ImportEnvPickFolder = async () => ({
+      path: "E:\\bad-proj",
+      desc: "2 个 .env 文件",
+      files: 2,
+      bad_files: ["E:\\bad-proj\\.env.local"],
+      error: "其中 E:\\bad-proj\\.env.local 读不了：符号链接已拒绝",
+      checked: true,
+    });
+  });
+  await page.click("[data-act=addfolder]");
+  await page.waitForSelector(".loc.err [data-skipfile]");
+  assert.match(await page.locator(".loc.err").innerText(), /符号链接已拒绝/);
+  assert.equal(await page.locator(".loc.err [data-skipfile]").innerText(), "跳过这个文件");
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
 test("导入第 1 步：后端只给得出整个位置的错时，按钮如实写这个位置不扫了和文件数", async () => {
   const { page, context } = await openApp(browser, {});
   await nav(page, "import");

@@ -5,6 +5,8 @@ import (
 	"log"
 	"strings"
 	"time"
+
+	"github.com/cyancity/easy-unlocker/cli"
 )
 
 const vaultPullInterval = 60 * time.Second
@@ -63,12 +65,17 @@ func (a *App) adoptVaultCache(next vaultCache) (locked bool) {
 		next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.cached = next
 	if err := saveVaultCache(next); err != nil {
 		log.Println("saveVaultCache:", err)
 	}
-	return a.refreshPlainLocked()
+	locked = a.refreshPlainLocked()
+	a.mu.Unlock()
+	if locked {
+		a.clearClipHash()
+		a.resetImportState()
+	}
+	return locked
 }
 
 // refreshPlainLocked 在持 a.mu 时调用：缓存密文换了就用会话 key 重解；
@@ -80,6 +87,7 @@ func (a *App) refreshPlainLocked() bool {
 	}
 	plain, err := decryptVault(a.cached.Blob, v.key)
 	if err != nil {
+		a.epoch++
 		v.clear()
 		a.vault = nil
 		return true
@@ -113,8 +121,10 @@ func (a *App) emitPayload(name string, payload any) {
 // 用户不用管自己手上是哪把钥匙。若用户刚通过 RestorePickFile 选了加密备份，先尝试解该备份并在成功后采纳。
 func (a *App) Unlock(secret string) (int, error) {
 	a.mu.Lock()
+	startEpoch := a.epoch
 	cached := a.cached
 	pending := a.pendingRestore
+	beforeCommit := a.beforeUnlockCommit
 	a.mu.Unlock()
 	fromPending := false
 	if pending != nil && pending.cache.Blob != "" {
@@ -143,13 +153,19 @@ func (a *App) Unlock(secret string) (int, error) {
 	}
 	plain, err := decryptVault(cached.Blob, key)
 	if err != nil {
-		for i := range key {
-			key[i] = 0
-		}
+		cli.ClearBytes(key)
 		return 0, err
+	}
+	if beforeCommit != nil {
+		beforeCommit()
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.epoch != startEpoch || (fromPending && a.pendingRestore != pending) {
+		cli.ClearBytes(key)
+		clearVaultPlaintext(&plain)
+		return 0, errors.New("解锁已取消：设备状态已变更，请重试")
+	}
 	if fromPending {
 		a.cached = cached
 		a.pendingRestore = nil

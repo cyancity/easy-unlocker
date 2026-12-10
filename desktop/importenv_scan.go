@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,7 +23,11 @@ const (
 )
 
 // importCandidateRootsFn 返回常见本地项目根目录（绝不遍历整个 HOME），测试可覆盖。
-var importCandidateRootsFn = defaultImportCandidateRoots
+var (
+	importCandidateRootsFn = defaultImportCandidateRoots
+	osGetwdFn              = os.Getwd
+	osUserHomeDirFn        = os.UserHomeDir
+)
 
 type importLocationOption struct {
 	Path     string   `json:"path"`
@@ -69,11 +74,31 @@ var skipDirNames = map[string]bool{
 	"__pycache__": true, ".next": true, ".nuxt": true, ".cache": true,
 }
 
+func isUnsafeCandidateRoot(p, home string) bool {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return true
+	}
+	clean := filepath.Clean(trimmed)
+	if clean == "/" || clean == `\` || filepath.Dir(clean) == clean {
+		return true
+	}
+	// 跨平台识别 Windows 盘符根（如 C:\ 或 C:）
+	if len(clean) >= 2 && clean[1] == ':' && (len(clean) == 2 || (len(clean) == 3 && (clean[2] == '\\' || clean[2] == '/'))) {
+		return true
+	}
+	if home != "" && normPathKey(clean) == normPathKey(home) {
+		return true
+	}
+	return false
+}
+
 func defaultImportCandidateRoots() []string {
 	var roots []string
 	seen := map[string]bool{}
+	home, _ := osUserHomeDirFn()
 	add := func(p string) {
-		if p == "" {
+		if isUnsafeCandidateRoot(p, home) {
 			return
 		}
 		clean := filepath.Clean(p)
@@ -88,16 +113,16 @@ func defaultImportCandidateRoots() []string {
 		seen[key] = true
 		roots = append(roots, clean)
 	}
-	if cwd, err := os.Getwd(); err == nil {
+	if cwd, err := osGetwdFn(); err == nil && !isUnsafeCandidateRoot(cwd, home) {
 		add(cwd)
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	if home != "" {
 		for _, sub := range []string{"workspace", "projects", "code", "src", "dev", "repos"} {
 			add(filepath.Join(home, sub))
 		}
 	}
 	if runtime.GOOS == "windows" {
-		for _, p := range []string{`V:\workspace`, `D:\workspace`, `D:\code`, `D:\projects`} {
+		for _, p := range []string{`D:\workspace`, `D:\code`, `D:\projects`} {
 			add(p)
 		}
 	}
@@ -132,36 +157,57 @@ func isEnvFileName(name string) bool {
 }
 
 func probeEnvReadable(path string) error {
-	info, err := os.Lstat(path)
+	f, info, err := openRegularNoFollow(path)
 	if err != nil {
-		return errors.New("无法读取文件状态")
+		return err
 	}
-	if !info.Mode().IsRegular() {
-		return errors.New("不是普通文件或为符号链接")
-	}
+	_ = f.Close()
 	if info.Size() > dotenv.MaxFileBytes {
 		return dotenv.ErrTooLarge
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return errors.New("没有读取权限")
-	}
-	_ = f.Close()
 	return nil
 }
 
-// collectEnvFilesReadOnly 在给定路径下以有限深度收集 .env 文件，绝不跟踪符号链接。
+// readDotenvNoFollow 不跟随符号链接、不阻塞地只读解析 .env 文件并立刻清零原始字节缓冲。
+func readDotenvNoFollow(path string, onDuplicate dotenv.Policy) ([]dotenv.Entry, error) {
+	f, info, err := openRegularNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info.Size() > dotenv.MaxFileBytes {
+		return nil, dotenv.ErrTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, dotenv.MaxFileBytes+1))
+	defer cli.ClearBytes(data)
+	if err != nil {
+		return nil, errors.New("读取 .env 文件失败")
+	}
+	if len(data) > dotenv.MaxFileBytes {
+		return nil, dotenv.ErrTooLarge
+	}
+	return dotenv.Parse(data, onDuplicate)
+}
+
+// collectEnvFilesReadOnly 在给定路径下以有限深度收集可读普通 .env 文件，绝不跟踪符号链接，
+// 也不把符号链接/FIFO/不可读文件放进可读取的 files 列表。
 func collectEnvFilesReadOnly(root string, maxDepth int) (files []string, badFiles []string, firstErr string, repos int) {
 	info, err := os.Lstat(root)
 	if err != nil {
 		return nil, nil, "无法访问该位置", 0
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if isEnvFileName(filepath.Base(root)) {
+			return nil, []string{root}, fmt.Sprintf("%s 读不了：符号链接已拒绝", root), 0
+		}
+		return nil, nil, "符号链接路径已拒绝", 0
 	}
 	if info.Mode().IsRegular() {
 		if !isEnvFileName(filepath.Base(root)) {
 			return nil, nil, "", 0
 		}
 		if perr := probeEnvReadable(root); perr != nil {
-			return []string{root}, []string{root}, fmt.Sprintf("%s 读不了：%s", root, perr.Error()), 0
+			return nil, []string{root}, fmt.Sprintf("%s 读不了：%s", root, perr.Error()), 0
 		}
 		return []string{root}, nil, "", 0
 	}
@@ -170,7 +216,7 @@ func collectEnvFilesReadOnly(root string, maxDepth int) (files []string, badFile
 	}
 	var walk func(dir string, depth int)
 	walk = func(dir string, depth int) {
-		if len(files) >= importMaxFilesPerRoot {
+		if len(files)+len(badFiles) >= importMaxFilesPerRoot {
 			return
 		}
 		entries, derr := os.ReadDir(dir)
@@ -185,7 +231,6 @@ func collectEnvFilesReadOnly(root string, maxDepth int) (files []string, badFile
 			full := filepath.Join(dir, name)
 			if ent.Type()&os.ModeSymlink != 0 {
 				if isEnvFileName(name) {
-					files = append(files, full)
 					badFiles = append(badFiles, full)
 					if firstErr == "" {
 						firstErr = fmt.Sprintf("其中 %s 读不了：符号链接已拒绝", full)
@@ -207,14 +252,15 @@ func collectEnvFilesReadOnly(root string, maxDepth int) (files []string, badFile
 			if !isEnvFileName(name) {
 				continue
 			}
-			files = append(files, full)
 			if perr := probeEnvReadable(full); perr != nil {
 				badFiles = append(badFiles, full)
 				if firstErr == "" {
 					firstErr = fmt.Sprintf("其中 %s 读不了：%s", full, perr.Error())
 				}
+			} else {
+				files = append(files, full)
 			}
-			if len(files) >= importMaxFilesPerRoot {
+			if len(files)+len(badFiles) >= importMaxFilesPerRoot {
 				return
 			}
 		}
@@ -228,24 +274,25 @@ func collectEnvFilesReadOnly(root string, maxDepth int) (files []string, badFile
 func inspectLocationReadOnly(path string) (importLocationOption, int) {
 	clean := filepath.Clean(strings.TrimSpace(path))
 	files, badFiles, firstErr, repos := collectEnvFilesReadOnly(clean, importMaxDepth)
-	desc := fmt.Sprintf("%d 个 .env 文件", len(files))
-	if len(files) == 1 && files[0] == clean {
+	total := len(files) + len(badFiles)
+	desc := fmt.Sprintf("%d 个 .env 文件", total)
+	if total == 1 && ((len(files) == 1 && files[0] == clean) || (len(badFiles) == 1 && badFiles[0] == clean)) {
 		desc = "单个 .env 文件"
 	}
-	checked := len(files) > 0 && (firstErr == "" || len(badFiles) < len(files))
+	checked := len(files) > 0
 	return importLocationOption{
 		Path:     clean,
 		Desc:     desc,
 		Checked:  checked,
 		Error:    firstErr,
-		Files:    len(files),
+		Files:    total,
 		BadFiles: badFiles,
 	}, repos
 }
 
 // readEnvKeySummaries 只读解析单个 .env 文件并立刻清零全部明文值，只保留键名、行号和形状摘要。
 func readEnvKeySummaries(path string) ([]scannedEnvKey, error) {
-	entries, err := dotenv.ReadFile(path, dotenv.PolicyOverwrite)
+	entries, err := readDotenvNoFollow(path, dotenv.PolicyOverwrite)
 	if err != nil {
 		return nil, err
 	}

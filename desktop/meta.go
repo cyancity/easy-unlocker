@@ -321,8 +321,15 @@ func (a *App) recordClipHash(sum [32]byte) {
 	a.clipMu.Unlock()
 }
 
+func (a *App) clearClipHash() {
+	a.clipMu.Lock()
+	cli.ClearBytes(a.lastClipHash[:])
+	a.hasClipHash = false
+	a.clipMu.Unlock()
+}
+
 // ClearClipboard 清空由 Easy Unlocker 写入的剪贴板内容。
-// 若能读取当前剪贴板且内容已换成用户自己的其他文本，则不误清。
+// 若已无待清记录且能读取剪贴板，或内容已换成用户自己的其他文本，则不误清。
 func (a *App) ClearClipboard() error {
 	a.clipMu.Lock()
 	expected := a.lastClipHash
@@ -332,7 +339,11 @@ func (a *App) ClearClipboard() error {
 	a.clipMu.Unlock()
 	defer cli.ClearBytes(expected[:])
 
-	if hasExpected && a.clipboardGet != nil {
+	if !hasExpected {
+		if a.clipboardGet != nil {
+			return nil
+		}
+	} else if a.clipboardGet != nil {
 		if cur, err := a.clipboardGet(a.ctx); err == nil {
 			curBytes := []byte(cur)
 			sum := sha256.Sum256(curBytes)
