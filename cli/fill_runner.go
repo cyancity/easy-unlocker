@@ -106,7 +106,7 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 		Mode:      protocol.ModeWrite,
 		Purpose:   strings.TrimSpace(opts.Purpose),
 		TTL:       opts.TTL,
-		Target:    FillTarget(normOrigin, normFrameOrigin, opts.AllowNonPassword),
+		Target:    FillTarget(normOrigin, normFrameOrigin, opts.AllowNonPassword, opts.AllowOTP),
 		Requester: opts.Requester,
 		Delivery:  protocol.DeliveryEphemeral,
 		Field:     opts.Field,
@@ -116,6 +116,15 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 		return FillResult{}, err
 	}
 	defer ClearBytes(secret)
+
+	postApprovalFail := func() (FillResult, error) {
+		return FillResult{
+			Status:    "error",
+			Origin:    normOrigin,
+			Selector:  selector,
+			ErrorCode: ErrCodeFillFailed,
+		}, fillError{code: ErrCodeFillFailed}
+	}
 
 	timeout := opts.BridgeTimeout
 	if timeout <= 0 {
@@ -128,7 +137,7 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 		AllowOTP:            opts.AllowOTP,
 	}, secret, timeout)
 	if err != nil {
-		return FillResult{}, err
+		return postApprovalFail()
 	}
 	if opts.onBridge != nil {
 		opts.onBridge(bridge)
@@ -137,7 +146,7 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 
 	workDir, err := os.MkdirTemp("", "easyget-fill-*")
 	if err != nil {
-		return FillResult{}, errors.New("无法创建临时工作目录")
+		return postApprovalFail()
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 	if runtime.GOOS != "windows" {
@@ -146,7 +155,7 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 
 	noncePath, err := WriteNonceFile(workDir, bridge.Nonce())
 	if err != nil {
-		return FillResult{}, err
+		return postApprovalFail()
 	}
 	defer func() { _ = os.Remove(noncePath) }()
 
@@ -167,14 +176,14 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 		AllowOTP:         opts.AllowOTP,
 	})
 	if err != nil {
-		return FillResult{}, errors.New("无法编码注入配置")
+		return postApprovalFail()
 	}
 	if err := WriteProtectedFile(filepath.Join(workDir, "config.json"), cfgBytes, 0o600); err != nil {
-		return FillResult{}, errors.New("无法写入注入配置")
+		return postApprovalFail()
 	}
 	scriptPath := filepath.Join(workDir, "inject.mjs")
 	if err := WriteProtectedFile(scriptPath, fillInjectScript, 0o600); err != nil {
-		return FillResult{}, errors.New("无法写入注入脚本")
+		return postApprovalFail()
 	}
 
 	bin := strings.TrimSpace(opts.EgoBinary)
@@ -198,7 +207,8 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 	}
 	confirmedFilled := runErr == nil && hasParsed && parsed.Status == "filled" && bridge.ConsumedCount() == 1
 	confirmedSubmitted := confirmedFilled && parsed.Submitted
-	redactionWarning := opts.AllowNonPassword && bridge.ConsumedCount() > 0 && !confirmedSubmitted
+	consumedNonPassword := opts.AllowNonPassword || (bridge.ConsumedCount() > 0 && bridge.ConsumedElementType() != "password")
+	redactionWarning := consumedNonPassword && bridge.ConsumedCount() > 0 && !confirmedSubmitted
 	if hasParsed && parsed.RedactionWarning {
 		redactionWarning = true
 	}
@@ -287,6 +297,7 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 
 func defaultFillCommandRunner(ctx context.Context, bin string, args []string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	configureFillCmd(cmd)
 	stdout := &limitedBuffer{max: maxSubprocessCaptureBytes}
 	stderr := &limitedBuffer{max: maxSubprocessCaptureBytes}
 	cmd.Stdout = stdout

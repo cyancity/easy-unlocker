@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/cyancity/easy-unlocker/cli"
 	"github.com/cyancity/easy-unlocker/internal/protocol"
@@ -65,10 +67,12 @@ func runFillWithRunner(settings cli.Settings, item string, args []string, runner
 		CommandRunner:    runner,
 	}
 
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	fetcher := func(_ context.Context, req protocol.Request) ([]byte, error) {
 		return release(settings, req)
 	}
-	result, fillErr := cli.Fill(context.Background(), opts, fetcher)
+	result, fillErr := cli.Fill(sigCtx, opts, fetcher)
 	if result.Status != "" {
 		encoded, marshalErr := json.Marshal(result)
 		if marshalErr == nil {

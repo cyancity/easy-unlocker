@@ -12,7 +12,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,51 +48,16 @@ var allowedFillErrorCodes = map[string]bool{
 	ErrCodeFillFailed:        true,
 }
 
-// ValidateFillOrigin enforces an exact scheme://host[:port] origin without wildcards,
-// path, query, fragment, or userinfo. Plain http is allowed only for loopback hosts.
-func ValidateFillOrigin(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("--origin 是必需的（精确到 scheme://host[:port]）")
-	}
-	if strings.Contains(trimmed, "*") {
-		return "", errors.New("--origin 禁止使用通配符")
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", errors.New("--origin 必须是合法的 scheme://host[:port]")
-	}
-	if parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" ||
-		strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "#") {
-		return "", errors.New("--origin 只能包含 scheme://host[:port]，不能包含路径、查询参数或用户信息")
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.ToLower(parsed.Hostname())
-	if host == "" {
-		return "", errors.New("--origin 缺少主机名")
-	}
-	switch scheme {
-	case "https":
-	case "http":
-		if host != "localhost" {
-			if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-				return "", errors.New("非 loopback 地址禁止使用 http://，请改用 https://")
-			}
-		}
-	default:
-		return "", errors.New("--origin 仅支持 https://（本机 loopback 允许 http://）")
-	}
-	return scheme + "://" + strings.ToLower(parsed.Host), nil
-}
-
 // FillTarget builds the approval target string displayed on the approver device.
-func FillTarget(origin, frameOrigin string, allowNonPassword bool) string {
+func FillTarget(origin, frameOrigin string, allowNonPassword bool, allowOTP ...bool) string {
 	target := "browser-fill:" + origin
 	if strings.TrimSpace(frameOrigin) != "" {
 		target += " [frame:" + strings.TrimSpace(frameOrigin) + "]"
 	}
 	if allowNonPassword {
 		target += " (non-password)"
+	} else if len(allowOTP) > 0 && allowOTP[0] {
+		target += " (otp)"
 	}
 	return target
 }
@@ -127,9 +91,10 @@ type FillBridge struct {
 	mu            sync.Mutex
 	timer         *time.Timer
 	secret        []byte
-	consumed      bool
-	consumedCount int
-	failedAuth    int
+	consumed            bool
+	consumedCount       int
+	consumedElementType string
+	failedAuth          int
 	closed        bool
 	errCode       string
 	closeOnce     sync.Once
@@ -205,6 +170,12 @@ func (b *FillBridge) ConsumedCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.consumedCount
+}
+
+func (b *FillBridge) ConsumedElementType() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.consumedElementType
 }
 
 func (b *FillBridge) ErrorCode() string {
@@ -462,6 +433,7 @@ func (b *FillBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ClearBytes(b.secret)
 	b.consumed = true
 	b.consumedCount++
+	b.consumedElementType = strings.ToLower(strings.TrimSpace(req.ElementType))
 	b.closed = true
 	b.mu.Unlock()
 

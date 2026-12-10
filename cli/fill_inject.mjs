@@ -4,11 +4,14 @@ import http from 'node:http';
 let activeCfg = null;
 let filled = false;
 let submitted = false;
+let consumedNonPassword = false;
 
 const emit = (payload) => {
   const line = JSON.stringify(payload);
   typeof globalThis.cliLog === 'function' ? globalThis.cliLog(line) : process.stdout.write(line + '\n');
 };
+
+const shouldWarnRedaction = (cfg) => Boolean((cfg?.allow_non_password || consumedNonPassword) && filled && !submitted);
 
 const fail = (code, cfg) => {
   emit({
@@ -17,7 +20,7 @@ const fail = (code, cfg) => {
     selector: cfg?.selector || '',
     submitted: false,
     error_code: code,
-    redaction_warning: Boolean(cfg?.allow_non_password && filled && !submitted),
+    redaction_warning: shouldWarnRedaction(cfg),
   });
   process.exitCode = 1;
 };
@@ -56,11 +59,30 @@ async function resolvePage(cfg) {
   return null;
 }
 
-async function readOrigin(target) {
+async function readRawURL(target) {
   const raw = typeof target.url === 'function' ? await target.url() : target.url;
-  if (!raw || typeof raw !== 'string') return '';
+  return typeof raw === 'string' ? raw : '';
+}
+
+async function readOrigin(target) {
+  const raw = await readRawURL(target);
+  if (!raw) return '';
   try {
     return new URL(raw).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+async function readDomOrigin(target) {
+  if (typeof target.evaluate !== 'function') return '';
+  try {
+    const origin = await target.evaluate(() =>
+      typeof window !== 'undefined' && window.location && typeof window.location.origin === 'string'
+        ? window.location.origin.toLowerCase()
+        : '',
+    );
+    return typeof origin === 'string' ? origin : '';
   } catch {
     return '';
   }
@@ -137,6 +159,62 @@ async function verifyOrigins(page, target, cfg, navState) {
   return !navState.navigated;
 }
 
+async function safeVerifyOrigins(page, target, cfg, navState) {
+  try {
+    return await verifyOrigins(page, target, cfg, navState);
+  } catch {
+    return false;
+  }
+}
+
+async function markDocument(target) {
+  if (typeof target.evaluate !== 'function') return '';
+  const token = '__eu_doc_' + Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);
+  try {
+    const ok = await target.evaluate((k) => {
+      if (typeof window === 'undefined') return false;
+      window[k] = true;
+      return true;
+    }, token);
+    return ok ? token : '';
+  } catch {
+    return '';
+  }
+}
+
+async function waitForNavigationAfterSubmit(page, target, beforeUrl, beforeNavCount, navState, docToken) {
+  const checkNow = async () => {
+    if (navState.count > beforeNavCount) return true;
+    try {
+      const afterUrl = await readRawURL(page);
+      if (beforeUrl && afterUrl !== beforeUrl) return true;
+    } catch {
+      return true;
+    }
+    if (docToken && typeof target.evaluate === 'function') {
+      try {
+        const stillSame = await target.evaluate((k) => Boolean(typeof window !== 'undefined' && window[k] === true), docToken);
+        if (!stillSame) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (await checkNow()) return true;
+  const deadline = Date.now() + 250;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+    if (await checkNow()) return true;
+  }
+  if (docToken && typeof target.evaluate === 'function') {
+    await target.evaluate((k) => {
+      try { if (typeof window !== 'undefined') delete window[k]; } catch {}
+    }, docToken).catch(() => {});
+  }
+  return false;
+}
+
 async function runPreflight(target, cfg, expectedDomOrigin) {
   return await target.evaluate(
     (arg) => {
@@ -158,7 +236,13 @@ async function runPreflight(target, cfg, expectedDomOrigin) {
       const tag = (el.tagName || '').toUpperCase();
       const inputType = tag === 'INPUT' ? String(el.type || 'text').toLowerCase() : tag.toLowerCase();
       if (tag === 'INPUT' && inputType === 'password') return { ok: true, elementType: 'password', matchCount: 1 };
-      if (tag === 'INPUT' && arg.allowOtp && String(el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code') {
+      const otpTypes = ['password', 'tel', 'number', 'text'];
+      if (
+        tag === 'INPUT' &&
+        arg.allowOtp &&
+        otpTypes.includes(inputType) &&
+        String(el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code'
+      ) {
         return { ok: true, elementType: 'otp', matchCount: 1 };
       }
       if (!arg.allowNonPassword) return { ok: false, errorCode: 'ERR_NON_PASSWORD_TARGET' };
@@ -230,6 +314,11 @@ function postBridgeConsume(bridgeUrl, nonce, payloadObj) {
   });
 }
 
+function isContextDestroyedError(err) {
+  const msg = String(err?.message || err || '');
+  return msg.includes('Cannot find context with specified id');
+}
+
 async function main() {
   const cfg = JSON.parse(await readFile(new URL('./config.json', import.meta.url), 'utf8'));
   activeCfg = cfg;
@@ -246,9 +335,10 @@ async function main() {
   const actualFrameOrigin = cfg.frame_origin ? await readOrigin(target) : '';
   if (cfg.frame_origin && actualFrameOrigin !== cfg.frame_origin) return fail('ERR_ORIGIN_MISMATCH', cfg);
 
-  const navState = { navigated: false };
+  const navState = { navigated: false, count: 0 };
   const detachNav = attachNavGuard(page, target, () => {
     navState.navigated = true;
+    navState.count++;
   });
 
   try {
@@ -256,6 +346,7 @@ async function main() {
     const preflight = await runPreflight(target, cfg, expectedDomOrigin);
     if (!preflight?.ok) return fail(preflight?.errorCode || 'ERR_FILL_FAILED', cfg);
     if (!(await verifyOrigins(page, target, cfg, navState))) return fail('ERR_ORIGIN_MISMATCH', cfg);
+    consumedNonPassword = Boolean(cfg.allow_non_password || preflight.elementType !== 'password');
 
     let nonce = '';
     try {
@@ -297,25 +388,39 @@ async function main() {
       if (!(await verifyOrigins(page, target, cfg, navState))) return fail('ERR_ORIGIN_MISMATCH', cfg);
       const recheck = await runPreflight(target, cfg, expectedDomOrigin);
       if (!recheck?.ok) return fail(recheck?.errorCode || 'ERR_FILL_FAILED', cfg);
+      consumedNonPassword = Boolean(cfg.allow_non_password || recheck.elementType !== 'password');
       if (!(await verifyOrigins(page, target, cfg, navState))) return fail('ERR_ORIGIN_MISMATCH', cfg);
 
-      await target.fill(cfg.selector, secretValue);
-      filled = true;
+      try {
+        await target.fill(cfg.selector, secretValue);
+        filled = true;
+      } catch (fillErr) {
+        if (navState.navigated || isContextDestroyedError(fillErr) || !(await safeVerifyOrigins(page, target, cfg, navState))) {
+          return fail('ERR_ORIGIN_MISMATCH', cfg);
+        }
+        return fail('ERR_FILL_FAILED', cfg);
+      }
     } finally {
       secretValue = '';
     }
 
+    // Post-fill origin and nav guard check regardless of whether --submit is configured.
+    if (!(await verifyOrigins(page, target, cfg, navState))) return fail('ERR_ORIGIN_MISMATCH', cfg);
+    if ((await readDomOrigin(target)) !== expectedDomOrigin) return fail('ERR_ORIGIN_MISMATCH', cfg);
+
     if (cfg.submit_selector) {
-      if (!(await verifyOrigins(page, target, cfg, navState))) return fail('ERR_ORIGIN_MISMATCH', cfg);
+      const beforeUrl = await readRawURL(page);
+      const beforeNavCount = navState.count;
+      const docToken = await markDocument(target);
       await target.click(cfg.submit_selector);
-      submitted = true;
+      submitted = await waitForNavigationAfterSubmit(page, target, beforeUrl, beforeNavCount, navState, docToken);
     }
     emit({
       status: 'filled',
       origin: cfg.expected_origin,
       selector: cfg.selector,
       submitted,
-      redaction_warning: Boolean(cfg.allow_non_password && !submitted),
+      redaction_warning: shouldWarnRedaction(cfg),
     });
   } finally {
     detachNav();
@@ -331,7 +436,7 @@ try {
     selector: activeCfg?.selector || '',
     submitted: false,
     error_code: 'ERR_FILL_FAILED',
-    redaction_warning: Boolean(activeCfg?.allow_non_password && filled && !submitted),
+    redaction_warning: shouldWarnRedaction(activeCfg),
   });
   process.exitCode = 1;
 }
