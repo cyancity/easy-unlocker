@@ -1,225 +1,150 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="zh-CN" data-theme="light">
 <head>
-  <meta charset="utf-8" />
-  <title>easy-unlocker</title>
-  <link rel="stylesheet" href="style.css" />
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Easy Unlocker</title>
+<script src="theme.js"></script>
+<link rel="stylesheet" href="tokens.css" />
+<link rel="stylesheet" href="base.css" />
+<link rel="stylesheet" href="shell.css" />
+<link rel="stylesheet" href="library.css" />
+<link rel="stylesheet" href="import.css" />
+<link rel="stylesheet" href="restore.css" />
+<link rel="stylesheet" href="pages.css" />
+<link rel="stylesheet" href="narrow.css" />
 </head>
 <body>
-<!-- lucide 0.544.0 图标（ISC License），按需内联，不走运行时图标库 -->
+<!-- lucide 图标（ISC License），按需内联 -->
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
-  <symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
-  <path d="m9 12 2 2 4-4" /></symbol>
-  <symbol id="i-vault" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" />
-  <circle cx="7.5" cy="7.5" r=".5" fill="currentColor" />
-  <path d="m7.9 7.9 2.7 2.7" />
-  <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" />
-  <path d="m13.4 10.6 2.7-2.7" />
-  <circle cx="7.5" cy="16.5" r=".5" fill="currentColor" />
-  <path d="m7.9 16.1 2.7-2.7" />
-  <circle cx="16.5" cy="16.5" r=".5" fill="currentColor" />
-  <path d="m13.4 13.4 2.7 2.7" />
-  <circle cx="12" cy="12" r="2" /></symbol>
-  <symbol id="i-key-round" viewBox="0 0 24 24"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" />
-  <circle cx="16.5" cy="7.5" r=".5" fill="currentColor" /></symbol>
-  <symbol id="i-monitor-smartphone" viewBox="0 0 24 24"><path d="M18 8V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8" />
-  <path d="M10 19v-3.96 3.15" />
-  <path d="M7 19h5" />
-  <rect width="6" height="10" x="16" y="12" rx="2" /></symbol>
-  <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
-  <path d="M7 11V7a5 5 0 0 1 10 0v4" /></symbol>
-  <symbol id="i-refresh-cw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
-  <path d="M21 3v5h-5" />
-  <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
-  <path d="M8 16H3v5" /></symbol>
-  <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
-  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
-  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
-  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" />
-  <path d="m6 6 12 12" /></symbol>
-  <symbol id="i-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34" />
-  <circle cx="11" cy="11" r="8" /></symbol>
-  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />
-  <path d="m15 5 4 4" /></symbol>
-  <symbol id="i-qr-code" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1" />
-  <rect width="5" height="5" x="16" y="3" rx="1" />
-  <rect width="5" height="5" x="3" y="16" rx="1" />
-  <path d="M21 16h-3a2 2 0 0 0-2 2v3" />
-  <path d="M21 21v.01" />
-  <path d="M12 7v3a2 2 0 0 1-2 2H7" />
-  <path d="M3 12h.01" />
-  <path d="M12 3h.01" />
-  <path d="M12 16v.01" />
-  <path d="M16 12h1" />
-  <path d="M21 12v.01" />
-  <path d="M12 21v-1" /></symbol>
-  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
-  <symbol id="i-log-out" viewBox="0 0 24 24"><path d="m16 17 5-5-5-5" />
-  <path d="M21 12H9" />
-  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /></symbol>
-  <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 6v6l4 2" />
-  <circle cx="12" cy="12" r="10" /></symbol>
-  <symbol id="i-alert-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" />
-  <line x1="12" x2="12" y1="8" y2="12" />
-  <line x1="12" x2="12.01" y1="16" y2="16" /></symbol>
+  <symbol id="i-pass" viewBox="0 0 24 24"><rect width="20" height="12" x="2" y="6" rx="2"/><path d="M12 12h.01"/><path d="M17 12h.01"/><path d="M7 12h.01"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m18 16 4-4-4-4"/><path d="m6 8-4 4 4 4"/><path d="m14.5 4-5 16"/></symbol>
+  <symbol id="i-ticket" viewBox="0 0 24 24"><path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/><path d="M13 5v2"/><path d="M13 17v2"/><path d="M13 11v2"/></symbol>
+  <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
+  <symbol id="i-vault" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="12" cy="12" r="2"/><path d="m7.9 7.9 2.7 2.7"/><path d="m13.4 10.6 2.7-2.7"/><path d="m7.9 16.1 2.7-2.7"/><path d="m13.4 13.4 2.7 2.7"/></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/><path d="m16 16-1.9-1.9"/></symbol>
+  <symbol id="i-devices" viewBox="0 0 24 24"><path d="M18 8V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8"/><path d="M10 19v-3.96 3.15"/><path d="M7 19h5"/><rect width="6" height="10" x="16" y="12" rx="2"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+  <symbol id="i-finger" viewBox="0 0 24 24"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-eyeoff" viewBox="0 0 24 24"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
+  <symbol id="i-qr" viewBox="0 0 24 24"><rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/></symbol>
+  <symbol id="i-laptop" viewBox="0 0 24 24"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2"/><path d="M12 18h.01"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+  <symbol id="i-log-out" viewBox="0 0 24 24"><path d="m16 17 5-5-5-5" /><path d="M21 12H9" /><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /></symbol>
+  <symbol id="i-alert-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" /><line x1="12" x2="12" y1="8" y2="12" /><line x1="12" x2="12.01" y1="16" y2="16" /></symbol>
 </svg>
-<div id="app">
-  <nav id="nav">
-    <div class="brand"><span class="brand-glyph mono">eu</span><span class="brand-name mono">easy<span class="dim">/</span>unlocker</span></div>
-    <button data-page="approve" class="nav-btn"><svg class="ic" aria-hidden="true"><use href="#i-shield-check"/></svg><span>批准</span><span class="badge" id="pending-badge" hidden></span></button>
-    <button data-page="vault" class="nav-btn"><svg class="ic" aria-hidden="true"><use href="#i-vault"/></svg><span>库</span><span class="chip warn-chip" id="lock-badge" hidden>已锁</span></button>
-    <button data-page="request" class="nav-btn"><svg class="ic" aria-hidden="true"><use href="#i-key-round"/></svg><span>取密</span></button>
-    <button data-page="devices" class="nav-btn"><svg class="ic" aria-hidden="true"><use href="#i-monitor-smartphone"/></svg><span>设备</span></button>
-    <div class="spacer"></div>
-    <div class="status" id="status"></div>
-  </nav>
-  <main id="main">
+<div class="ambient" aria-hidden="true"></div>
+<div class="app" id="app">
+  <aside class="sidebar glass" id="sidebar" aria-label="主导航">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"><svg class="ic"><use href="#i-lock"/></svg></span><span class="brand-name">Easy Unlocker</span></div>
+    <nav class="nav" id="nav" aria-label="页面和分类"></nav>
+    <div class="side-foot" id="side-foot"></div>
+  </aside>
+  <main class="main" id="main">
+    <section class="page" id="page-library" aria-label="凭据库"></section>
+    <section class="page" id="page-import" aria-label="智能导入"></section>
+    <section class="page" id="page-restore" aria-label="换机恢复"></section>
 
-    <!-- 首次运行 / 未配对 -->
-    <section class="page center-page" id="page-setup">
-      <div class="narrow">
-        <h1>连接到手机</h1>
-        <p class="sub">配对一次，这台电脑就能批准请求或取出凭据。</p>
-        <div class="card">
-          <form id="pair-form">
-            <label class="field"><span>Broker 地址</span>
-              <input type="text" id="pair-broker" placeholder="https://broker.example.com" autocomplete="url" />
-            </label>
-            <div class="row">
-              <button type="button" class="btn primary" id="qr-btn"><svg class="ic" aria-hidden="true"><use href="#i-qr-code"/></svg>生成配对二维码</button>
-              <button type="button" class="btn quiet" id="show-manual">手动输配对码</button>
+    <section class="page" id="page-lock" aria-label="解锁凭据库">
+      <div class="onb"><div class="onb-card glass thick float">
+        <div class="onb-top"><span class="brand-mark" aria-hidden="true"><svg class="ic"><use href="#i-lock"/></svg></span><span class="grow brand-name">Easy Unlocker</span></div>
+        <h2>解锁凭据库</h2>
+        <p class="lead" id="lock-sub">解锁一次，直到锁屏、重启或手动锁上。</p>
+        <form id="lock-form">
+          <label class="field-l" for="lock-input">解锁密码或恢复码</label>
+          <div class="pw" id="lock-pw">
+            <input type="password" id="lock-input" class="input" autocomplete="off" aria-describedby="lock-msg" />
+            <button type="button" class="icon-btn" id="lock-eye" aria-label="显示密码"><svg class="ic" aria-hidden="true"><use href="#i-eye"/></svg></button>
+          </div>
+          <div class="err-line" id="lock-msg" role="alert" hidden><svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg><span></span></div>
+          <p class="hint-line">密码对却解不开？库可能落后了，先从服务器同步一次。</p>
+          <div class="onb-foot">
+            <button type="button" class="btn btn-ghost" id="lock-sync-btn"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>从服务器同步</button>
+            <span class="grow"></span>
+            <button type="submit" class="btn btn-primary" id="lock-unlock-btn"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg>解锁</button>
+          </div>
+        </form>
+      </div></div>
+    </section>
+
+    <section class="page" id="page-approve" aria-label="待批准">
+      <header class="toolbar glass"><div class="titles"><h1>待批准</h1><div class="sub" id="approve-sub">新请求到达时会自动弹出窗口并提醒。</div></div></header>
+      <div class="card pane page-pane"><div class="pane-inner" id="pending-list"></div></div>
+    </section>
+
+    <section class="page" id="page-request" aria-label="取一条凭据">
+      <header class="toolbar glass"><div class="titles"><h1>取一条凭据</h1><div class="sub">批准后明文进剪贴板，30 秒后自动清空。</div></div></header>
+      <div class="card pane page-pane"><div class="pane-inner">
+        <form class="form-block" id="req-form">
+          <div><label class="field-l" for="req-item">条目名或别名</label>
+            <input type="text" id="req-item" class="input mono" list="req-item-list" autocomplete="off" />
+            <datalist id="req-item-list"></datalist></div>
+          <div><label class="field-l" for="req-purpose">用途（批准端会看到）</label>
+            <input type="text" id="req-purpose" class="input" placeholder="例如：登录正式数据库" /></div>
+          <div><span class="field-l" id="req-ttl-l">有效期</span>
+            <div class="seg" id="req-ttl-seg" role="radiogroup" aria-labelledby="req-ttl-l">
+              <button type="button" role="radio" aria-checked="false" data-ttl="300">5 分钟</button>
+              <button type="button" role="radio" aria-checked="true" data-ttl="900">15 分钟</button>
+              <button type="button" role="radio" aria-checked="false" data-ttl="3600">60 分钟</button>
+              <button type="button" role="radio" aria-checked="false" data-ttl="custom">自定义</button>
             </div>
-          </form>
-          <div id="qr-area" class="qr-area" hidden>
-            <div class="qr-frame"><img id="qr-img" alt="配对二维码" /></div>
-            <p class="small muted" id="qr-msg">等待手机扫码</p>
-          </div>
-          <form id="manual-area" hidden>
-            <label class="field"><span>配对码（手机上生成，一次性）</span>
-              <input type="text" id="pair-code" class="mono" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" />
-            </label>
-            <button type="submit" class="btn primary" id="pair-btn">配对</button>
-            <span class="small muted" id="pair-msg"></span>
-          </form>
-        </div>
-        <p class="small muted footnote">在手机 App 的「设备」页打开扫码配对。想让这台电脑只取凭据不批准，扫码时在手机上选「取凭据」角色。</p>
-      </div>
+            <div class="inline-custom" id="req-ttl-custom" hidden>
+              <input type="number" id="req-ttl" class="input mono" min="10" max="3600" value="300" aria-label="自定义秒数" /><span class="muted">秒，10 到 3600</span>
+            </div></div>
+          <div class="form-foot"><span class="grow" id="req-msg">批准后明文进剪贴板，30 秒后自动清空，不在本机留文件。</span><button type="submit" class="btn btn-primary" id="req-btn"><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg>发起请求</button></div>
+        </form>
+      </div></div>
     </section>
 
-    <!-- 锁屏门禁：approver 配对后未解锁时整应用只有这一页 -->
-    <section class="page center-page" id="page-lock">
-      <div class="narrow">
-        <div class="lock-glyph mono" aria-hidden="true">eu</div>
-        <h1 class="ta-c">解锁凭据库</h1>
-        <p class="sub ta-c" id="lock-sub">解锁一次，直到锁屏、重启或手动锁上。</p>
-        <div class="card">
-          <form id="lock-form">
-            <label class="field"><span>解锁密码或恢复码</span>
-              <input type="password" id="lock-input" class="mono" autocomplete="off" />
-            </label>
-            <button type="submit" class="btn primary w-full" id="lock-unlock-btn">解锁</button>
-          </form>
-          <p class="small muted ta-c" id="lock-msg"></p>
-          <p class="small muted ta-c" id="lock-sync-row">密码对却解不开？库可能落后了。<button type="button" class="linkbtn" id="lock-sync-btn">从服务器同步</button></p>
-        </div>
-      </div>
+    <section class="page" id="page-devices" aria-label="设备">
+      <header class="toolbar glass"><div class="titles"><h1>设备</h1><div class="sub">同一凭据库下的所有设备。撤销后对方立即失能。</div></div></header>
+      <div class="card pane page-pane"><div class="pane-inner">
+        <div class="dev-list" id="device-list"></div>
+        <div class="self-row"><span class="grow">本机 <span class="name" id="self-name"></span>。解除后本机令牌作废、本地库缓存清空，等于退出登录。</span>
+          <button type="button" class="btn btn-ghost quiet danger" id="unpair-btn"><svg class="ic" aria-hidden="true"><use href="#i-log-out"/></svg>解除本机配对</button></div>
+      </div></div>
     </section>
-
-    <!-- 待批准 -->
-    <section class="page" id="page-approve">
-      <header class="page-head">
-        <h1>待批准</h1>
-        <p class="sub" id="approve-sub">新请求到达时会自动弹出窗口并提醒。</p>
-      </header>
-      <div id="pending-list"></div>
-    </section>
-
-    <!-- 库 -->
-    <section class="page" id="page-vault">
-      <header class="page-head">
-        <h1>凭据库</h1>
-        <p class="sub" id="vault-sub">值只在复制时短暂经过内存，不在窗口里显示。</p>
-      </header>
-      <div id="vault-locked" class="card" hidden>
-        <p class="muted">库已锁上。解锁后才能查看和复制。</p>
-        <div class="row">
-          <button type="button" class="btn primary" id="goto-lock-btn">去解锁</button>
-          <button type="button" class="btn quiet" id="sync-btn"><svg class="ic" aria-hidden="true"><use href="#i-refresh-cw"/></svg>从服务器同步</button>
-        </div>
-      </div>
-      <div id="vault-open" hidden>
-        <div class="toolbar">
-          <div class="searchbox">
-            <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
-            <input type="search" id="vault-search" placeholder="搜索名称或别名" aria-label="搜索条目" />
-          </div>
-          <span class="flex1"></span>
-          <span class="small muted" id="vault-meta"></span>
-          <button type="button" class="btn quiet" id="sync-btn-2"><svg class="ic" aria-hidden="true"><use href="#i-refresh-cw"/></svg>同步</button>
-          <button type="button" class="btn quiet" id="lock-btn"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg>锁上</button>
-        </div>
-        <div id="item-list"></div>
-      </div>
-    </section>
-
-    <!-- 取密 -->
-    <section class="page" id="page-request">
-      <header class="page-head">
-        <h1>取一条凭据</h1>
-        <p class="sub">批准后明文进剪贴板，不在本机留文件。</p>
-      </header>
-      <form class="card" id="req-form">
-        <label class="field"><span>条目名或别名</span>
-          <input type="text" id="req-item" class="mono" list="req-item-list" autocomplete="off" />
-          <datalist id="req-item-list"></datalist>
-        </label>
-        <label class="field"><span>用途（批准端会看到）</span>
-          <input type="text" id="req-purpose" placeholder="例如：登录 prod 数据库" />
-        </label>
-        <div class="field"><span>有效期</span>
-          <div class="seg" id="req-ttl-seg" role="group" aria-label="有效期">
-            <button type="button" class="seg-btn" data-ttl="300">5 分钟</button>
-            <button type="button" class="seg-btn active" data-ttl="900">15 分钟</button>
-            <button type="button" class="seg-btn" data-ttl="3600">60 分钟</button>
-            <button type="button" class="seg-btn" data-ttl="custom">自定义</button>
-          </div>
-          <label class="inline-custom" id="req-ttl-custom" hidden>
-            <input type="number" id="req-ttl" min="10" max="3600" value="300" aria-label="自定义秒数" /><span class="small muted">秒（10–3600）</span>
-          </label>
-        </div>
-        <div class="row">
-          <button type="submit" class="btn primary" id="req-btn">发起请求</button>
-          <span class="small muted" id="req-msg"></span>
-        </div>
-      </form>
-    </section>
-
-    <!-- 设备 -->
-    <section class="page" id="page-devices">
-      <header class="page-head">
-        <h1>已配对设备</h1>
-        <p class="sub">同一凭据库下的所有设备。撤销后对方立即失能。</p>
-      </header>
-      <div class="card">
-        <table id="device-table"><thead>
-          <tr><th>名称</th><th>角色</th><th>最近活跃</th><th class="ta-r">操作</th></tr>
-        </thead><tbody></tbody></table>
-      </div>
-      <div class="card">
-        <div class="row">
-          <span class="muted">本机</span><span class="mono" id="self-name"></span>
-          <span class="flex1"></span>
-          <button type="button" class="btn quiet danger" id="unpair-btn"><svg class="ic" aria-hidden="true"><use href="#i-log-out"/></svg>解除本机配对</button>
-        </div>
-        <p class="small muted">解除后本机令牌作废、本地库缓存清空，等于退出登录。</p>
-      </div>
-    </section>
-
   </main>
 </div>
+<nav class="tabbar glass float" id="tabbar" role="tablist" aria-label="底部导航"></nav>
+<div id="layer"></div>
 <div id="dialog-root"></div>
 <div id="toast-root" aria-live="polite"></div>
+<div id="live" class="sr" aria-live="polite"></div>
 <script src="ui.js"></script>
+<script src="cats.js"></script>
+<script src="bridge.js"></script>
+<script src="nav.js"></script>
+<script src="library.js"></script>
+<script src="detail.js"></script>
+<script src="ledger.js"></script>
+<script src="import.js"></script>
+<script src="restore.js"></script>
 <script src="approve.js"></script>
 <script src="app.js"></script>
 </body>

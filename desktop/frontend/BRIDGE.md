@@ -1,0 +1,64 @@
+# 桌面前端与 Go 后端的绑定契约（v2 界面）
+
+前端是 `dist/` 下的手写 HTML/CSS/JS，通过 Wails 绑定 `window.go.main.App` 调后端。
+`dist/bridge.js` 是唯一的适配层：已有方法直接用；下表「待合并」的方法按名字探测，
+探测不到就隐藏入口或退回已有能力，不影响配对、解锁、批准。后端 2A/2B 合并时，
+方法名或字段名和这里不一致，只改 `bridge.js` 里的 `CAPS` 映射和 `normItem`，页面代码不动。
+
+## 已有方法（main 上就有，前端直接用）
+
+`Status`、`Pair`、`Unpair`、`StartQRPair`、`PollQRPair`、`CancelQRPair`、`SyncVault`、`Unlock`、`Lock`、
+`Items`、`CopyItem`、`RequestValue`、`Pending`、`Approve`、`Deny`、`Devices`、`RevokeDevice`、`RenameDevice`、
+`ConsumeStartupNotice`。事件：`vault:locked`、`pending:new`。
+
+## 待合并的方法（前端已做特征检测）
+
+| CAPS 键 | Go 方法 | 入参 | 返回 | 没有时前端怎么办 |
+|---|---|---|---|---|
+| itemDetail | `ItemDetail` | name | 条目元数据（同下） | 只用 `Items` 给的字段 |
+| reveal | `RevealItem` | name, field（secret、note 或 recovery） | 明文字符串；recovery 返回 `[{code, used}]` 或按行分隔的字符串 | 不显示「按住显示」；恢复码行写「恢复码在手机上看」 |
+| clearClipboard | `ClearClipboard` | 无 | 无 | 30 秒后用 Wails 运行时把剪贴板写空 |
+| setPurpose | `SetItemPurpose` | name, text | 无 | 不显示「改用途」 |
+| importPending | `ImportEnvPendingCount` | 无 | 整数 | 侧栏不挂徽标 |
+| importLocations | `ImportEnvLocations` | 无 | `{locations:[{path,desc,checked,error,files,bad_files[]}], repos:{count,roots[]}}`；`bad_files` 是该位置里读不了的文件，有它时前端只跳过这些文件，没有时只能整个位置不扫 | 导入页显示「这个版本还不能智能导入」 |
+| importPickFolder | `ImportEnvPickFolder` | 无 | `{path,desc}` 或 null | 不显示「添加文件夹」 |
+| importScan | `ImportEnvScan` | paths[], skipFiles[]（用户选了跳过的文件） | 核对数据（见下），扫描完成才返回 | 同 importLocations |
+| importCancel | `ImportEnvCancel` | 无 | 无 | 只在前端停止等待 |
+| importPayload | `ImportEnvPayload` | 无 | `{total, sample:{var, blocks:[{where, lines}]}, reply:{purpose, category}}` | 账本不显示「看原文」 |
+| importCommit | `ImportEnvCommit` | `{变量名: 分类 \| "none" \| "take"}` | `{read, stored, added, duplicate, by_cat, keys[]}`；`keys` 可选，是这次新增的条目名，凭据库列表给它们挂「刚导入」 | 同 importLocations |
+| restoreSources | `RestoreSources` | 无 | `[{id, kind(device\|gateway\|file), label, updated_at, count}]` | 调 `SyncVault`，只列「同步网关上的密文副本」一份 |
+| restoreApply | `RestoreFrom` | id | 无 | 直接进入解锁 |
+| restorePickFile | `RestorePickFile` | 无 | `{label, updated_at, count}` 或 null | 不显示「导入备份文件」 |
+| bioAvailable | `BiometricAvailable` | 无 | bool | 只要有 bioEnable 就当可用 |
+| bioEnable | `EnableBiometricUnlock` | 无 | 无 | 跳过 Windows Hello 这一步 |
+
+事件：`import:progress`，载荷 `{stage(files\|names\|config\|repos\|infer), env_files, key_files, vars, config, repos_total, repos_done, sent}`，字段可缺省；`vault:changed`，库内容变了时前端重拉条目。
+
+## 条目元数据（`Items` / `ItemDetail`，只有名字和形状，不含值）
+
+现有字段：`name`、`aliases`、`has_value`、`has_note`。v2 新增（都可缺省）：
+`category`（login、totp、api、token、db、key；缺省时前端按名字兜底归类）、`title`、`vendor`、`var_name`、
+`tail`（值的末 4 位，用于打码显示）、`purpose`、`purpose_short`、`purpose_source`（auto 或 user）、
+`usages[{project, path, line, machine}]`、`last_used_at`、`last_used_note`、`expires_at`、`scope`、
+`site`、`username`、`host`、`port`、`database`、`fingerprint`、`key_type`、`key_path`、`recovery_total`、`recovery_used`。
+
+## 核对数据（`ImportEnvScan` 的返回）
+
+```
+{
+  stats:  { env_files, key_files, vars, config, sent },
+  unsure: [{ var, where, guess, options: [分类或 "none"], guess_cat }],
+  sorted: [{ cat, count, rows: [{ var, purpose, projects, evidence }] }],
+  config: { count, rows: [{ var, why }] }
+}
+```
+
+`ImportEnvPayload` 的 `lines` 每行是字符串，或 `[{t, masked}]` 片段数组；`masked` 片段由后端打好码，前端原样显示并标黄。
+
+## 边界（前端保证）
+
+- 值只在「按住显示」期间放进界面，松开、焦点移走、窗口失焦或切到后台都立即清空；不写 `localStorage`，不打印日志。
+- 复制走 `CopyItem`，「取一条凭据」走 `RequestValue`，值都不经过前端；两者都在 30 秒后清空剪贴板。
+- 锁库（手动或 `vault:locked`）时立即清掉界面上的明文、详情和列表；锁库和解除配对前，没到点的剪贴板清空任务马上执行。
+- 导入核对里后端给的分类一律按 6 类白名单过滤后才进 DOM。
+- 导入只读 `.env`，前端没有任何清空、改写、删除 `.env` 的入口；完成页和账本明确写「原 .env 明文原样保留」。

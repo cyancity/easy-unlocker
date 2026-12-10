@@ -1,0 +1,153 @@
+/* Easy Unlocker v2 令牌：数值与 DESIGN.md（2026-12-11 锁定）同源，颜色只在本文件出现。 */
+:root {
+  color-scheme: light;
+  --bg: oklch(97.6% 0.003 265);
+  --surface: oklch(100% 0 0);
+  --raised: oklch(95.2% 0.006 269);
+  --fg: oklch(20.1% 0.012 271);
+  --muted: oklch(45.5% 0.019 266);
+  --accent: oklch(57.7% 0.209 274);
+  --ok: oklch(52% 0.15 148);
+  --warn: oklch(53.3% 0.119 66);
+  --danger: oklch(54.5% 0.172 24);
+  --on-accent: oklch(100% 0 0);
+  --white: oklch(100% 0 0);
+  --black: oklch(0% 0 0);
+
+  --accent-h: color-mix(in oklab, var(--accent) 84%, var(--fg));
+  --accent-text: color-mix(in oklab, var(--accent) 82%, var(--fg));
+  --accent-quiet: color-mix(in oklab, var(--accent) 11%, var(--surface));
+  --accent-quiet-h: color-mix(in oklab, var(--accent) 18%, var(--surface));
+  --ok-text: color-mix(in oklab, var(--ok) 78%, var(--fg));
+  --ok-quiet: color-mix(in oklab, var(--ok) 12%, var(--surface));
+  --warn-text: color-mix(in oklab, var(--warn) 80%, var(--fg));
+  --warn-quiet: color-mix(in oklab, var(--warn) 12%, var(--surface));
+  --danger-text: color-mix(in oklab, var(--danger) 82%, var(--fg));
+  --danger-quiet: color-mix(in oklab, var(--danger) 10%, var(--surface));
+  --danger-h: color-mix(in oklab, var(--danger) 84%, var(--fg));
+  --hair: color-mix(in oklab, var(--fg) 9%, transparent);
+  --hair-strong: color-mix(in oklab, var(--fg) 18%, transparent);
+  --fg-soft: color-mix(in oklab, var(--fg) 6%, transparent);
+  --fg-soft-h: color-mix(in oklab, var(--fg) 10%, transparent);
+  --card: color-mix(in oklab, var(--surface) 95%, transparent);
+  --field: color-mix(in oklab, var(--surface) 80%, transparent);
+  --scrim: color-mix(in oklab, var(--fg) 26%, transparent);
+  --skel: color-mix(in oklab, var(--fg) 7%, transparent);
+
+  --glass: color-mix(in oklab, var(--surface) 46%, transparent);
+  --glass-thick: color-mix(in oklab, var(--surface) 60%, transparent);
+  --glass-solid: color-mix(in oklab, var(--surface) 94%, var(--bg));
+  --lens: color-mix(in oklab, var(--fg) 8%, transparent);
+  --rim-a: color-mix(in oklab, var(--white) 92%, transparent);
+  --rim-b: color-mix(in oklab, var(--white) 14%, transparent);
+  --paper-card: color-mix(in oklab, var(--paper) 45%, var(--surface));
+  --qr-ink: oklch(20.1% 0.012 271);
+  --qr-paper: var(--white);
+  --rim-top: color-mix(in oklab, var(--white) 90%, transparent);
+  --rim-bottom: color-mix(in oklab, var(--fg) 7%, transparent);
+  --rim-edge: color-mix(in oklab, var(--white) 55%, transparent);
+  --spec: color-mix(in oklab, var(--white) 55%, transparent);
+  --shadow-float: 0 14px 36px -10px color-mix(in oklab, var(--fg) 26%, transparent);
+  --boot-err: oklch(48% 0.17 25);
+
+  --c-login: oklch(50% 0.045 255);
+  --c-totp: oklch(52% 0.14 150);
+  --c-api: oklch(56% 0.13 68);
+  --c-token: oklch(52% 0.1 200);
+  --c-db: oklch(53% 0.14 245);
+  --c-key: oklch(54% 0.18 345);
+  --cat-bg-mix: 14%;
+  --cat-fg-mix: 82%;
+
+  --paper: oklch(96.5% 0.005 255);
+  --amb-main: color-mix(in oklab, oklch(90% 0.06 80) 70%, transparent);
+  --amb-1: color-mix(in oklab, var(--c-api) 55%, transparent);
+  --amb-2: color-mix(in oklab, var(--c-token) 50%, transparent);
+  --amb-3: color-mix(in oklab, var(--c-key) 42%, transparent);
+  --amb-4: color-mix(in oklab, var(--accent) 30%, transparent);
+
+  --sans: "Segoe UI Variable Text", "Segoe UI", Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --mono: "Cascadia Code", "Cascadia Mono", ui-monospace, Consolas, monospace;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-fast: 150ms;
+  --t-std: 250ms;
+  --t-slow: 350ms;
+  --t-done: 500ms;
+  --t-press: 100ms;
+
+  --fs-display: 26px;
+  --fs-title: 22px;
+  --fs-title-m: 20px;
+  --fs-sub: 18px;
+  --fs-em: 16px;
+  --fs-body: 14px;
+  --fs-read: 15px;
+  --fw-strong: 650;
+
+  --r-mark: 4px;
+  --r-dot: 7px;
+  --r-tile: 8px;
+  --r-ctrl: 10px;
+  --r-row: 12px;
+  --r-inner: 14px;
+  --r-card: 16px;
+  --r-bar: 18px;
+  --r-qr: 20px;
+  --r-bar-m: 20px;
+  --r-opt: 22px;
+  --r-big: 22px;
+  --r-sheet: 24px;
+  --r-onb: 28px;
+  --r-tabbar: 30px;
+  --r-pill: 999px;
+
+  --h-ctrl: 44px;
+  --h-ctrl-sm: 40px;
+  --h-icon: 40px;
+  --h-row: 64px;
+  --h-tab: 64px;
+  --side-w: 256px;
+  --gap: 12px;
+  --bar-h: 68px;
+  --bar-clear: 80px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: oklch(29.7% 0.008 264);
+  --surface: oklch(32.1% 0.009 268);
+  --raised: oklch(36% 0.011 271);
+  --fg: oklch(96.4% 0.003 265);
+  --muted: oklch(78% 0.013 260);
+  --ok: oklch(78% 0.16 145);
+  --warn: oklch(80.1% 0.151 81);
+  --danger: oklch(70% 0.18 25);
+  --accent-text: color-mix(in oklab, var(--accent) 50%, var(--fg));
+  --ok-text: color-mix(in oklab, var(--ok) 70%, var(--fg));
+  --warn-text: color-mix(in oklab, var(--warn) 70%, var(--fg));
+  --danger-text: color-mix(in oklab, var(--danger) 60%, var(--fg));
+  --accent-quiet: color-mix(in oklab, var(--accent) 22%, var(--surface));
+  --accent-quiet-h: color-mix(in oklab, var(--accent) 30%, var(--surface));
+  --ok-quiet: color-mix(in oklab, var(--ok) 16%, var(--surface));
+  --warn-quiet: color-mix(in oklab, var(--warn) 16%, var(--surface));
+  --danger-quiet: color-mix(in oklab, var(--danger) 18%, var(--surface));
+  --glass: color-mix(in oklab, var(--surface) 46%, transparent);
+  --glass-thick: color-mix(in oklab, var(--surface) 62%, transparent);
+  --lens: color-mix(in oklab, var(--white) 12%, transparent);
+  --rim-a: color-mix(in oklab, var(--white) 34%, transparent);
+  --rim-b: color-mix(in oklab, var(--white) 6%, transparent);
+  --paper-card: color-mix(in oklab, var(--surface) 90%, var(--bg));
+  --rim-top: color-mix(in oklab, var(--white) 20%, transparent);
+  --rim-bottom: color-mix(in oklab, var(--black) 30%, transparent);
+  --rim-edge: color-mix(in oklab, var(--white) 12%, transparent);
+  --spec: color-mix(in oklab, var(--white) 10%, transparent);
+  --shadow-float: 0 16px 40px -10px color-mix(in oklab, var(--black) 60%, transparent);
+  --cat-bg-mix: 26%;
+  --cat-fg-mix: 45%;
+  --paper: oklch(24% 0.01 265);
+  --amb-main: color-mix(in oklab, oklch(45% 0.06 270) 60%, transparent);
+  --amb-1: color-mix(in oklab, var(--c-api) 45%, transparent);
+  --amb-2: color-mix(in oklab, var(--c-token) 45%, transparent);
+  --amb-3: color-mix(in oklab, var(--c-key) 40%, transparent);
+  --amb-4: color-mix(in oklab, var(--accent) 35%, transparent);
+}
