@@ -23,6 +23,7 @@ final class AppState: ObservableObject {
     @Published var legacyRecoveryDeleteFailedPaths: [String] = []
     @Published var legacyRecoverySheetPresented = false
     @Published var legacyRecoveryCodeRevealed = ""
+    @Published var legacyRecoveryNoLockscreenNote = false
 
     // MARK: 数据
     @Published var items: [VaultItem] = []
@@ -172,43 +173,68 @@ final class AppState: ObservableObject {
         legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().paths
         legacyRecoverySheetPresented = false
         legacyRecoveryCodeRevealed = ""
+        legacyRecoveryNoLockscreenNote = false
     }
 
     func openLegacyRecoveryMigration() {
-        let present = { [weak self] in
-            guard let self else { return }
-            let status = self.repo.inspectLegacyRecoveryFiles()
-            self.legacyRecoveryFiles = status.paths
-            guard status.hasLegacyFiles else {
-                self.legacyRecoveryDeleteFailedPaths = []
-                self.legacyRecoverySheetPresented = false
-                self.legacyRecoveryCodeRevealed = ""
-                self.showToast("未发现旧版明文恢复码文件")
+        switch LegacyRecoveryGate.evaluateAccess(isUnlocked: unlocked, hasPassword: hasPassword, canFingerprint: canFingerprint) {
+        case .allowDirect:
+            openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authNone)
+        case .requireVaultUnlock:
+            showToast("请先用解锁密码或\(biometryName)解锁保险库，解锁后再从横幅查看或清理旧恢复码")
+        case .requireLocalAuth:
+            let ctx = LAContext()
+            var err: NSError?
+            guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+                openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authNone)
                 return
             }
-            self.legacyRecoveryCodeRevealed = self.repo.readLegacyRecoveryCode() ?? ""
-            self.legacyRecoverySheetPresented = true
-        }
-        if unlocked || Self.uiTesting {
-            present()
-            return
-        }
-        let ctx = LAContext()
-        var err: NSError?
-        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
-            present()
-            return
-        }
-        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "验证本人以查看旧恢复码") { ok, _ in
-            Task { @MainActor in
-                if ok { present() }
+            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "验证本人以查看旧恢复码") { ok, _ in
+                Task { @MainActor in
+                    if ok {
+                        self.openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authLocal)
+                    } else {
+                        self.showToast("本机认证未通过，无法查看旧恢复码")
+                    }
+                }
             }
         }
+    }
+
+    func openLegacyRecoveryMigrationWithAuth(_ authVia: String) {
+        let decision = LegacyRecoveryGate.resolveDecision(
+            isUnlocked: unlocked,
+            hasPassword: hasPassword,
+            canFingerprint: canFingerprint,
+            authVia: authVia
+        )
+        let noLockscreenNote: Bool
+        switch decision {
+        case .reject(let reason):
+            showToast(reason)
+            return
+        case .allow(let note):
+            noLockscreenNote = note
+        }
+        let status = repo.inspectLegacyRecoveryFiles()
+        legacyRecoveryFiles = status.paths
+        guard status.hasLegacyFiles else {
+            legacyRecoveryDeleteFailedPaths = []
+            legacyRecoverySheetPresented = false
+            legacyRecoveryCodeRevealed = ""
+            legacyRecoveryNoLockscreenNote = false
+            showToast("未发现旧版明文恢复码文件")
+            return
+        }
+        legacyRecoveryCodeRevealed = repo.readLegacyRecoveryCode() ?? ""
+        legacyRecoveryNoLockscreenNote = noLockscreenNote
+        legacyRecoverySheetPresented = true
     }
 
     func closeLegacyRecoveryMigration() {
         legacyRecoverySheetPresented = false
         legacyRecoveryCodeRevealed = ""
+        legacyRecoveryNoLockscreenNote = false
     }
 
     func confirmDeleteLegacyRecoveryFiles() {
@@ -220,6 +246,7 @@ final class AppState: ObservableObject {
         if failed.isEmpty {
             legacyRecoverySheetPresented = false
             legacyRecoveryCodeRevealed = ""
+            legacyRecoveryNoLockscreenNote = false
             showToast("旧版明文恢复码文件已清零删除")
         } else {
             showToast("部分旧恢复码文件删除失败，请按提示路径手动删除")

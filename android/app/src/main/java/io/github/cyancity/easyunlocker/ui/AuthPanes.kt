@@ -212,6 +212,7 @@ fun LegacyRecoveryMigrationSheet(
     code: String,
     paths: List<String>,
     failedPaths: List<String>,
+    noLockscreenNote: Boolean = false,
     onCopy: (String) -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
@@ -233,6 +234,21 @@ fun LegacyRecoveryMigrationSheet(
         lineHeight = 18.sp,
         modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 14.dp),
     )
+    if (noLockscreenNote) {
+        Text(
+            "说明：当前设备未设置系统锁屏，且保险库没有解锁密码或指纹封存；为避免被锁死在库外（旧版本可直接读取此文件），已允许查看旧恢复码。请尽快抄写或导出并删除旧文件，同时建议为设备开启锁屏。",
+            color = Tokens.warnText,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Tokens.warnQuiet)
+                .border(1.dp, Tokens.warn, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        )
+    }
     Box(
         Modifier
             .fillMaxWidth()

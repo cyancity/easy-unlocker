@@ -102,6 +102,13 @@ struct LegacyRecoveryMigrationSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if state.legacyRecoveryNoLockscreenNote {
+                        Notice(
+                            tone: .warn,
+                            title: "无锁屏应急查看",
+                            bodyText: "当前设备未设置系统锁屏，且保险库没有解锁密码或生物识别封存；为避免被锁死在库外（旧版本可直接读取此文件），已允许查看旧恢复码。请尽快抄写或导出并删除旧文件，同时建议开启设备锁屏。"
+                        )
+                    }
                     FootNote(text: "请先抄写、复制或导出下方恢复码到安全位置，再勾选确认并清零删除旧明文文件。如曾开启 iCloud 备份，请一并清理历史备份中的旧副本。", alignLeft: true)
                     KVLabel("旧文件中的恢复码") {
                         if !state.legacyRecoveryCodeRevealed.isEmpty {

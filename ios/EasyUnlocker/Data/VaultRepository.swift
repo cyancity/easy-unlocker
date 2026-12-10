@@ -11,6 +11,50 @@ struct LegacyRecoveryCleanupResult {
     let failedPaths: [String]
 }
 
+enum LegacyRecoveryAccess: Equatable {
+    case allowDirect
+    case requireVaultUnlock
+    case requireLocalAuth
+}
+
+enum LegacyMigrationDecision: Equatable {
+    case allow(noLockscreenNote: Bool)
+    case reject(String)
+}
+
+enum LegacyRecoveryGate {
+    static let authLocal = "local_auth"
+    static let authNone = ""
+
+    static func evaluateAccess(isUnlocked: Bool, hasPassword: Bool, canFingerprint: Bool) -> LegacyRecoveryAccess {
+        if isUnlocked { return .allowDirect }
+        if hasPassword || canFingerprint { return .requireVaultUnlock }
+        return .requireLocalAuth
+    }
+
+    static func resolveDecision(
+        isUnlocked: Bool,
+        hasPassword: Bool,
+        canFingerprint: Bool,
+        authVia: String
+    ) -> LegacyMigrationDecision {
+        if isUnlocked {
+            return .allow(noLockscreenNote: false)
+        }
+        if hasPassword || canFingerprint {
+            return .reject("请先用解锁密码或生物识别解锁保险库，解锁后再从横幅查看或清理旧恢复码")
+        }
+        switch authVia {
+        case authLocal:
+            return .allow(noLockscreenNote: false)
+        case authNone:
+            return .allow(noLockscreenNote: true)
+        default:
+            return .reject("本机认证未通过，无法查看旧恢复码")
+        }
+    }
+}
+
 /// 保险库：vault.eu1（argon2id + AES-256-GCM）+ Keychain Face ID 封存 + 解锁密码包裹。
 /// 文件形状与安卓 VaultRepository 一致，备份文件理论上跨平台通用。
 final class VaultRepository {

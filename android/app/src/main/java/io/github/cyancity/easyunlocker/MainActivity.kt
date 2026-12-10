@@ -40,6 +40,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
+import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.ui.AppScreen
@@ -150,10 +151,17 @@ class MainActivity : FragmentActivity() {
                         saveRecovery.launch("easy-unlocker-recovery.txt")
                     },
                     onOpenLegacyRecovery = {
-                        if (vm.state.value.screen == Screen.Unlock) {
-                            confirmBiometric("验证本人以查看旧恢复码") { _ -> vm.openLegacyRecoveryMigration() }
-                        } else {
-                            vm.openLegacyRecoveryMigration()
+                        val st = vm.state.value
+                        val isUnlocked = st.screen != Screen.Unlock && st.screen != Screen.Setup
+                        when (RecoveryStorage.evaluateLegacyAccess(isUnlocked, st.hasPassword, st.canFingerprint)) {
+                            LegacyRecoveryAccess.ALLOW_DIRECT ->
+                                vm.openLegacyRecoveryMigration(RecoveryStorage.AUTH_NONE)
+                            LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK ->
+                                vm.toast("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")
+                            LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH ->
+                                confirmBiometric("验证本人以查看旧恢复码") { authVia ->
+                                    vm.openLegacyRecoveryMigration(authVia)
+                                }
                         }
                     },
                     onCloseLegacyRecovery = vm::closeLegacyRecoveryMigration,
@@ -409,7 +417,12 @@ class MainActivity : FragmentActivity() {
         val authenticators = if (requireBiometric) {
             BiometricManager.Authenticators.BIOMETRIC_STRONG
         } else {
-            BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            RecoveryStorage.localAuthAuthenticatorsForSdk(
+                sdkInt = Build.VERSION.SDK_INT,
+                biometricStrong = BiometricManager.Authenticators.BIOMETRIC_STRONG,
+                biometricWeak = BiometricManager.Authenticators.BIOMETRIC_WEAK,
+                deviceCredential = BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+            )
         }
         val can = manager.canAuthenticate(authenticators)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {

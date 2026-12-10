@@ -22,11 +22,13 @@ import io.github.cyancity.easyunlocker.data.ImportMergeResult
 import io.github.cyancity.easyunlocker.data.ImportOption
 import io.github.cyancity.easyunlocker.data.ItemListWire
 import io.github.cyancity.easyunlocker.data.JoinRequest
+import io.github.cyancity.easyunlocker.data.LegacyMigrationDecision
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.Pairing
 import io.github.cyancity.easyunlocker.data.PairingStore
 import io.github.cyancity.easyunlocker.data.PendingRequest
 import io.github.cyancity.easyunlocker.data.PendingSelection
+import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
@@ -74,6 +76,7 @@ data class UiState(
     val legacyRecoveryDeleteFailedPaths: List<String> = emptyList(),
     val legacyRecoverySheetOpen: Boolean = false,
     val legacyRecoveryCodeRevealed: String = "",
+    val legacyRecoveryNoLockscreenNote: Boolean = false,
     val incoming: Boolean = false,
     val fromNotification: Boolean = false,
     val loading: Boolean = false,
@@ -260,7 +263,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    fun openLegacyRecoveryMigration() {
+    fun openLegacyRecoveryMigration(authVia: String) {
+        val decision = RecoveryStorage.resolveLegacyMigrationDecision(
+            isUnlocked = repo.isUnlocked(),
+            hasPassword = repo.hasPassword(),
+            canFingerprint = repo.canFingerprint(),
+            authVia = authVia,
+        )
+        val noLockscreenNote = when (decision) {
+            is LegacyMigrationDecision.Reject -> {
+                _state.value = _state.value.copy(toast = decision.reason)
+                return
+            }
+            is LegacyMigrationDecision.Allow -> decision.noLockscreenNote
+        }
         val legacy = repo.inspectLegacyRecoveryFiles()
         if (!legacy.hasLegacyFiles) {
             _state.value = _state.value.copy(
@@ -268,6 +284,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 legacyRecoveryDeleteFailedPaths = emptyList(),
                 legacyRecoverySheetOpen = false,
                 legacyRecoveryCodeRevealed = "",
+                legacyRecoveryNoLockscreenNote = false,
                 toast = "未发现旧版明文恢复码文件",
             )
             return
@@ -276,6 +293,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(
             legacyRecoveryFiles = legacy.displayPaths,
             legacyRecoveryCodeRevealed = code,
+            legacyRecoveryNoLockscreenNote = noLockscreenNote,
             legacyRecoverySheetOpen = true,
         )
     }
@@ -284,6 +302,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(
             legacyRecoverySheetOpen = false,
             legacyRecoveryCodeRevealed = "",
+            legacyRecoveryNoLockscreenNote = false,
         )
     }
 
@@ -297,6 +316,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 legacyRecoveryDeleteFailedPaths = emptyList(),
                 legacyRecoverySheetOpen = false,
                 legacyRecoveryCodeRevealed = "",
+                legacyRecoveryNoLockscreenNote = false,
                 toast = "旧版明文恢复码文件已清零删除",
             )
         } else {
@@ -348,6 +368,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().displayPaths,
             legacyRecoverySheetOpen = false,
             legacyRecoveryCodeRevealed = "",
+            legacyRecoveryNoLockscreenNote = false,
             recoveryPreview = if (!repo.exists()) _state.value.recoveryPreview.ifBlank { VaultCrypto.newRecoveryCode() } else "",
         )
     }
