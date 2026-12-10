@@ -1,0 +1,317 @@
+{
+  "max_ttl": 3600,
+  "cases": [
+    {
+      "name": "valid_single_write",
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60 },
+      "expect_ok": true
+    },
+    {
+      "name": "valid_single_write_with_null_optionals",
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "items": null, "lease_ttl": null, "field": null, "delivery": null },
+      "expect_ok": true
+    },
+    {
+      "name": "valid_single_write_max_lease",
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "lease_ttl": 28800 },
+      "expect_ok": true
+    },
+    {
+      "name": "valid_bundle_request",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "batch run",
+        "ttl": 300,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "lease_ttl": 7200,
+        "items": [
+          { "env": "OPENAI_API_KEY", "item": "openai", "field": "password" },
+          { "env": "DEPLOY_KEY", "item": "deploy", "field": "note" }
+        ]
+      },
+      "expect_ok": true
+    },
+    {
+      "name": "reject_whitespace_bundle_without_items",
+      "body": { "item": " #bundle ", "mode": "write", "purpose": "smuggle", "ttl": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_whitespace_bundle_with_items",
+      "body": {
+        "item": " #bundle ",
+        "mode": "write",
+        "purpose": "smuggle",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": "a" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_uppercase_bundle",
+      "body": {
+        "item": "#BUNDLE",
+        "mode": "write",
+        "purpose": "smuggle",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": "a" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_whitespace_items_reserved",
+      "body": { "item": " #items ", "mode": "write", "purpose": "list", "ttl": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_uppercase_items_reserved",
+      "body": { "item": "#ITEMS", "mode": "write", "purpose": "list", "ttl": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_without_items",
+      "body": { "item": "#bundle", "mode": "write", "purpose": "batch", "ttl": 60, "delivery": "ephemeral", "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_non_bundle_with_items",
+      "body": { "item": "openai", "mode": "write", "purpose": "single", "ttl": 60, "items": [{ "env": "A", "item": "a" }] },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_sign_mode",
+      "body": {
+        "item": "#bundle",
+        "mode": "sign",
+        "purpose": "batch",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": "a" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_file_delivery",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "batch",
+        "ttl": 60,
+        "delivery": "file",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": "a" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_missing_seal_public_key",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "batch",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "items": [{ "env": "A", "item": "a" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_invalid_env_name",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "batch",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "BAD-ENV", "item": "a" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_duplicate_env",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "batch",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "DUP", "item": "a" }, { "env": "DUP", "item": "b" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_child_reserved_item",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "batch",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": " #BUNDLE " }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_child_invalid_field",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "batch",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": "a", "field": "secret" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_negative_lease_ttl",
+      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "lease_ttl": -1 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_excessive_lease_ttl",
+      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "lease_ttl": 28801 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_sign_with_lease_ttl",
+      "body": {
+        "item": "ssh-ca",
+        "mode": "sign",
+        "purpose": "ssh",
+        "ttl": 60,
+        "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "lease_ttl": 900
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_non_string_field_type",
+      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "field": 123 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_non_string_delivery_type",
+      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "delivery": false },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_non_string_child_field_type",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "batch",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": "a", "field": 123 }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_utf8_over_256_bytes_item",
+      "body": { "item": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中", "mode": "write", "purpose": "utf8 len", "ttl": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_utf8_over_256_bytes_bundle_child_item",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "utf8 child",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "accept_lease_ttl_integral_float_7200_0",
+      "body": { "item": "openai", "mode": "write", "purpose": "float int", "ttl": 60, "lease_ttl": 7200.0 },
+      "expect_ok": true
+    },
+    {
+      "name": "accept_lease_ttl_integral_exponent_1e2",
+      "body": { "item": "openai", "mode": "write", "purpose": "exp int", "ttl": 60, "lease_ttl": 1e2 },
+      "expect_ok": true
+    },
+    {
+      "name": "reject_lease_ttl_fractional_float",
+      "body": { "item": "openai", "mode": "write", "purpose": "frac float", "ttl": 60, "lease_ttl": 7200.5 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_uppercase_top_level_keys",
+      "body": { "ITEM": "openai", "Mode": "write", "PURPOSE": "upper", "TTL": 60, "LEASE_TTL": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_uppercase_bundle_child_keys",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "upper child",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "ENV": "A", "ITEM": "a" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_with_nel_U0085",
+      "body": { "item": "#bundle\u0085", "mode": "write", "purpose": "nel", "ttl": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_with_bom_UFEFF",
+      "body": { "item": "#bundle\ufeff", "mode": "write", "purpose": "bom", "ttl": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_child_items_nel_U0085",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "child nel",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": "#items\u0085" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_bundle_child_items_bom_UFEFF",
+      "body": {
+        "item": "#bundle",
+        "mode": "write",
+        "purpose": "child bom",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "items": [{ "env": "A", "item": "#items\ufeff" }]
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_null_request_body",
+      "body": null,
+      "expect_ok": false
+    }
+  ]
+}

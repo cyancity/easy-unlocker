@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -53,11 +54,17 @@ func run(args []string) error {
 		return nil
 	}
 	if len(args) > 1 && isHelpArg(args[1]) &&
-		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list") {
+		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent") {
 		printHelp()
 		return nil
 	}
 	configPath := configArg(args)
+	if args[0] == "agent" {
+		return runAgent(configPath, args[1:])
+	}
+	if args[0] == "lease" {
+		return runLease(configPath, args[1:])
+	}
 	settings, err := cli.LoadSettings(configPath)
 	if err != nil {
 		return err
@@ -65,12 +72,22 @@ func run(args []string) error {
 	if args[0] == "ping" {
 		return runPing(settings, args[1:])
 	}
+	if args[0] == "run" {
+		usedBroker, err := runBatch(settings, configPath, args[1:])
+		if err == nil && usedBroker {
+			maybeNotifyUpdate(settings, configPath)
+		}
+		return err
+	}
+	if args[0] == "join" {
+		return runJoin(settings, configPath, args[1:])
+	}
 	if args[0] == "env" {
 		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
 			return errors.New("用法：easyGet env <item> --write-to <path> --for \"...\"（落盘）或 easyGet env <item> --exec \"<命令>\" --for \"...\"（不落盘）")
 		}
-		err := runEnv(settings, args[1], args[2:], "easyGet env")
-		if err == nil {
+		usedBroker, err := runEnv(settings, configPath, args[1], args[2:], "easyGet env")
+		if err == nil && usedBroker {
 			maybeNotifyUpdate(settings, configPath)
 		}
 		return err
@@ -236,59 +253,131 @@ func listAge(d time.Duration) string {
 //	--exec "<命令>"    值只交给子进程（环境变量 + 匿名 fd），用完即焚，不落盘
 //
 // 两种方式互斥；delivery 字段只用于让手机把后果显示给用户确认。
-func runEnv(settings cli.Settings, item string, args []string, name string) error {
+func runEnv(settings cli.Settings, configPath, item string, args []string, name string) (bool, error) {
 	flags := newCommonFlags(name, settings)
 	writeTo := flagsSetString(flags, "write-to", "", "write the value to this file (stays on disk)")
 	execCmd := flagsSetString(flags, "exec", "", "run this command with the value; temporary carrier removed on exit")
 	envName := flagsSetString(flags, "env-name", "", "env var carrying the value for --exec (default EASYGET_SECRET)")
 	field := flagsSetString(flags, "field", "", "which field to release: password (short values) or note (long text)")
+	leaseFlag := flagsSetString(flags, "lease", "", "lease duration (e.g. 15m, 2h, 8h, or 0 for once)")
 	if err := flags.Parse(args); err != nil {
-		return err
+		return false, err
 	}
 	flags.applyTo(&settings)
 	if flags.purpose == "" {
-		return errors.New("--for 是必需的")
+		return false, errors.New("--for 是必需的")
 	}
 	target, delivery, err := resolveReleaseTarget(*writeTo, *execCmd)
 	if err != nil {
-		return err
+		return false, err
 	}
 	wanted, err := resolveField(*field)
 	if err != nil {
-		return err
+		return false, err
+	}
+	leaseTTL := settings.LeaseTTL
+	if strings.TrimSpace(*leaseFlag) != "" {
+		leaseTTL, err = cli.ParseLeaseDuration(*leaseFlag)
+		if err != nil {
+			return false, err
+		}
+	}
+	if delivery != protocol.DeliveryEphemeral {
+		if strings.TrimSpace(*leaseFlag) != "" && leaseTTL > 0 {
+			return false, errors.New("--write-to 落盘模式不支持 --lease，每次落盘必须经手机确认")
+		}
+		leaseTTL = 0
 	}
 
-	request := protocol.Request{
-		Item:      item,
-		Mode:      protocol.ModeWrite,
-		Purpose:   flags.purpose,
-		TTL:       flags.ttl,
-		Target:    target,
-		Requester: flags.requester,
-		Delivery:  delivery,
-		Field:     wanted,
+	// Only ephemeral child-process delivery (--exec) may read or store local memory leases.
+	// Lookup is strictly scoped by (broker_url, pairing_token) and (item, field).
+	cwd, _ := os.Getwd()
+	agent := cli.NewAgentClientWithScope(configPath, settings.BrokerURL, settings.PairingToken)
+	var value []byte
+	if delivery == protocol.DeliveryEphemeral {
+		if cached, cerr := agent.Get([]cli.LeaseQuery{{Item: item, Field: wanted}}, cwd); cerr == nil {
+			if hit, ok := cached[item]; ok {
+				value = []byte(hit)
+			}
+		}
 	}
-	value, err := release(settings, request)
-	if err != nil {
-		return err
+
+	usedBroker := false
+	if value == nil {
+		usedBroker = true
+		request := protocol.Request{
+			Item:      item,
+			Mode:      protocol.ModeWrite,
+			Purpose:   flags.purpose,
+			TTL:       flags.ttl,
+			Target:    target,
+			Requester: flags.requester,
+			Delivery:  delivery,
+			Field:     wanted,
+			LeaseTTL:  leaseTTL,
+		}
+		raw, err := release(settings, request)
+		if err != nil {
+			return usedBroker, err
+		}
+		if leaseTTL > 0 {
+			if bundle, berr := protocol.DecodeBundlePayload(raw, leaseTTL); berr == nil {
+				cli.ClearBytes(raw)
+				if len(bundle.Items) == 0 {
+					return usedBroker, errors.New("手机回的租约载荷为空条目：已丢弃，没有落盘也没有打印")
+				}
+				value = []byte(bundle.Items[0].Value)
+				if bundle.LeaseTTL > 0 {
+					_, _, _ = agent.EnsureAndPut(configPath, []cli.LeaseEntryInput{
+						{Item: item, Field: wanted, Value: bundle.Items[0].Value},
+					}, bundle.LeaseTTL, flags.requester, "")
+				}
+			} else if isBundleEnvelopeJSON(raw) {
+				cli.ClearBytes(raw)
+				return usedBroker, fmt.Errorf("手机回的租约载荷无效（%v）：已丢弃，没有落盘也没有打印", berr)
+			} else {
+				value = raw
+			}
+		} else {
+			value = raw
+		}
 	}
 	defer cli.ClearBytes(value)
 
 	if delivery == protocol.DeliveryEphemeral {
 		code, err := cli.RunWithSecret(*execCmd, value, item, *envName)
 		if err != nil {
-			return err
+			return usedBroker, err
 		}
 		if code != 0 {
-			return exitError{code: code}
+			return usedBroker, exitError{code: code}
 		}
-		return nil
+		return usedBroker, nil
 	}
 	if err := cli.WriteSecret(target, value); err != nil {
-		return err
+		return usedBroker, err
 	}
 	fmt.Fprintln(os.Stdout, "已完成")
-	return nil
+	return usedBroker, nil
+}
+
+func isBundleEnvelopeJSON(raw []byte) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	kindRaw, ok := fields["kind"]
+	if !ok {
+		return false
+	}
+	var kind string
+	if err := json.Unmarshal(kindRaw, &kind); err != nil || kind != "bundle" {
+		return false
+	}
+	_, hasV := fields["v"]
+	_, hasItems := fields["items"]
+	_, hasTTL := fields["lease_ttl"]
+	return hasV || hasItems || hasTTL
 }
 
 // resolveField 把 --field 的取值翻译成协议里的字段名。
@@ -329,7 +418,8 @@ func runGeneric(settings cli.Settings, item string, args []string) error {
 	if !hasFlag(args, "write-to") && !hasFlag(args, "exec") {
 		return runSSH(settings, item, args)
 	}
-	return runEnv(settings, item, args, "easyGet")
+	_, err := runEnv(settings, configArg(args), item, args, "easyGet")
+	return err
 }
 
 // release 走完「请求 → 手机批准 → 解开信封」，把明文交给调用方；写不写盘由调用方决定。
@@ -489,6 +579,9 @@ func flagsSetString(flags *commonFlags, name, value, usage string) *string {
 
 func configArg(args []string) string {
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			break
+		}
 		if args[i] == "--config" && i+1 < len(args) {
 			return args[i+1]
 		}
@@ -594,10 +687,15 @@ HOW IT WORKS
      process. The broker only forwards ciphertext. Nothing is printed to stdout.
 
 USAGE
+  easyGet run --for "<reason>" [--lease 2h] -- <cmd> [args...]
+                                                            batch fetch via .easyget & run directly
   easyGet env <item> --write-to <path> --for "<reason>"     release to a FILE
   easyGet env <item> --exec "<command>" --for "<reason>"    release to a PROCESS
   easyGet fill <item> --origin <url> --selector <css> --for "<reason>"
                                                             fill a trusted browser form directly
+  easyGet join <join-link> [--name <label>]                 request push-approved pairing
+  easyGet lease ls | revoke <id> | revoke --all             inspect or revoke local memory leases
+  easyGet agent                                             run the local AF_UNIX lease agent
   easyGet pair --code <code> --broker <url>                 pair this machine with a
                                                             one-time code from the app
   easyGet ssh <ca-item> --for "<reason>"                    short-lived SSH certificate
@@ -622,6 +720,15 @@ ITEM NAMES
   phone and costs the user one approval, so use it sparingly, not before every fetch.
 
   "#items" is reserved for this handshake and cannot be used as an item name.
+
+MANIFEST (.easyget)
+  "easyGet run -- <cmd> [args...]" searches upward for the first .easyget file:
+    OPENAI_API_KEY
+    CLOUDFLARE_API_TOKEN = cf-token
+    DEPLOY_KEY = deploy-ssh  field=note
+  Up to 16 items per command. Use --only A,B to filter or --items A=item,B to bypass .easyget.
+  Use --lease 15m|2h|8h (or config key "lease = 2h") to keep approved values in the local memory
+  lease agent; --lease-scope here binds the lease to the manifest directory.
 
 RELEASE MODES (choose exactly one)
   --write-to <path>   Writes the value to <path> (0600 on Unix; private ACL on

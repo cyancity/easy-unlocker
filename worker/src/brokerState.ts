@@ -1,5 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
+import { JoinCore } from "./joinCore";
+import type { BundleItem } from "./protocol";
+import { allowsDirectSigApproval, buildPendingView } from "./protocol";
 import { timingSafeEqual } from "./sign";
 import { sealToPublic } from "./box";
 
@@ -26,6 +29,8 @@ export interface PendingRecord {
   publicKey: string;
   sshUser: string;
   certTTL: number;
+  items?: BundleItem[];
+  leaseTTL?: number;
   deviceId: string;
   deviceName: string;
   /** 租户 = 发起方令牌绑定的 vault_id；pairing token 直发归 "default"。 */
@@ -76,9 +81,9 @@ function roleOf(device: DeviceRecord): "approver" | "requester" {
 
 const DEFAULT_TENANT = "default";
 
-/** 老记录没有 tenant 字段：归入 default 租户，零迁移（对齐 Go 的 deviceRecord.tenant()）。 */
+/** 老记录没有 tenant 字段（或空串）：归入 default 租户，零迁移（对齐 Go 的 deviceRecord.tenant()）。 */
 function tenantOf(device: DeviceRecord): string {
-  return device.tenant ?? DEFAULT_TENANT;
+  return device.tenant || DEFAULT_TENANT;
 }
 
 /** 一次性配对码：换一次设备令牌就作废；tenant 绑生成它的 approver 所在租户；
@@ -145,26 +150,7 @@ function outcomeOf(record: PendingRecord): Outcome {
 }
 
 function pendingView(record: PendingRecord) {
-  return {
-    request_id: record.id,
-    item: record.item,
-    mode: record.mode,
-    purpose: record.purpose,
-    ttl: record.ttl,
-    target: record.target || undefined,
-    requester: record.requester || undefined,
-    delivery: record.delivery || undefined,
-    field: record.field || undefined,
-    received_at: new Date(record.receivedAt).toISOString(),
-    expires_at: new Date(record.expiresAt).toISOString(),
-    state: "waiting",
-    seal_public_key: record.sealPublicKey || undefined,
-    public_key: record.publicKey || undefined,
-    ssh_user: record.sshUser || undefined,
-    cert_ttl: record.certTTL || undefined,
-    device_id: record.deviceId || undefined,
-    device_name: record.deviceName || undefined,
-  };
+  return buildPendingView(record);
 }
 
 export class BrokerState extends DurableObject<Env> {
@@ -212,6 +198,35 @@ export class BrokerState extends DurableObject<Env> {
         return json(200, await this.vaultGet(body));
       case "/vault-put":
         return json(200, await this.vaultPut(body));
+      case "/join-link-create":
+        return json(200, await this.joinCore().createOrRotateLink(String(body.tenant ?? DEFAULT_TENANT), body.rotate === true));
+      case "/join-link-delete":
+        return json(200, await this.joinCore().deleteLink(String(body.tenant ?? DEFAULT_TENANT)));
+      case "/join-submit":
+        return json(
+          200,
+          await this.joinCore().submitJoin({
+            joinId: String(body.joinId ?? ""),
+            session: String(body.session ?? ""),
+            pub: String(body.pub ?? ""),
+            name: String(body.name ?? ""),
+            remoteIp: String(body.remoteIp ?? ""),
+          }),
+        );
+      case "/join-poll":
+        return json(200, await this.joinCore().pollJoin(String(body.session ?? "")));
+      case "/join-list":
+        return json(200, await this.joinCore().listJoinRequests(String(body.tenant ?? DEFAULT_TENANT)));
+      case "/join-decide":
+        return json(
+          200,
+          await this.joinCore().decideJoin(
+            String(body.tenant ?? DEFAULT_TENANT),
+            String(body.id ?? ""),
+            String(body.decision ?? ""),
+            String(body.pub ?? ""),
+          ),
+        );
       case "/forget-device":
         return json(200, await this.forgetDevice(body));
       case "/device-authorized": {
@@ -263,7 +278,6 @@ export class BrokerState extends DurableObject<Env> {
         }
       }
     }
-    if (next !== null) await this.ctx.storage.setAlarm(next);
     // 顺手清掉过期的配对码与扫码 offer（设备过期在 isDevice 里就地清理）
     const codes = await this.ctx.storage.list<PairCodeRecord>({ prefix: CODE_PREFIX });
     const stale = [...codes.entries()].filter(([, code]) => code.expiresAt <= now).map(([key]) => key);
@@ -271,6 +285,11 @@ export class BrokerState extends DurableObject<Env> {
     const offers = await this.ctx.storage.list<PairOfferRecord>({ prefix: OFFER_PREFIX });
     const staleOffers = [...offers.entries()].filter(([, offer]) => offer.expiresAt <= now).map(([key]) => key);
     if (staleOffers.length > 0) await this.ctx.storage.delete(staleOffers);
+    const joinNext = await this.joinCore().pruneExpired(now);
+    if (joinNext !== null && (next === null || joinNext < next)) {
+      next = joinNext;
+    }
+    if (next !== null) await this.ctx.storage.setAlarm(next);
   }
 
   /** 断线标记：连接断了不取消，记 detachedAt 进宽限期，等带同 key 的重连来清。 */
@@ -363,7 +382,11 @@ export class BrokerState extends DurableObject<Env> {
       return { ok: false, reason: "invalid or already used decision" };
     }
     const expected = decision === "deny" ? record.denySig : record.approveSig;
-    const sigOK = sig !== "" && timingSafeEqual(sig, expected);
+    const sigOK =
+      allowsDirectSigApproval(record.item, decision) &&
+      expected !== "" &&
+      sig !== "" &&
+      timingSafeEqual(sig, expected);
     // 设备令牌决定只能批自己租户的请求；FCM sig 绑定单个 request_id，别的租户拿不到。
     const deviceOK =
       deviceToken !== "" &&
@@ -718,6 +741,31 @@ export class BrokerState extends DurableObject<Env> {
       updatedAt: Date.now(),
     } satisfies VaultBlob);
     return { ok: true };
+  }
+
+  private joinCore(): JoinCore {
+    return new JoinCore(this.ctx.storage, {
+      seal: sealToPublic,
+      prepareRequesterDevice: (tenant, name) => {
+        const token = randomToken();
+        const device = this.newDevice(name, "requester");
+        device.tenant = tenant;
+        return { token, name: device.name, storageKey: DEV_PREFIX + token, record: device };
+      },
+      approverPushTokens: async (tenant) => {
+        const devices = await this.ctx.storage.list<DeviceRecord>({ prefix: DEV_PREFIX });
+        return [...devices.values()]
+          .filter((device) => roleOf(device) === "approver" && tenantOf(device) === tenant)
+          .map((device) => (device.pushToken ?? "").trim())
+          .filter((token) => token !== "");
+      },
+      scheduleAlarm: async (deadline) => {
+        const current = await this.ctx.storage.getAlarm();
+        if (current === null || deadline < current) {
+          await this.ctx.storage.setAlarm(deadline);
+        }
+      },
+    });
   }
 
   private wake(record: PendingRecord): void {

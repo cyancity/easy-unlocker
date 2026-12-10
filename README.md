@@ -110,6 +110,16 @@ easyGet env MY_TOKEN --field note --exec 'python run.py' --for "calling the api"
 easyGet list
 easyGet list --refresh   # ask the phone for the current list: one approval
 
+# multi-secret project: declare vars in .easyget and approve once as a bundle
+easyGet run --for "run test suite" -- pytest
+
+# optional local memory lease (default is once; configure `lease = 2h` or pass --lease)
+easyGet lease ls
+easyGet lease revoke --all
+
+# push-join a new machine without copying an 8-char code (verify 6-digit SAS on Android)
+easyGet join https://broker.example.com/j/<join_id>
+
 # SSH login: the phone signs a cert valid for minutes, the CA key never leaves it
 easyGet ssh my-ssh-ca --for "log into the server for diagnostics"
 ```
@@ -141,7 +151,8 @@ On Windows the app stays in the system tray. When a request arrives it shows a n
 - Two ways to hand over: write to a 0600 file, or inject into a child process env with nothing left on disk.
 - Item name list: `easyGet list` lets the agent check names before asking, instead of guessing and buzzing your phone.
 - Short-lived SSH certs: the phone signs a minutes-valid login certificate with a CA key stored in the vault. The private key never leaves the phone.
-- Self-serve pairing: one-time 10-minute codes or a QR scan replace manual token copying. Paired devices can be listed, revoked, renewed, renamed.
+- Batch project runs and optional local memory leases: declare non-secret mappings in `.easyget`, run `easyGet run -- <cmd>` with one `#bundle` approval, and opt into a memory-only local lease (`lease = 2h` or `--lease`; approver can always shorten it).
+- Self-serve pairing: one-time 10-minute codes, QR scan, or push-join links (`easyGet join <url>` with 6-digit SAS verification on Android). Paired devices can be listed, revoked, renewed, renamed.
 - Desktop approver: approve from your computer as well as your phone, with the vault synced as an opaque ciphertext blob the broker can't read.
 - Vaults stay isolated: requests only reach the devices bound to yours. A new phone kicks the old one offline; desktop approvers paired with an approver code don't.
 - Multiple brokers: pair with several gateways, switch anytime; tapping a notification jumps to the one that sent it.

@@ -8,9 +8,12 @@ import "context"
 // ApproveSig / DenySig 留给「能把决策一起带出去」的推送通道；Broker 负责生成，
 // 真正的校验在 claimDecision（签名或设备令牌，二者取一）。
 type Notification struct {
-	RequestID  string
-	ApproveSig string
-	DenySig    string
+	// Kind 为 "request"（缺省）或 "join"。
+	Kind          string
+	RequestID     string
+	JoinRequestID string
+	ApproveSig    string
+	DenySig       string
 }
 
 // Notifier 是可插拔的推送通道。生产用的是 FCMClient（见 server.push）；

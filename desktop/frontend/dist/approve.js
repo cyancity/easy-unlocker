@@ -13,7 +13,13 @@ function pendingCard(r, freshIds) {
     <div><dt>用途</dt><dd>${esc(r.purpose || "未说明")}</dd></div>`;
   const chips = r.mode === "sign" ? `<span class="chip warn-chip">SSH 签名</span>` : "";
   const isItemsReq = r.item === "#items";
-  const body = isItemsReq
+  const isBundleReq = (r.item || "").trim() === "#bundle";
+  const body = isBundleReq
+    ? `<div class="req-actions">
+         <span class="small muted">批量请求请在 Android 上批准</span>
+         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
+       </div>`
+    : isItemsReq
     ? `<div class="req-actions">
          <span class="small muted">请求条目清单，只有名称不含值</span>
          <button type="button" class="btn primary approve-btn">${ic("check")}批准并放出</button>
@@ -33,7 +39,7 @@ function pendingCard(r, freshIds) {
        </div>`;
   return `<article class="req-card${freshIds.includes(r.request_id) ? " fresh" : ""}" data-rid="${esc(r.request_id)}" data-exp="${esc(r.expires_at)}" data-ttl="${ttl}">
     <div class="req-top">
-      <span class="req-item">${esc(isItemsReq ? "条目清单" : r.item)}</span>
+      <span class="req-item">${esc(isBundleReq ? "批量请求（#bundle）" : (isItemsReq ? "条目清单" : r.item))}</span>
       <span class="req-ttl">${ic("clock")}<span data-countdown></span></span>
     </div>
     <dl class="req-meta">${meta}</dl>

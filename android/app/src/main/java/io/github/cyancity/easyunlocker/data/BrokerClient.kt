@@ -39,6 +39,8 @@ class BrokerClient(
                         public_key = o.optString("public_key"),
                         ssh_user = o.optString("ssh_user"),
                         cert_ttl = o.optInt("cert_ttl"),
+                        items = parseBundleItems(o.optJSONArray("items")),
+                        lease_ttl = BundleWire.clampLeaseTtl(o.optInt("lease_ttl")),
                     )
                 )
             }
@@ -128,6 +130,65 @@ class BrokerClient(
     fun renewDevice(): String {
         val raw = request("POST", "/v1/device/renew", "{}", deviceToken)
         return JSONObject(raw).optString("expires_at")
+    }
+
+    /** 生成或轮换本租户的推送加入链接，返回 (joinId, createdAt)。 */
+    fun createJoinLink(rotate: Boolean = false): Pair<String, String> {
+        val body = JSONObject().put("rotate", rotate).toString()
+        val raw = request("POST", "/v1/device/join-link", body, deviceToken)
+        val o = JSONObject(raw)
+        return o.getString("join_id") to o.optString("created_at")
+    }
+
+    /** 作废本租户的推送加入链接。 */
+    fun deleteJoinLink() {
+        request("DELETE", "/v1/device/join-link", null, deviceToken)
+    }
+
+    /** 拉取本租户待处理的设备加入申请。 */
+    fun joinRequests(): List<JoinRequest> {
+        val raw = request("GET", "/v1/device/join-requests", null, deviceToken)
+        val arr = JSONArray(raw)
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    JoinRequest(
+                        id = o.optString("id"),
+                        session = o.optString("session"),
+                        pub = o.optString("pub"),
+                        brokerNonce = o.optString("broker_nonce"),
+                        name = o.optString("name"),
+                        remoteIp = o.optString("remote_ip"),
+                        receivedAt = o.optString("received_at"),
+                        expiresAt = o.optString("expires_at"),
+                    )
+                )
+            }
+        }
+    }
+
+    /** 批准或拒绝一条加入申请；批准时传回手机端核对过校验码的 pub。 */
+    fun decideJoinRequest(id: String, decision: String, pub: String = "") {
+        val body = JSONObject().put("decision", decision)
+        if (pub.isNotBlank()) body.put("pub", pub)
+        request("POST", "/v1/device/join-requests/$id", body.toString(), deviceToken)
+    }
+
+    private fun parseBundleItems(arr: JSONArray?): List<BundleRequestItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                add(
+                    BundleRequestItem(
+                        env = o.optString("env"),
+                        item = o.optString("item"),
+                        field = o.optString("field"),
+                    )
+                )
+            }
+        }
     }
 
     private fun request(method: String, path: String, body: String?, bearer: String): String {

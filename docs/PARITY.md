@@ -10,6 +10,8 @@
 |---|---|---|---|
 | env 请求 → 批准 → 密封交付（boxpayload） | ✅ | ✅ | |
 | list 模式（#items 手选） | ✅ | ✅ | |
+| 批量请求与租约字段（`#bundle`、`items`、`lease_ttl`） | ✅ | ✅ | 禁用通知栏 `sig` 直批；两端校验与 `PendingView` 一致 |
+| 推送式接入（`join-link`、`pair/join`、`join-requests`、429 限流、FCM `kind=join`） | ✅ | ✅ | `join_id` 仅存 SHA-256 哈希；批准绑定 `pub`；grant 读一次即焚 |
 | sign 模式（`public_key`/`ssh_user`/`cert_ttl`） | ✅ | ✅ | 手机端签 OpenSSH 证书 |
 | 请求方指定放哪栏（`field`：`password`/`note`） | ✅ | ✅ | 请求方只给建议，批准页仍可切栏；空 = 批准端自己定（有密码放密码，没密码放备注） |
 | 设备角色（approver/requester） | ✅ | ✅ | |
@@ -30,6 +32,8 @@
 | 建库/解锁（指纹+密码+恢复码） | ✅ | ✅ | iOS 生物识别按硬件自适应 |
 | 条目 CRUD/搜索 | ✅ | ✅ | |
 | 批准闭环（env/list/sign 三模式） | ✅ | ✅ | 请求卡均含还原命令块（commandLine） |
+| 批量审批（`#bundle` 逐项勾选/选条目/切栏 + 租约缩短） | ✅ | ❌ | iOS 显示「批量请求请在 Android 上批准」护栏，仅允许拒绝 |
+| 推送式接入（加入链接管理 + 6 位 SAS 审批卡） | ✅ | ❌ | 禁止通知栏直批，App 内核对 SAS 后生物识别批准；iOS 不轮询 `join-requests` |
 | 请求方指定的栏作为默认（`field`） | ✅ | ✅ | 请求方用 `--field password|note` 点名；批准页仍可切栏。值在备注里的条目不必每次手切 |
 | 批准页就地新建条目 | ✅ | ✅ | 选择面板首行「新建条目…」+ 空库直开；名称预填请求 item；保存按 requestId 自动选中，仍需手动批准；弹层开着持库锁防切后台打断 |
 | sign 批准页（登录用户/有效期/公钥指纹/选 CA） | ✅ | ✅ | |
@@ -64,6 +68,9 @@
 | 显式传租户 | ➖ 设计上不需要（token 反查） |
 | `version` 子命令 + ping 报新版本 | ✅ | 版本经 release.sh `-X main.version=$TAG` 注入；`env/ssh/list` 成功后一天一次静默检查（`~/.config/easy-unlocker/.version-check`） |
 | Windows 原生配置 / 文件 / `--exec` | ✅ | NTFS 私有 ACL，保护失败则停止写入；cmd 语法，临时载体在子进程退出后删除；支持 PowerShell/.NET 文件读取。`version` / `--version` 不依赖配置 |
+| 项目清单批量运行（`.easyget` + `easyGet run`） | ✅ | 向上查找 `.easyget`，合并一次 `#bundle` 请求，直接 `exec` 注入多环境变量（不经 shell） |
+| 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux 校验 `SO_PEERCRED` 同 uid）；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
+| 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置 |
 
 ## Desktop（Wails，Windows/macOS）
 
@@ -80,6 +87,8 @@
 | 单机离线模式 | ✅ | 不配 broker 就只本地——库密文可手动放 `vault-cache.json` |
 | Windows 安装/开始菜单/App Paths/自启动 | ✅ | `scripts/install-desktop.ps1`（可 `-Uninstall`）；单实例锁（二次启动唤起既有窗口）；PerMonitorV2 DPI manifest（`desktop/rsrc_windows_*.syso`） |
 | sign 模式批准 | ❌ | 桌面暂不签发 SSH 证书（需要 CA，仍归手机） |
+| `#bundle` 批量请求护栏 | ✅ | 显示「批量请求请在 Android 上批准」，UI 与后端 `Approve` 双重拦截，仅允许拒绝 |
+| 推送式接入审批（`join-requests`） | ❌ | 仅 Android 支持；桌面不轮询 `join-requests` |
 
 ## 已知问题 TODO（双端通用）
 
@@ -92,6 +101,7 @@
 1. **APNs 推送未接入**：个人免费团队不支持 Push capability，开发包摘 `aps-environment`；代码路径（pushToken 上报 + 1s/3s 轮询兜底）在但通道未验真，待付费开发者账号。
 2. 设备列表不跟随当前网关（`switchPairing` 不清 `devices`）、无跨网关设备视图、只轮询当前网关的待批准——三项 Android 已做，iOS 未做。
 3. 编辑/删除条目、sign 证书 UI 流程、恢复码抄写的 UITest 用例未覆盖（crypto 层已对拍验证）。
+4. `#bundle` 批量审批卡片、本机租约缩短选择器与推送式接入（加入链接 / `join-requests` 审批）尚未在 iOS 实现；当前已加 `#bundle` 护栏（提示改用 Android 批准，仅允许拒绝）。
 
 ## 已知交互差异（低优先级，不强制对齐）
 

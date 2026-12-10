@@ -192,15 +192,16 @@ struct PendingView: View {
     @ViewBuilder
     private func requestBody(_ req: PendingRequest) -> some View {
         let listReq = ReservedItem.isListRequest(req.item)
+        let bundleReq = ReservedItem.isBundleRequest(req.item)
         let signReq = req.mode == "sign"
 
         RequestCard(
             requester: req.requester,
-            subtitle: listReq ? "想看看有哪些条目名" : (signReq ? "想签发一张 SSH 证书" : "正在请求一条凭据"),
+            subtitle: bundleReq ? "批量请求暂不支持在 iOS 批准" : (listReq ? "想看看有哪些条目名" : (signReq ? "想签发一张 SSH 证书" : "正在请求一条凭据")),
             trailing: { TtlRing(remain: req.remainingSeconds(now: now), total: max(1, req.ttl)) }
         ) {
             VStack(alignment: .leading, spacing: 14) {
-                Text(listReq ? "条目名名单" : (signReq ? "SSH 证书" : req.item))
+                Text(bundleReq ? "批量请求（#bundle）" : (listReq ? "条目名名单" : (signReq ? "SSH 证书" : req.item)))
                     .font(.mono(30, weight: .semibold))
                     .tracking(-0.9)
                     .foregroundStyle(Tokens.fg)
@@ -233,7 +234,10 @@ struct PendingView: View {
             }
         }
 
-        if listReq {
+        if bundleReq {
+            Notice(tone: .warn, title: "批量请求请在 Android 上批准",
+                   bodyText: "iOS 暂不支持批量放行，请切到 Android 审批或直接拒绝本次请求。")
+        } else if listReq {
             listBody(req)
         } else if signReq {
             signBody(req)
@@ -410,9 +414,11 @@ struct PendingView: View {
     @ViewBuilder
     private func actionBar(_ req: PendingRequest) -> some View {
         let listReq = ReservedItem.isListRequest(req.item)
+        let bundleReq = ReservedItem.isBundleRequest(req.item)
         let signReq = req.mode == "sign"
         let chosen = state.items.first { $0.id == req.selectedItemId }
         let ready: Bool = {
+            if bundleReq { return false }
             if listReq { return !state.items.isEmpty }
             if signReq { return chosen.flatMap(caKeyOf) != nil }
             guard let chosen else { return false }
@@ -421,51 +427,53 @@ struct PendingView: View {
         }()
 
         VStack(spacing: 10) {
-            Button {
-                if bioAvailable() {
-                    withAnimation(.easeOut(duration: 0.22)) { bioBusy = true }
-                    runBio {
-                        bioBusy = false
-                        if $0 { state.approveSelected(via: state.biometryKey) }
+            if !bundleReq {
+                Button {
+                    if bioAvailable() {
+                        withAnimation(.easeOut(duration: 0.22)) { bioBusy = true }
+                        runBio {
+                            bioBusy = false
+                            if $0 { state.approveSelected(via: state.biometryKey) }
+                        }
+                    } else {
+                        state.approveSelected(via: state.biometryKey)
                     }
-                } else {
-                    state.approveSelected(via: state.biometryKey)
+                } label: {
+                    Label(approveLabel(req), systemImage: state.biometryIcon)
                 }
-            } label: {
-                Label(approveLabel(req), systemImage: state.biometryIcon)
-            }
-            .buttonStyle(PillButtonStyle(disabled: !ready))
-            .disabled(!ready)
-            .accessibilityIdentifier("pending.approve.\(req.id)")
+                .buttonStyle(PillButtonStyle(disabled: !ready))
+                .disabled(!ready)
+                .accessibilityIdentifier("pending.approve.\(req.id)")
 
-            if passwordMode {
-                HStack(spacing: 8) {
-                    SecureField("输入解锁密码", text: $password)
-                        .focused($pwFocused)
-                        .accessibilityIdentifier("approve.pw")
-                        .textContentType(.password)
-                        .padding(.horizontal, 14)
+                if passwordMode {
+                    HStack(spacing: 8) {
+                        SecureField("输入解锁密码", text: $password)
+                            .focused($pwFocused)
+                            .accessibilityIdentifier("approve.pw")
+                            .textContentType(.password)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(Tokens.bg)
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        Button("确认批准") {
+                            dismissKeyboard()
+                            state.approveWithPassword(password)
+                            password = ""
+                        }
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Tokens.accent)
+                        .padding(.horizontal, 18)
                         .frame(minHeight: 44)
                         .background(Tokens.bg)
                         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
                         .clipShape(RoundedRectangle(cornerRadius: 12))
-                    Button("确认批准") {
-                        dismissKeyboard()
-                        state.approveWithPassword(password)
-                        password = ""
                     }
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(Tokens.accent)
-                    .padding(.horizontal, 18)
-                    .frame(minHeight: 44)
-                    .background(Tokens.bg)
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
             }
 
             HStack(spacing: 10) {
-                if state.hasPassword && !passwordMode {
+                if !bundleReq && state.hasPassword && !passwordMode {
                     Button {
                         passwordMode = true
                     } label: {

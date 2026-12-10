@@ -10,16 +10,21 @@ import io.github.cyancity.easyunlocker.crypto.SshCert
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
+import io.github.cyancity.easyunlocker.data.BundleApprovedItem
+import io.github.cyancity.easyunlocker.data.BundleRowState
+import io.github.cyancity.easyunlocker.data.BundleWire
 import io.github.cyancity.easyunlocker.data.HistoryEntry
 import io.github.cyancity.easyunlocker.data.HistoryStore
 import io.github.cyancity.easyunlocker.data.ImportCandidate
 import io.github.cyancity.easyunlocker.data.ImportMergeResult
 import io.github.cyancity.easyunlocker.data.ImportOption
 import io.github.cyancity.easyunlocker.data.ItemListWire
+import io.github.cyancity.easyunlocker.data.JoinRequest
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.Pairing
 import io.github.cyancity.easyunlocker.data.PairingStore
 import io.github.cyancity.easyunlocker.data.PendingRequest
+import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
@@ -51,6 +56,9 @@ data class UiState(
     val items: List<VaultItem> = emptyList(),
     val pending: List<PendingRequest> = emptyList(),
     val selectedPending: PendingRequest? = null,
+    val joinRequests: List<JoinRequest> = emptyList(),
+    val joinLinkUrl: String = "",
+    val focusJoinRequestId: String = "",
     val rememberAlias: Boolean = true,
     val openItemId: String? = null,
     val editingId: String? = null,
@@ -95,7 +103,7 @@ data class UiState(
     /** 当前网关的设备。按网关存，所以换网关时它立刻跟着换，不会留着上一台的。 */
     val devices: List<PairedDevice> get() = devicesByPairing[activePairingId].orEmpty()
     /** 当前网关 + 其它网关的待批准总数：底部 tab 上的角标。 */
-    val pendingBadge: Int get() = pending.size + otherPending.sumOf { it.count }
+    val pendingBadge: Int get() = pending.size + joinRequests.size + otherPending.sumOf { it.count }
     val brokerUrl: String get() = activePairing?.url.orEmpty()
     val deviceName: String get() = activePairing?.name.orEmpty()
     val paired: Boolean get() = activePairing != null
@@ -250,7 +258,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 通知点进来。推送里带了 gateway（网关公网地址）时先切到对应网关，
      * 否则保留当前；旧 Broker 不带这个字段，行为不变。
      */
-    fun markFromNotification(gateway: String? = null) {
+    fun markFromNotification(gateway: String? = null, kind: String? = null, joinRequestId: String? = null) {
         val target = gateway?.takeIf { it.isNotBlank() }?.let { g ->
             _state.value.pairings.firstOrNull { normalizeGatewayUrl(it.url) == normalizeGatewayUrl(g) }
         }
@@ -263,6 +271,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             activePairingId = target?.id ?: _state.value.activePairingId,
             pending = if (switched) emptyList() else _state.value.pending,
             selectedPending = if (switched) null else _state.value.selectedPending,
+            joinRequests = if (switched) emptyList() else _state.value.joinRequests,
+            focusJoinRequestId = if (kind == "join") joinRequestId.orEmpty() else "",
         )
         if (switched) onActiveChanged()
     }
@@ -327,10 +337,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 批准兜底：密码校验过才走正常批准；错密码只提示，不动库。 */
     fun approveWithPassword(password: String) {
+        val id = _state.value.selectedPending?.request_id ?: return
+        approveRequestWithPassword(id, password)
+    }
+
+    fun approveRequestWithPassword(expectedRequestId: String, password: String) {
         bg {
             val ok = repo.verifyPassword(password)
             main.post {
-                if (ok) approveSelected(via = "password") else _state.value = _state.value.copy(toast = "密码不对")
+                if (ok) approveRequest(expectedRequestId, via = "password") else _state.value = _state.value.copy(toast = "密码不对")
             }
         }
     }
@@ -659,6 +674,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         activePairingId = prefs.activePairingId,
                         pending = emptyList(),
                         selectedPending = null,
+                        joinRequests = emptyList(),
+                        joinLinkUrl = "",
+                        focusJoinRequestId = "",
                         loading = false,
                         formError = "",
                         toast = if (added) "已添加网关" else "已更新网关",
@@ -700,6 +718,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             activePairingId = id,
             pending = emptyList(),
             selectedPending = null,
+            joinRequests = emptyList(),
+            joinLinkUrl = "",
+            focusJoinRequestId = "",
             incoming = false,
             timedOut = false,
             offline = false,
@@ -754,6 +775,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             activePairingId = nextActive,
             pending = if (wasActive) emptyList() else _state.value.pending,
             selectedPending = if (wasActive) null else _state.value.selectedPending,
+            joinRequests = if (wasActive) emptyList() else _state.value.joinRequests,
+            joinLinkUrl = if (wasActive) "" else _state.value.joinLinkUrl,
+            focusJoinRequestId = if (wasActive) "" else _state.value.focusJoinRequestId,
             devicesByPairing = _state.value.devicesByPairing - id,
             devicesErrorByPairing = _state.value.devicesErrorByPairing - id,
             otherPending = _state.value.otherPending.filterNot { it.pairingId == id },
@@ -1014,7 +1038,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val found = buildList {
                 others.forEach { pairing ->
                     val count = runCatching {
-                        BrokerClient(pairing.url, pairing.deviceToken).pending().count { it.state == "waiting" }
+                        val c = BrokerClient(pairing.url, pairing.deviceToken)
+                        c.pending().count { it.state == "waiting" } + runCatching { c.joinRequests().size }.getOrDefault(0)
                     }.getOrNull() ?: return@forEach
                     if (count > 0) add(OtherPending(pairing.id, count))
                 }
@@ -1050,51 +1075,97 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 return@bg
             }
-            val prev = _state.value.pending.associate {
-                it.request_id to Triple(it.selectedItemId, it.selectedField, it.firstSeenAt)
-            }
+            val joins = runCatching { broker.joinRequests() }.getOrDefault(emptyList())
+            val prevMap = _state.value.pending.associateBy { it.request_id }
             val items = repo.items()
             val mapped = list.map { req ->
-                val kept = prev[req.request_id]
-                val itemId = kept?.first ?: repo.matchOrNull(req.item)?.id
+                val kept = prevMap[req.request_id]
+                val itemId = kept?.selectedItemId ?: repo.matchOrNull(req.item)?.id
                 val item = itemId?.let { id -> items.firstOrNull { it.id == id } }
+                val rows = if (ReservedItem.isBundleRequest(req.item)) {
+                    req.items.mapIndexed { idx, bi ->
+                        val prevRow = kept?.bundleRows?.getOrNull(idx)
+                        val rowItemId = prevRow?.selectedItemId ?: repo.matchOrNull(bi.item)?.id
+                        val rowItem = rowItemId?.let { id -> items.firstOrNull { it.id == id } }
+                        BundleRowState(
+                            env = bi.env,
+                            item = bi.item,
+                            requestedField = bi.field,
+                            selectedItemId = rowItemId,
+                            selectedField = prevRow?.selectedField
+                                ?: rowItem?.let { VaultField.requestedOrDefault(bi.field, it.secret, it.note) }
+                                ?: VaultField.PASSWORD,
+                            checked = prevRow?.checked ?: true,
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+                val maxLease = BundleWire.clampLeaseTtl(req.lease_ttl)
+                val leaseChoice = (kept?.selectedLeaseTtl ?: maxLease).coerceIn(0, maxLease)
                 req.copy(
+                    lease_ttl = maxLease,
                     selectedItemId = itemId,
-                    selectedField = kept?.second
+                    selectedField = kept?.selectedField
                         ?: item?.let { VaultField.requestedOrDefault(req.field, it.secret, it.note) },
-                    firstSeenAt = kept?.third?.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                    bundleRows = rows,
+                    selectedLeaseTtl = leaseChoice,
+                    firstSeenAt = kept?.firstSeenAt?.takeIf { it > 0 } ?: System.currentTimeMillis(),
                 )
             }
-            val currentId = _state.value.selectedPending?.request_id
-            val selected = mapped.firstOrNull { it.request_id == currentId } ?: mapped.firstOrNull()
             main.post {
                 // 请求飞行途中网关被切走了：这份结果属于旧网关，丢掉，别污染新网关的待批准
                 if (_state.value.activePairingId != pairingId) return@post
+                val prevSelectedId = _state.value.selectedPending?.request_id
+                val rawSelected = PendingSelection.resolveDisplayedPending(mapped, prevSelectedId)
+                val switchedDisplayed = prevSelectedId != null && rawSelected != null && rawSelected.request_id != prevSelectedId
+                val finalSelected = if (switchedDisplayed && ReservedItem.isBundleRequest(rawSelected!!.item)) {
+                    PendingSelection.resetBundleChecks(rawSelected)
+                } else {
+                    rawSelected
+                }
+                val finalMapped = if (switchedDisplayed && finalSelected != null) {
+                    mapped.map { if (it.request_id == finalSelected.request_id) finalSelected else it }
+                } else {
+                    mapped
+                }
                 val prevIds = _state.value.pending.map { it.request_id }.toSet()
-                val arrived = mapped.any { it.request_id !in prevIds }
-                val open = forceOpen || (allowAutoOpen && arrived && mapped.isNotEmpty() && repo.isUnlocked())
-                val lockedHint = arrived && mapped.isNotEmpty() && !repo.isUnlocked()
+                val prevJoinIds = _state.value.joinRequests.map { it.id }.toSet()
+                val arrived = finalMapped.any { it.request_id !in prevIds } || joins.any { it.id !in prevJoinIds }
+                val hasWork = finalMapped.isNotEmpty() || joins.isNotEmpty()
+                val open = forceOpen || (allowAutoOpen && arrived && hasWork && repo.isUnlocked())
+                val lockedHint = arrived && hasWork && !repo.isUnlocked()
                 val stamp = SimpleDateFormat("HH:mm", Locale.CHINA).format(Date())
-                val vanished = prevIds.isNotEmpty() && mapped.isEmpty()
+                val vanished = prevIds.isNotEmpty() && finalMapped.isEmpty() && joins.isEmpty()
                 val dropped = vanished && _state.value.screen == Screen.Pending
                 if (dropped) {
                     _state.value.pending.forEach { rememberDecision(it, "expired") }
                 }
                 // 请求没了就把通知栏里那条一起收掉（不然会挂到用户手动划走）
                 if (vanished) dropStaleNotifications()
+                val orderedJoins = if (_state.value.focusJoinRequestId.isNotBlank()) {
+                    joins.sortedByDescending { it.id == _state.value.focusJoinRequestId }
+                } else {
+                    joins
+                }
                 _state.value = _state.value.copy(
-                    pending = mapped,
-                    selectedPending = selected,
+                    pending = finalMapped,
+                    selectedPending = finalSelected,
+                    joinRequests = orderedJoins,
                     loading = false,
                     offline = false,
                     lastSync = stamp,
-                    incoming = arrived && mapped.isNotEmpty(),
+                    incoming = arrived && hasWork,
                     timedOut = if (dropped) true else _state.value.timedOut,
-                    toast = if (dropped) "请求已结束" else _state.value.toast,
+                    toast = when {
+                        dropped -> "请求已结束"
+                        switchedDisplayed && _state.value.screen == Screen.Pending -> "当前待批准请求已变化，请重新核对后再确认"
+                        else -> _state.value.toast
+                    },
                     screen = if (open) Screen.Pending else _state.value.screen,
                     message = when {
                         lockedHint -> "有请求待批准，请先解锁"
-                        forceOpen && mapped.isEmpty() && !_state.value.timedOut -> ""
+                        forceOpen && !hasWork && !_state.value.timedOut -> ""
                         else -> _state.value.message
                     },
                 )
@@ -1150,6 +1221,144 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    fun toggleBundleRow(requestId: String, rowIndex: Int) {
+        updatePending(requestId) { req ->
+            val rows = req.bundleRows.mapIndexed { i, r -> if (i == rowIndex) r.copy(checked = !r.checked) else r }
+            req.copy(bundleRows = rows)
+        }
+    }
+
+    fun selectBundleRowItem(requestId: String, rowIndex: Int, itemId: String) {
+        val item = _state.value.items.firstOrNull { it.id == itemId }
+        updatePending(requestId) { req ->
+            val rows = req.bundleRows.mapIndexed { i, r ->
+                if (i == rowIndex) {
+                    r.copy(
+                        selectedItemId = itemId,
+                        selectedField = item?.let { VaultField.requestedOrDefault(r.requestedField, it.secret, it.note) } ?: r.selectedField,
+                    )
+                } else {
+                    r
+                }
+            }
+            req.copy(bundleRows = rows)
+        }
+    }
+
+    fun selectBundleRowField(requestId: String, rowIndex: Int, field: String) {
+        updatePending(requestId) { req ->
+            val rows = req.bundleRows.mapIndexed { i, r -> if (i == rowIndex) r.copy(selectedField = field) else r }
+            req.copy(bundleRows = rows)
+        }
+    }
+
+    fun selectLeaseTtl(requestId: String, ttl: Int) {
+        updatePending(requestId) { req ->
+            val maxLease = BundleWire.clampLeaseTtl(req.lease_ttl)
+            req.copy(selectedLeaseTtl = ttl.coerceIn(0, maxLease))
+        }
+    }
+
+    fun addItemForBundleRow(requestId: String, rowIndex: Int, name: String, secret: String, note: String): Boolean {
+        val trimmed = name.trim()
+        validateItem(null, trimmed, secret, note)?.let {
+            _state.value = _state.value.copy(formError = it)
+            return false
+        }
+        return runCatching { repo.add(trimmed, secret, note) }.fold(
+            onSuccess = {
+                val items = repo.items()
+                val added = items.firstOrNull { it.name == trimmed }
+                _state.value = _state.value.copy(items = items, formError = "", toast = "已添加")
+                if (added != null) selectBundleRowItem(requestId, rowIndex, added.id)
+                true
+            },
+            onFailure = {
+                _state.value = _state.value.copy(formError = it.message ?: "无法保存")
+                false
+            },
+        )
+    }
+
+    fun generateJoinLink(rotate: Boolean = false) {
+        val pairing = _state.value.activePairing ?: return
+        bg {
+            val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).createJoinLink(rotate) }
+            main.post {
+                if (_state.value.activePairingId != pairing.id) return@post
+                result.fold(
+                    onSuccess = { (joinId, _) ->
+                        val link = pairing.url.trimEnd('/') + "/j/" + joinId
+                        _state.value = _state.value.copy(joinLinkUrl = link, toast = if (rotate) "加入链接已轮换" else "已生成加入链接")
+                    },
+                    onFailure = { e -> _state.value = _state.value.copy(toast = e.message ?: "生成加入链接失败") },
+                )
+            }
+        }
+    }
+
+    fun deleteJoinLink() {
+        val pairing = _state.value.activePairing ?: return
+        bg {
+            val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).deleteJoinLink() }
+            main.post {
+                if (_state.value.activePairingId != pairing.id) return@post
+                result.fold(
+                    onSuccess = { _state.value = _state.value.copy(joinLinkUrl = "", toast = "加入链接已作废") },
+                    onFailure = { e -> _state.value = _state.value.copy(toast = e.message ?: "作废失败") },
+                )
+            }
+        }
+    }
+
+    fun approveJoinRequest(req: JoinRequest) {
+        val broker = client() ?: return
+        bg {
+            val result = runCatching { broker.decideJoinRequest(req.id, "approve", req.pub) }
+            main.post {
+                result.fold(
+                    onSuccess = {
+                        _state.value = _state.value.copy(
+                            joinRequests = _state.value.joinRequests.filterNot { it.id == req.id },
+                            toast = "已批准 ${req.name} 加入",
+                        )
+                        dropStaleNotifications()
+                        loadDevices()
+                    },
+                    onFailure = { e -> _state.value = _state.value.copy(toast = e.message ?: "批准加入失败") },
+                )
+            }
+        }
+    }
+
+    fun denyJoinRequest(req: JoinRequest) {
+        val broker = client() ?: return
+        bg {
+            val result = runCatching { broker.decideJoinRequest(req.id, "deny") }
+            main.post {
+                result.fold(
+                    onSuccess = {
+                        _state.value = _state.value.copy(
+                            joinRequests = _state.value.joinRequests.filterNot { it.id == req.id },
+                            toast = "已拒绝加入申请",
+                        )
+                        dropStaleNotifications()
+                    },
+                    onFailure = { e -> _state.value = _state.value.copy(toast = e.message ?: "拒绝失败") },
+                )
+            }
+        }
+    }
+
+    private fun updatePending(requestId: String, transform: (PendingRequest) -> PendingRequest) {
+        val target = _state.value.pending.firstOrNull { it.request_id == requestId } ?: return
+        val next = transform(target)
+        _state.value = _state.value.copy(
+            pending = _state.value.pending.map { if (it.request_id == requestId) next else it },
+            selectedPending = if (_state.value.selectedPending?.request_id == requestId) next else _state.value.selectedPending,
+        )
+    }
+
     /** 切换这次放出密码还是备注。 */
     fun selectField(field: String) {
         val cur = _state.value.selectedPending ?: return
@@ -1186,6 +1395,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         itemName: String = req.item,
         via: String = "",
         field: String = "",
+        kind: String = "",
+        leaseTtl: Int = 0,
     ) {
         val now = System.currentTimeMillis()
         val next = historyStore.add(
@@ -1201,6 +1412,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 field = field,
                 tookMs = if (req.firstSeenAt > 0) (now - req.firstSeenAt).coerceAtLeast(0) else 0,
                 commandLine = req.commandLine,
+                kind = kind,
+                leaseTtl = leaseTtl,
             )
         )
         _state.value = _state.value.copy(history = next)
@@ -1250,9 +1463,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** via 只用于本地批准记录展示（biometric / password）。 */
     fun approveSelected(via: String = "biometric") {
-        val pending = _state.value.selectedPending ?: return
+        val id = _state.value.selectedPending?.request_id ?: return
+        approveRequest(id, via)
+    }
+
+    /** 按显式 request_id 放行：若操作期间屏幕上的请求已变化，重置勾选并拒绝放行，要求重新确认。 */
+    fun approveRequest(expectedRequestId: String, via: String = "biometric") {
+        val pending = PendingSelection.verifyApprovalTarget(
+            _state.value.pending,
+            _state.value.selectedPending?.request_id,
+            expectedRequestId,
+        )
+        if (pending == null) {
+            val cur = _state.value.selectedPending
+            val reset = cur?.let { PendingSelection.resetBundleChecks(it) }
+            _state.value = _state.value.copy(
+                selectedPending = reset,
+                pending = if (reset != null) {
+                    _state.value.pending.map { if (it.request_id == reset.request_id) reset else it }
+                } else {
+                    _state.value.pending
+                },
+                toast = "待批准请求已变化，已重置勾选，请重新核对后再批准",
+            )
+            return
+        }
         if (ReservedItem.isListRequest(pending.item)) {
             approveListRequest(pending, via)
+            return
+        }
+        if (ReservedItem.isBundleRequest(pending.item)) {
+            approveBundleRequest(pending, via)
             return
         }
         if (pending.mode == "sign") {
@@ -1288,7 +1529,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 require(pending.seal_public_key.isNotBlank()) {
                     "这次请求没有传输公钥。用当前仓库重新编译的 ask 再发一次。"
                 }
-                val envelope = BoxPayload.seal(pending.seal_public_key, pending.request_id, value.toByteArray(Charsets.UTF_8))
+                val maxLease = BundleWire.clampLeaseTtl(pending.lease_ttl)
+                val approvedLease = pending.selectedLeaseTtl.coerceIn(0, maxLease)
+                val payloadBytes = if (maxLease > 0) {
+                    BundleWire.encode(
+                        listOf(
+                            BundleApprovedItem(
+                                env = BundleWire.safeSingleEnvName(pending.item),
+                                item = item.name,
+                                field = field,
+                                value = value,
+                            )
+                        ),
+                        approvedLease,
+                    )
+                } else {
+                    value.toByteArray(Charsets.UTF_8)
+                }
+                val envelope = BoxPayload.seal(pending.seal_public_key, pending.request_id, payloadBytes)
                 broker.decide(pending.request_id, "approve", envelope)
                 if (_state.value.rememberAlias && pending.item.isNotBlank() &&
                     pending.item.lowercase() != item.name.lowercase() &&
@@ -1297,7 +1555,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     runCatching { repo.addAlias(item.id, pending.item) }
                 }
                 main.post {
-                    rememberDecision(pending, "approved", item.name, via, if (field == VaultField.NOTE) "备注" else "密码")
+                    rememberDecision(
+                        pending,
+                        "approved",
+                        item.name,
+                        via,
+                        if (field == VaultField.NOTE) "备注" else "密码",
+                        leaseTtl = approvedLease,
+                    )
                     _state.value = _state.value.copy(
                         selectedPending = null,
                         pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
@@ -1325,6 +1590,77 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *
      * 与 CLI 的 `easyGet list --refresh` 配对，见 `cli/items.go` 与 `data/ItemList.kt`。
      */
+    private fun approveBundleRequest(pending: PendingRequest, via: String) {
+        if (!repo.isUnlocked()) {
+            _state.value = _state.value.copy(toast = "库已锁上，请先解锁再批准")
+            return
+        }
+        val broker = client() ?: run {
+            _state.value = _state.value.copy(toast = "没有可用网关，请先添加")
+            return
+        }
+        val vaultItems = repo.items()
+        val checkedRows = pending.bundleRows.filter { it.checked }
+        if (checkedRows.isEmpty()) {
+            _state.value = _state.value.copy(toast = "请至少勾选一项")
+            return
+        }
+        val approvedEntries = mutableListOf<BundleApprovedItem>()
+        for (row in checkedRows) {
+            val item = vaultItems.firstOrNull { it.id == row.selectedItemId } ?: run {
+                _state.value = _state.value.copy(toast = "${row.env} 尚未选择条目")
+                return
+            }
+            val v = if (row.selectedField == VaultField.NOTE) item.note else item.secret
+            if (v.isBlank()) {
+                _state.value = _state.value.copy(toast = "${row.env} 对应栏为空")
+                return
+            }
+            approvedEntries.add(BundleApprovedItem(env = row.env, item = item.name, field = row.selectedField, value = v))
+        }
+        val maxLease = BundleWire.clampLeaseTtl(pending.lease_ttl)
+        val approvedLease = pending.selectedLeaseTtl.coerceIn(0, maxLease)
+        holdVault()
+        bg {
+            try {
+                require(pending.seal_public_key.isNotBlank()) { "这次批量请求缺少传输公钥" }
+                val raw = BundleWire.encode(approvedEntries, approvedLease)
+                val envelope = BoxPayload.seal(pending.seal_public_key, pending.request_id, raw)
+                broker.decide(pending.request_id, "approve", envelope)
+                val summary = approvedEntries.joinToString(", ") { it.env }
+                val leaseLabel = if (approvedLease > 0) " · 租约 ${BundleWire.formatLeaseDuration(approvedLease)}" else ""
+                main.post {
+                    rememberDecision(
+                        pending,
+                        "approved",
+                        itemName = "批量（${approvedEntries.size} 项）：$summary",
+                        via = via,
+                        field = "批量$leaseLabel",
+                        kind = "bundle",
+                        leaseTtl = approvedLease,
+                    )
+                    _state.value = _state.value.copy(
+                        selectedPending = null,
+                        pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
+                        items = repo.items(),
+                        lastApprovedItem = "批量 ${approvedEntries.size} 项",
+                        lastApprovedRequester = pending.requester,
+                        screen = Screen.Approved,
+                        timedOut = false,
+                        toast = "",
+                    )
+                    dropStaleNotifications()
+                    releaseVault()
+                }
+            } catch (e: Exception) {
+                main.post {
+                    releaseVault()
+                    _state.value = _state.value.copy(toast = e.message ?: "批量批准失败", message = e.message ?: "批量批准失败")
+                }
+            }
+        }
+    }
+
     private fun approveListRequest(pending: PendingRequest, via: String) {
         if (!repo.isUnlocked()) {
             _state.value = _state.value.copy(toast = "库已锁上，请先解锁再批准")
@@ -1435,7 +1771,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun denySelected() {
-        val pending = _state.value.selectedPending ?: return
+        val id = _state.value.selectedPending?.request_id ?: return
+        denyRequest(id)
+    }
+
+    fun denyRequest(expectedRequestId: String) {
+        val pending = PendingSelection.verifyApprovalTarget(
+            _state.value.pending,
+            _state.value.selectedPending?.request_id,
+            expectedRequestId,
+        )
+        if (pending == null) {
+            _state.value = _state.value.copy(toast = "当前请求已变化，请重新确认")
+            return
+        }
         val broker = client() ?: return
         bg {
             broker.decide(pending.request_id, "deny", null)

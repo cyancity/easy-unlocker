@@ -2,6 +2,8 @@ import { BrokerState } from "./brokerState";
 import type { Outcome, PendingRecord } from "./brokerState";
 import type { Env } from "./env";
 import { sendFcm } from "./fcm";
+import { routeJoinRequest } from "./joinHttp";
+import { isBundleItemName, normalizeBundleItems, validateRequest } from "./protocol";
 import { bearer, bearerToken, decisionSignature } from "./sign";
 
 export { BrokerState };
@@ -29,6 +31,8 @@ const ALLOWED_REQUEST_KEYS = [
   "cert_ttl",
   "seal_public_key",
   "request_key",
+  "items",
+  "lease_ttl",
 ];
 
 function json(status: number, body: unknown): Response {
@@ -86,42 +90,6 @@ async function readJsonLimit(request: Request, allowed: string[], maxBytes: numb
   return body;
 }
 
-/** 对齐 protocol.Request.Validate */
-function validateRequest(body: any, maxTTL: number): string {
-  const item = str(body.item).trim();
-  if (item === "") return "item is required";
-  if (item.length > 256) return "item is too long";
-  if (body.mode !== "sign" && body.mode !== "write") return "mode is invalid";
-  if (str(body.purpose).trim() === "") return "purpose is required";
-  if (str(body.purpose).length > 4096) return "purpose is too long";
-  if (typeof body.ttl !== "number" || !Number.isInteger(body.ttl) || body.ttl < 1) {
-    return "ttl must be positive";
-  }
-  if (maxTTL > 0 && body.ttl > maxTTL) return "ttl is too large";
-  if (str(body.target).length > 4096) return "target is too long";
-  if (str(body.delivery) !== "" && str(body.delivery) !== "file" && str(body.delivery) !== "ephemeral") {
-    return "delivery is invalid";
-  }
-  if (str(body.field) !== "" && str(body.field) !== "password" && str(body.field) !== "note") {
-    return "field is invalid";
-  }
-  if (str(body.requester).length > 512) return "requester is too long";
-  if (str(body.public_key).length > 8192) return "public_key is too long";
-  if (str(body.ssh_user).length > 256) return "ssh_user is too long";
-  if (str(body.seal_public_key).length > 128) return "seal_public_key is too long";
-  if (str(body.request_key).length > 128) return "request_key is too long";
-  if (body.cert_ttl !== undefined &&
-    (typeof body.cert_ttl !== "number" || !Number.isInteger(body.cert_ttl) || body.cert_ttl < 0 || body.cert_ttl > 86400)) {
-    return "cert_ttl is invalid";
-  }
-  // 服务端没有 CA：sign 只能由手机签发并密封回来，少了这两样请求永远批不下来。
-  if (body.mode === "sign") {
-    if (str(body.public_key).trim() === "") return "public_key is required for sign";
-    if (str(body.seal_public_key).trim() === "") return "seal_public_key is required for sign";
-  }
-  return "";
-}
-
 async function callDo<T>(env: Env, path: string, body?: unknown): Promise<T> {
   const stub = env.BROKER.get(env.BROKER.idFromName(DO_NAME));
   const response = await stub.fetch(`https://broker.internal${path}`, {
@@ -170,9 +138,14 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
   const id = crypto.randomUUID().replace(/-/g, "");
   const ttl = body.ttl as number;
   const receivedAt = Date.now();
+  const itemName = String(body.item);
+  const approveSig =
+    isBundleItemName(itemName)
+      ? ""
+      : await decisionSignature(env.EASY_UNLOCKER_DECISION_KEY, id, "approve");
   const record = {
     id,
-    item: String(body.item).trim(),
+    item: itemName,
     mode: body.mode as string,
     purpose: str(body.purpose),
     ttl,
@@ -184,13 +157,15 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
     publicKey: str(body.public_key).trim(),
     sshUser: str(body.ssh_user).trim(),
     certTTL: typeof body.cert_ttl === "number" ? body.cert_ttl : 0,
+    items: normalizeBundleItems(body.items),
+    leaseTTL: typeof body.lease_ttl === "number" ? body.lease_ttl : 0,
     deviceId,
     deviceName,
     tenant,
     requestKey: str(body.request_key).trim(),
     receivedAt,
     expiresAt: receivedAt + ttl * 1000,
-    approveSig: await decisionSignature(env.EASY_UNLOCKER_DECISION_KEY, id, "approve"),
+    approveSig,
     denySig: await decisionSignature(env.EASY_UNLOCKER_DECISION_KEY, id, "deny"),
     state: "waiting" as const,
   };
@@ -204,8 +179,18 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
   const effective = reused ?? record;
   const effectiveId = effective.id;
   if (!reused) {
-    // 只记数量（token 本身是秘密）：0 说明没有设备注册过推送令牌
-    console.log("push targets:", pushTokens.length);
+    // 只记元数据（不记条目名或推送令牌），对齐 Go Broker 的脱敏审计日志。
+    console.log(
+      JSON.stringify({
+        event: "request_created",
+        request_id: effectiveId,
+        tenant,
+        is_bundle: isBundleItemName(itemName),
+        item_count: record.items?.length ?? 0,
+        lease_ttl: record.leaseTTL,
+        push_targets: pushTokens.length,
+      }),
+    );
     try {
       for (const pushToken of pushTokens) {
         await sendFcm(env.EASY_UNLOCKER_FCM_CREDENTIALS, pushToken, effectiveId, new URL(request.url).origin);
@@ -539,6 +524,14 @@ async function handleVault(request: Request, env: Env): Promise<Response> {
   return methodNotAllowed();
 }
 
+async function requireApproverTenant(request: Request, env: Env): Promise<string | null> {
+  const deviceToken = bearerToken(request.headers.get("authorization"));
+  const authz = await callDo<{ ok: boolean; tenant?: string }>(env, "/approver-authorized", {
+    deviceToken,
+  });
+  return authz.ok ? (authz.tenant ?? "default") : null;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
@@ -560,6 +553,16 @@ export default {
       if (path.startsWith("/v1/pair/offer/")) {
         return await handlePairOfferPoll(request, env, path.slice("/v1/pair/offer/".length));
       }
+      const joinResp = await routeJoinRequest(request, path, {
+        requireApproverTenant: (req) => requireApproverTenant(req, env),
+        callDo: <T>(doPath: string, body: unknown) => callDo<T>(env, doPath, body),
+        sendJoinPush: (pushToken, gateway, joinRequestId) =>
+          sendFcm(env.EASY_UNLOCKER_FCM_CREDENTIALS, pushToken, "", gateway, {
+            kind: "join",
+            joinRequestId,
+          }),
+      });
+      if (joinResp !== null) return joinResp;
       if (path === "/v1/device/pair-code") return await handlePairCode(request, env);
       if (path === "/v1/device/devices") return await handleDevices(request, env);
       if (path === "/v1/device/revoke") return await handleRevoke(request, env);

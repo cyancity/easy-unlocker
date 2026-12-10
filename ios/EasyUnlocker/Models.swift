@@ -30,12 +30,16 @@ enum Delivery: String {
     case ephemeral = "ephemeral"
 }
 
-/// CLI 请求「列出条目名」用的保留条目名，与 cli/items.go 的 ReservedListItem 一致。
+/// CLI 请求「列出条目名」或批量放行用的保留条目名，与协议层保持一致。
 enum ReservedItem {
     static let list = "#items"
+    static let bundle = "#bundle"
     static func isListRequest(_ item: String) -> Bool { item.trimmingCharacters(in: .whitespaces) == list }
+    static func isBundleRequest(_ item: String) -> Bool { item.trimmingCharacters(in: .whitespaces) == bundle }
     static func isReserved(_ name: String) -> Bool {
-        name.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(list) == .orderedSame
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        return trimmed.caseInsensitiveCompare(list) == .orderedSame
+            || trimmed.caseInsensitiveCompare(bundle) == .orderedSame
     }
 }
 
@@ -196,6 +200,7 @@ struct PendingRequest: Codable, Identifiable, Equatable {
     /// 审批卡片上的命令行（近似还原当时那条 CLI；命令本体不会上传）。
     var commandLine: String {
         if ReservedItem.isListRequest(item) { return "easyGet list --refresh" }
+        if ReservedItem.isBundleRequest(item) { return "easyGet run -- …" }
         if mode == "sign" { return "easyGet ssh \(item)" }
         if delivery == Delivery.ephemeral.rawValue { return "easyGet env \(item) --exec" }
         return "easyGet env \(item) --write-to \(target)"

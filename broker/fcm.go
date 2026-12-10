@@ -51,9 +51,24 @@ func NewFCMClient(credentialsFile, gateway string) (*FCMClient, error) {
 	}, nil
 }
 
-// fcmPayload 是纯函数，方便测：载荷里不写条目名、路径和用途，只有 request_id 与网关标识。
+// fcmPayload 是纯函数，方便测：载荷里不写条目名、路径和用途，只有 kind、ID 与网关标识。
 func fcmPayload(deviceToken, requestID, gateway string) map[string]any {
-	data := map[string]string{"request_id": requestID}
+	return fcmPayloadForNotification(deviceToken, Notification{Kind: "request", RequestID: requestID}, gateway)
+}
+
+func fcmPayloadForNotification(deviceToken string, notification Notification, gateway string) map[string]any {
+	kind := strings.TrimSpace(notification.Kind)
+	if kind == "" {
+		kind = "request"
+	}
+	data := map[string]string{"kind": kind}
+	bodyText := "有一条待批准的请求"
+	if kind == "join" {
+		data["join_request_id"] = notification.JoinRequestID
+		bodyText = "有新设备申请加入"
+	} else {
+		data["request_id"] = notification.RequestID
+	}
 	if strings.TrimSpace(gateway) != "" {
 		data["gateway"] = strings.TrimRight(strings.TrimSpace(gateway), "/")
 	}
@@ -62,7 +77,7 @@ func fcmPayload(deviceToken, requestID, gateway string) map[string]any {
 			"token": deviceToken,
 			"notification": map[string]string{
 				"title": "easy-unlocker",
-				"body":  "有一条待批准的请求",
+				"body":  bodyText,
 			},
 			"data": data,
 			"android": map[string]any{
@@ -79,7 +94,7 @@ func (c *FCMClient) Send(ctx context.Context, deviceToken string, notification N
 	if c == nil || strings.TrimSpace(deviceToken) == "" {
 		return errors.New("missing FCM device token")
 	}
-	body, err := json.Marshal(fcmPayload(deviceToken, notification.RequestID, c.gateway))
+	body, err := json.Marshal(fcmPayloadForNotification(deviceToken, notification, c.gateway))
 	if err != nil {
 		return errors.New("cannot encode FCM payload")
 	}

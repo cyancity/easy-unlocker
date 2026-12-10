@@ -212,7 +212,7 @@ class VaultRepository(private val context: Context) {
 
     /** 保留名（#items）不许被条目占用，否则 CLI 再也请求不到名单。 */
     private fun requireNotReserved(name: String) {
-        require(!ReservedItem.isReserved(name)) { "${ReservedItem.LIST} 是保留名，不能用作条目名或别名" }
+        require(!ReservedItem.isReserved(name)) { "$name 是保留名，不能用作条目名或别名" }
     }
 
     @Synchronized

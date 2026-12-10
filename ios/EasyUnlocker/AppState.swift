@@ -412,6 +412,10 @@ final class AppState: ObservableObject {
     func approveSelected(via: String = "faceid") {
         guard let req = selectedPending else { return }
         if ReservedItem.isListRequest(req.item) { approveListRequest(req, via: via); return }
+        if ReservedItem.isBundleRequest(req.item) {
+            showToast("批量请求请在 Android 上批准")
+            return
+        }
         if req.mode == "sign" { approveSignRequest(req, via: via); return }
         approveValueRequest(req, via: via)
     }

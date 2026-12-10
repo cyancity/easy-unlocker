@@ -55,8 +55,12 @@ import androidx.compose.ui.unit.sp
 import io.github.cyancity.easyunlocker.UiState
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
 import io.github.cyancity.easyunlocker.crypto.SshCert
+import io.github.cyancity.easyunlocker.data.BundleRowState
+import io.github.cyancity.easyunlocker.data.BundleWire
 import io.github.cyancity.easyunlocker.data.Delivery
+import io.github.cyancity.easyunlocker.data.JoinRequest
 import io.github.cyancity.easyunlocker.data.PendingRequest
+import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
@@ -68,11 +72,18 @@ fun PendingPane(
     state: UiState,
     onPick: (PendingRequest) -> Unit,
     onAddNew: (PendingRequest) -> Unit,
+    onToggleBundleRow: (String, Int) -> Unit,
+    onPickBundleRow: (PendingRequest, Int, BundleRowState) -> Unit,
+    onAddBundleRowNew: (PendingRequest, Int, BundleRowState) -> Unit,
+    onSelectBundleRowField: (String, Int, String) -> Unit,
+    onSelectLease: (String, Int) -> Unit,
+    onApproveJoin: (JoinRequest) -> Unit,
+    onDenyJoin: (JoinRequest) -> Unit,
     onSelectField: (String) -> Unit,
     onRemember: (Boolean) -> Unit,
-    onApprove: () -> Unit,
-    onApprovePassword: (String) -> Unit,
-    onDeny: () -> Unit,
+    onApprove: (String) -> Unit,
+    onApprovePassword: (String, String) -> Unit,
+    onDeny: (String) -> Unit,
     onRetry: () -> Unit,
     onExpire: (String) -> Unit,
     onArrived: () -> Unit,
@@ -90,11 +101,13 @@ fun PendingPane(
     LaunchedEffect(expired.map { it.request_id }.joinToString()) {
         expired.forEach { onExpire(it.request_id) }
     }
-    val req = live.firstOrNull() ?: state.selectedPending?.takeIf { it.remainingSeconds(now) > 0 }
+    val req = PendingSelection.resolveDisplayedPending(live, state.selectedPending?.request_id)
     // 保留名请求（#items）没有条目可选、没有值可放，整页自己一套渲染。
     val listRequest = req != null && ReservedItem.isListRequest(req.item)
+    val bundleRequest = req != null && ReservedItem.isBundleRequest(req.item)
     // sign 请求要签发证书而不是放出值，也是自己一套渲染。
     val signRequest = req != null && req.mode == "sign"
+    val liveJoins = state.joinRequests.filter { it.remainingSeconds(now) > 0 }
     Column(Modifier.fillMaxSize()) {
         if (req != null) {
             val remain = req.remainingSeconds(now)
@@ -117,9 +130,19 @@ fun PendingPane(
             if (state.otherPending.isNotEmpty()) {
                 OtherGatewayHint(state, onOpenGateway)
             }
+            liveJoins.forEach { jr ->
+                JoinRequestCard(
+                    req = jr,
+                    now = now,
+                    duplicateWarning = BundleWire.hasDuplicateJoinAlert(jr, liveJoins),
+                    onApprove = { onApproveJoin(jr) },
+                    onDeny = { onDenyJoin(jr) },
+                )
+            }
             when {
                 state.loading -> SkeletonBlock(state.brokerUrl.ifBlank { "broker" })
-                req == null -> EmptyPending(state.timedOut)
+                req == null && liveJoins.isEmpty() -> EmptyPending(state.timedOut)
+                req == null -> {}
                 else -> {
                     val reduce = LocalReduceMotion.current
                     val enter = remember(req.request_id) { Animatable(if (state.incoming && !reduce) 0f else 1f) }
@@ -137,26 +160,61 @@ fun PendingPane(
                             translationY = (1f - enter.value) * 28f
                         },
                     ) {
-                        if (listRequest) {
-                            ListBody(state, req, now)
-                        } else if (signRequest) {
-                            SignBody(state, req, now, onPick, onAddNew)
-                        } else {
-                            PendingBody(state, req, now, onPick, onAddNew, onSelectField, onRemember)
+                        when {
+                            listRequest -> ListBody(state, req, now)
+                            bundleRequest -> BundleBody(
+                                state = state,
+                                req = req,
+                                now = now,
+                                onToggleRow = onToggleBundleRow,
+                                onPickRow = onPickBundleRow,
+                                onAddRowNew = onAddBundleRowNew,
+                                onSelectRowField = onSelectBundleRowField,
+                                onSelectLease = onSelectLease,
+                            )
+                            signRequest -> SignBody(state, req, now, onPick, onAddNew)
+                            else -> Column {
+                                PendingBody(state, req, now, onPick, onAddNew, onSelectField, onRemember)
+                                val singleLeases = BundleWire.leaseOptionsFor(req.lease_ttl)
+                                if (singleLeases.isNotEmpty()) {
+                                    LeaseSelectorBlock(
+                                        choices = singleLeases,
+                                        selectedTtl = req.selectedLeaseTtl,
+                                        onSelect = { ttl -> onSelectLease(req.request_id, ttl) },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        if (!state.loading && listRequest) {
+        if (!state.loading && req != null && bundleRequest) {
+            val checkedRows = req.bundleRows.filter { it.checked }
+            val ready = checkedRows.isNotEmpty() && checkedRows.all { row ->
+                val item = state.items.firstOrNull { it.id == row.selectedItemId }
+                item != null && if (row.selectedField == VaultField.NOTE) item.note.isNotBlank() else item.secret.isNotBlank()
+            }
+            val leaseSuffix = if (req.selectedLeaseTtl > 0) "，${BundleWire.formatLeaseDuration(req.selectedLeaseTtl)}内免批" else ""
+            ActionsColumn {
+                PrimaryButton(
+                    "放行 ${checkedRows.size} 项$leaseSuffix",
+                    enabled = ready,
+                    onClick = { onApprove(req.request_id) },
+                )
+                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
+            }
+        }
+        if (!state.loading && req != null && listRequest) {
             ActionsColumn {
                 PrimaryButton(
                     "允许列出（${state.items.size} 条）",
                     enabled = state.items.isNotEmpty(),
-                    onClick = onApprove,
+                    onClick = { onApprove(req.request_id) },
                 )
-                PasswordApprove(state.hasPassword, onApprovePassword)
-                DeclineButton("拒绝这次请求", onDeny)
+                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
         if (!state.loading && req != null && signRequest) {
@@ -166,13 +224,13 @@ fun PendingPane(
                 PrimaryButton(
                     "签发证书（${fmtTtl(req.cert_ttl)}）",
                     enabled = caReady,
-                    onClick = onApprove,
+                    onClick = { onApprove(req.request_id) },
                 )
-                PasswordApprove(state.hasPassword, onApprovePassword)
-                DeclineButton("拒绝这次请求", onDeny)
+                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
-        if (!state.loading && req != null && !listRequest && !signRequest) {
+        if (!state.loading && req != null && !listRequest && !bundleRequest && !signRequest) {
             val chosen = state.items.firstOrNull { it.id == req.selectedItemId }
             val field = chosen?.let {
                 req.selectedField
@@ -184,10 +242,10 @@ fun PendingPane(
                 PrimaryButton(
                     if (req.delivery == Delivery.EPHEMERAL) "放出（不落盘）" else "确认写入磁盘",
                     enabled = ready,
-                    onClick = onApprove,
+                    onClick = { onApprove(req.request_id) },
                 )
-                PasswordApprove(state.hasPassword, onApprovePassword)
-                DeclineButton("拒绝这次请求", onDeny)
+                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
     }
