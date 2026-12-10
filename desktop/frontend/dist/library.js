@@ -2,7 +2,7 @@
 
 // library.js：凭据库页。玻璃工具条 + 实底列表；详情见 detail.js。数据全部来自后端，不写死条数。
 
-const lib = { cat: "all", sel: "", q: "", mScreen: "home", mDetail: false, editNote: false, detail: null, flash: "" };
+const lib = { cat: "all", sel: "", q: "", mScreen: "home", mDetail: false, editNote: false, detail: null, flash: "", fresh: null };
 
 function libSetCat(k) {
   lib.cat = CAT_KEYS.includes(k) ? k : "all";
@@ -31,7 +31,7 @@ function rowSub(it) {
   let t = "", mono = false;
   if (it.cat === "api" || it.cat === "token") { t = it.varName; mono = !!t; }
   else if (it.cat === "login") t = [it.username, it.site].filter(Boolean).join("，");
-  else if (it.cat === "totp" && it.recoveryTotal != null) t = `${fmtNum(it.recoveryTotal)} 个恢复码，用掉 ${fmtNum(it.recoveryUsed || 0)} 个`;
+  else if (it.cat === "totp" && it.recoveryTotal) t = `验证码和 ${fmtNum(it.recoveryTotal)} 个恢复码${it.recoveryUsed ? `，用掉 ${fmtNum(it.recoveryUsed)} 个` : ""}`;
   else if (it.cat === "db") { t = it.host || it.varName; mono = !it.host && !!t; }
   else if (it.cat === "key") t = it.keyType || it.keyPath;
   if (!t) t = it.purposeShort || it.aliases.join("、") || (!it.hasValue && it.hasNote ? "只存了备注" : "");
@@ -42,6 +42,7 @@ function rowChips(it) {
   if (pendingFor(it.key).length) return `<span class="chip warn">${ic("clock")}在等批准</span>`;
   const exp = expiryInfo(it.expiresAt);
   if (exp && exp.warn) return `<span class="chip warn">${ic("alert")}${esc(exp.text)}</span>`;
+  if (lib.fresh && lib.fresh.has(it.key)) return `<span class="chip ok">刚导入</span>`;
   return "";
 }
 
@@ -199,7 +200,7 @@ function renderLibDetail(mode) {
   }
   const it = mode === "list" ? currentItem() : null;
   const draft = lib.editNote ? $("note-ta")?.value : undefined;
-  el.innerHTML = it ? detailHtml(it) : "";
+  el.innerHTML = it ? detailHtml(it) : mode === "list" ? `<div class="empty"><div><p>${lib.q.trim() ? "没搜到匹配的凭据，换个词或清空搜索再看详情。" : "在左边选一条凭据看详情。"}</p></div></div>` : "";
   if (draft !== undefined && $("note-ta")) $("note-ta").value = draft;
 }
 

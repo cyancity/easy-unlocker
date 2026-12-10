@@ -43,7 +43,12 @@
 .secret.plain .mask { position: static; font-family: var(--sans); letter-spacing: 0; }
 .f-row.revealed .secret .mask { transform: translateY(-100%); opacity: 0; }
 .f-row.revealed .secret .real { transform: translateY(0); opacity: 1; }
-.hold.holding { background: var(--accent-quiet); color: var(--accent-text); }
+.hold.holding, .hold.holding:hover:not(:disabled) { background: var(--accent-quiet); color: var(--accent-text); }
+.secret.codes { height: auto; min-height: 24px; }
+.secret.codes .real { position: static; display: none; grid-template-columns: repeat(auto-fill, minmax(min(100%, 28ch), 1fr)); gap: 0 24px; line-height: 1.7; }
+.secret.codes .real > span { white-space: normal; overflow-wrap: anywhere; }
+.f-row.revealed .secret.codes .mask { display: none; }
+.f-row.revealed .secret.codes .real { display: grid; }
 
 .note-box { padding: 2px 0 0; }
 .note-text { font-size: var(--fs-read); line-height: 1.6; margin: 0; overflow-wrap: anywhere; }

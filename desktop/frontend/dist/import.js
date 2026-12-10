@@ -24,9 +24,13 @@ async function loadLocations() {
   imp.locErr = "";
   try {
     const r = (await B.importLocations()) || {};
-    imp.locs = (Array.isArray(r.locations) ? r.locations : []).map((l) => ({
-      path: String(l.path || ""), desc: String(l.desc || ""), error: String(l.error || ""), checked: l.checked !== false && !l.error,
-    }));
+    imp.locs = (Array.isArray(r.locations) ? r.locations : []).map((l) => {
+      const badFiles = (Array.isArray(l.bad_files) ? l.bad_files : []).map(String).filter(Boolean);
+      return {
+        path: String(l.path || ""), desc: String(l.desc || ""), error: String(l.error || ""), files: +l.files || 0,
+        badFiles, skipped: [], checked: l.checked !== false && (!l.error || badFiles.length > 0),
+      };
+    });
     imp.repos = r.repos || null;
   } catch (e) {
     imp.locs = [];
@@ -52,10 +56,14 @@ function step1Html() {
   let h = `<h2>从哪里收集？</h2><p class="lead">下面是在这台电脑上找到的位置，勾掉不想扫的。</p>`;
   imp.locs.forEach((l, i) => {
     const bad = !!l.error;
+    const skipped = l.skipped.length ? `<div class="d">已跳过 ${l.skipped.length > 1 ? `${fmtNum(l.skipped.length)} 个读不了的文件` : `<span class="selectable">${esc(l.skipped[0])}</span>`}，其余文件照常扫。</div>` : "";
+    const skipBtn = l.badFiles.length
+      ? `<button type="button" class="btn btn-sm btn-ghost" data-skipfile="${i}">${l.badFiles.length > 1 ? `跳过这 ${fmtNum(l.badFiles.length)} 个文件` : "跳过这个文件"}</button>`
+      : `<button type="button" class="btn btn-sm btn-ghost" data-skip="${i}">这个位置不扫了${l.files ? `（${fmtNum(l.files)} 个文件）` : ""}</button>`;
     h += `<div class="loc${bad ? " err" : ""}"><input type="checkbox" id="loc${i}" data-loc="${i}"${l.checked ? " checked" : ""}${bad ? ` aria-invalid="true" aria-describedby="loc-err${i}"` : ""}>
-      <label for="loc${i}"><div class="p" title="${esc(l.path)}">${esc(l.path)}</div>${l.desc ? `<div class="d">${esc(l.desc)}</div>` : ""}
+      <label for="loc${i}"><div class="p" title="${esc(l.path)}">${esc(l.path)}</div>${l.desc ? `<div class="d">${esc(l.desc)}</div>` : ""}${skipped}
       ${bad ? `<div class="errline" id="loc-err${i}">${ic("alert")}<span>${esc(l.error)}</span></div>` : ""}</label>
-      ${bad ? `<button type="button" class="btn btn-sm btn-ghost" data-skip="${i}">跳过这个位置</button>` : ic("folder")}</div>`;
+      ${bad ? skipBtn : ic("folder")}</div>`;
   });
   if (B.has("importPickFolder")) h += `<button type="button" class="btn btn-text" data-act="addfolder">${ic("plus")}添加文件夹</button>`;
   const r = imp.repos;
@@ -86,6 +94,7 @@ function step2Html() {
 }
 
 const catLabel = (k) => (k === "none" ? "不是凭据，不收" : catOf(k).name);
+const segLabel = (k) => catLabel(k).replace(/(与|，)/g, "$1<wbr>");
 const unsureList = () => (imp.review && Array.isArray(imp.review.unsure) ? imp.review.unsure : []);
 const sortedList = () => (imp.review && Array.isArray(imp.review.sorted) ? imp.review.sorted : []);
 const configInfo = () => (imp.review && imp.review.config) || { count: 0, rows: [] };
@@ -96,6 +105,13 @@ function importN() {
   let n = sortedTotal();
   unsureList().forEach((u) => { const c = choiceOf(u); if (c && c !== "none") n++; });
   return n + Object.keys(imp.take).length;
+}
+
+// 标题用后端总数；没展开时按钮写总数减已显示，展开后后端没给全的写明去向。
+function moreHtml(open, rest, key, unit, fate) {
+  if (rest <= 0) return "";
+  if (!open) return `<button type="button" class="more-row" data-more="${esc(key)}">展开其余 ${fmtNum(rest)} ${unit}</button>`;
+  return `<div class="ok-row"><div class="grow"><div class="why">另外 ${fmtNum(rest)} ${unit}没逐条列出，${fate}。</div></div></div>`;
 }
 
 function step3Html() {
@@ -118,32 +134,34 @@ function step3Html() {
       const opts = allowed.length ? allowed : ["api", "token", "none"];
       h += `<div class="q-row${c === "none" ? " off" : ""}"><div class="vn selectable">${esc(u.var)}</div><div class="where">${esc(u.where)}</div><div class="guess">${lead}</div>
         <div class="seg" role="radiogroup" id="seg-q${i}" aria-label="${esc(u.var)} 放进哪一类">${opts.map((o) =>
-          `<button type="button" role="radio" aria-checked="${c === o}" data-decide="${esc(u.var)}" data-to="${esc(o)}">${catLabel(o)}</button>`).join("")}</div></div>`;
+          `<button type="button" role="radio" aria-checked="${c === o}" data-decide="${esc(u.var)}" data-to="${esc(o)}">${segLabel(o)}</button>`).join("")}</div></div>`;
     });
   } else if (imp.tab === "sorted") {
     sortedList().forEach((g) => {
       const rows = Array.isArray(g.rows) ? g.rows : [];
       const open = imp.expanded[g.cat];
-      h += `<div class="cat-group"><div class="cat-group-head">${catTile(g.cat)}${catOf(g.cat).name}<span class="muted">${fmtNum(g.count)} 条</span></div>`;
-      (open ? rows : rows.slice(0, 3)).forEach((r) => {
+      const total = Math.max(+g.count || 0, rows.length), shown = open ? rows.length : Math.min(3, rows.length);
+      h += `<div class="cat-group"><div class="cat-group-head">${catTile(g.cat)}${catOf(g.cat).name}<span class="muted">${fmtNum(total)} 条</span></div>`;
+      rows.slice(0, shown).forEach((r) => {
         const ev = imp.ev[r.var];
         h += `<div class="ok-row"><div class="grow"><div class="vn selectable">${esc(r.var)}</div><div class="why">${esc(r.purpose)}</div></div>
           <button type="button" class="btn btn-sm btn-text" data-ev="${esc(r.var)}" aria-expanded="${!!ev}">${ev ? "收起依据" : "看依据"}</button></div>`;
         if (ev) h += `<div class="ev"><div>${esc(r.evidence || "没有记下代码位置")}</div>${r.projects > 1 ? `<div>另有 ${fmtNum(r.projects - 1)} 个项目也在用</div>` : ""}</div>`;
       });
-      if (!open && rows.length > 3) h += `<button type="button" class="more-row" data-more="${esc(g.cat)}">展开其余 ${fmtNum(rows.length - 3)} 条</button>`;
+      h += moreHtml(open, total - shown, g.cat, "条", "存入时一起收");
       h += "</div>";
     });
   } else {
     const rows = Array.isArray(cfg.rows) ? cfg.rows : [];
     const open = imp.expanded.__config;
-    h += `<div class="cat-group"><div class="cat-group-head">${ic("settings")}这些是普通配置，留在 .env<span class="muted">${fmtNum(cfg.count)} 个</span></div>`;
-    (open ? rows : rows.slice(0, 6)).forEach((r) => {
+    const total = Math.max(+cfg.count || 0, rows.length), shown = open ? rows.length : Math.min(6, rows.length);
+    h += `<div class="cat-group"><div class="cat-group-head">${ic("settings")}这些是普通配置，留在 .env<span class="muted">${fmtNum(total)} 个</span></div>`;
+    rows.slice(0, shown).forEach((r) => {
       const taken = r.var in imp.take;
       h += `<div class="ok-row"><div class="grow"><div class="vn selectable">${esc(r.var)}</div><div class="why">${esc(r.why)}</div></div>
         <button type="button" class="btn btn-sm btn-text" data-take="${esc(r.var)}" aria-pressed="${taken}">${taken ? "已改成要收" : "这条要收"}</button></div>`;
     });
-    if (!open && rows.length > 6) h += `<button type="button" class="more-row" data-more="__config">展开其余 ${fmtNum(rows.length - 6)} 个</button>`;
+    h += moreHtml(open, total - shown, "__config", "个", "都留在 .env 不收");
     h += "</div>";
   }
   return h;
@@ -186,7 +204,7 @@ function footHtml() {
       <button type="button" class="btn btn-primary" data-act="store"${n ? "" : " disabled"}>${ic("lock")}加密存入 <span id="imp-n">${fmtNum(n)}</span> 条</button>`;
   }
   if (step === 4) return `<span class="grow">正在加密，别关窗口。</span>`;
-  return `<span class="grow">想清掉 .env 里的明文？先跑几天，确认脚本都能取到，再自己动手清。</span><button type="button" class="btn btn-primary" data-act="tolib">${ic("vault")}去凭据库看看</button>`;
+  return `<span class="grow">原 .env 先保留一周，确认脚本都能从库里取到，再自己打开原文件删掉这些行。</span><button type="button" class="btn btn-primary" data-act="tolib">${ic("vault")}去凭据库看看</button>`;
 }
 
 function renderImport() {
@@ -214,11 +232,13 @@ function enterImport() {
 
 async function startScan() {
   const seq = ++scanSeq;
-  const paths = imp.locs.filter((l) => l.checked).map((l) => l.path);
+  const chosen = imp.locs.filter((l) => l.checked);
+  const paths = chosen.map((l) => l.path);
+  const skipFiles = chosen.flatMap((l) => l.skipped);
   imp.step = 2; imp.stage = 0; imp.stats = {}; imp.scanning = true;
   renderImport();
   try {
-    const review = (await B.importScan(paths)) || {};
+    const review = (await B.importScan(paths, skipFiles)) || {};
     if (seq !== scanSeq) return;
     imp.review = review;
     imp.stats = Object.assign({}, imp.stats, review.stats || {});
@@ -248,6 +268,7 @@ async function store() {
   renderImport();
   try {
     imp.result = (await B.importCommit(decisions)) || {};
+    if (Array.isArray(imp.result.keys)) lib.fresh = new Set(imp.result.keys.map(String));
     imp.step = 5;
     state.importPending = await B.importPendingCount();
     loadItems();
@@ -283,6 +304,7 @@ function bindImport() {
     if (d.more) { imp.expanded[d.more] = true; renderImport(); return; }
     if (d.take) { const before = importN(); if (d.take in imp.take) delete imp.take[d.take]; else imp.take[d.take] = true; renderImport(); if (importN() !== before) bumpCount(); return; }
     if (d.skip) { imp.locs.splice(+d.skip, 1); renderImport(); return; }
+    if (d.skipfile) { const l = imp.locs[+d.skipfile]; l.skipped = l.skipped.concat(l.badFiles); l.badFiles = []; l.error = ""; l.checked = true; renderImport(); return; }
     const a = d.act;
     if (a === "scan") startScan();
     else if (a === "cancelscan") { scanSeq++; imp.scanning = false; B.importCancel().catch(() => {}); imp.step = 1; renderImport(); }
@@ -292,9 +314,10 @@ function bindImport() {
     else if (a === "addfolder") {
       try {
         const f = await B.importPickFolder();
-        if (f && f.path) { imp.locs.push({ path: String(f.path), desc: String(f.desc || ""), error: "", checked: true }); renderImport(); }
+        if (f && f.path) { imp.locs.push({ path: String(f.path), desc: String(f.desc || ""), error: "", files: 0, badFiles: [], skipped: [], checked: true }); renderImport(); }
       } catch (err) { toast(errText(err), true); }
     } else if (a === "payload") openPayload();
+    else if (a === "payload-example") openPayload(true);
     else if (a === "ledger") { imp.ledgerOpen = !imp.ledgerOpen; renderImport(); }
   });
   B.on("import:progress", onScanProgress);

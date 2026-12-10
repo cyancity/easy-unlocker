@@ -21,7 +21,8 @@ function ledgerRows(step) {
       t: step >= 3 ? `发给模型 ${fmtNum(sent)} 段代码，已打码` : step === 2 ? `正在发给模型，已发 ${fmtNum(sent)} 段` : "会发给模型：变量名和用到它的代码行",
       d: "只发这些。代码行里像密钥的字符串先打码，值本身从不发出。",
       w: "第 2 步",
-      btn: B.has("importPayload") && step >= 2 && sent > 0 ? `看原文，${fmtNum(sent)} 段` : "",
+      btn: B.has("importPayload") && step >= 2 && sent > 0 ? `看原文，${fmtNum(sent)} 段` : B.has("importScan") && step <= 1 ? "看一段示例" : "",
+      act: step <= 1 ? "payload-example" : "payload",
     },
     {
       st: done ? "ok" : "todo",
@@ -38,7 +39,7 @@ function ledgerRows(step) {
     {
       st: "keep",
       t: "原 .env 文件只读，不改不删",
-      d: done ? ".env 里的明文原样保留，没有清空。先跑几天，确认脚本都能取到，再由你决定要不要清。" : "导入后 .env 里的明文原样保留，不会自动清空，也不会改写原文件。",
+      d: done ? ".env 里的明文原样保留，没有清空。先保留一周，确认脚本都能从库里取到，再自己打开原 .env 删掉这些行。" : "导入后 .env 里的明文原样保留，不会自动清空，也不会改写原文件。",
       w: "全程",
     },
   ];
@@ -55,7 +56,7 @@ function ledgerHtml(step) {
   ledgerRows(step).forEach((r) => {
     h += `<li class="lgr ${r.st}"><span class="node ${r.st}" aria-hidden="true">${node[r.st]}</span><div class="grow">
       <div class="tt">${r.t}<span class="sr">，${stateText[r.st]}</span></div><div class="dd">${r.d}</div><div class="when">${r.w}</div>
-      ${r.btn ? `<button type="button" class="btn btn-sm btn-ghost" data-act="payload">${ic("code")}${r.btn}</button>` : ""}</div></li>`;
+      ${r.btn ? `<button type="button" class="btn btn-sm btn-ghost" data-act="${r.act}">${ic("code")}${r.btn}</button>` : ""}</div></li>`;
   });
   return h + "</ol></div></aside>";
 }
@@ -66,14 +67,27 @@ function payloadLine(line) {
   return `<div>${line.map((s) => (s && s.masked ? `<span class="m">${esc(s.t)}</span>` : esc(s && s.t))).join("")}</div>`;
 }
 
-async function openPayload() {
-  let data;
-  try { data = await B.importPayload(); } catch (e) { toast(errText(e), true); return; }
+// 扫描前给看的固定示例：不是用户的代码，只演示发出去的样子。
+const PAYLOAD_EXAMPLE = {
+  total: 1,
+  sample: { var: "WEBHOOK_SECRET", blocks: [
+    { where: "示例项目/push.ts 第 12 到 13 行", lines: ["const body = JSON.stringify(msg)", "const sig = hmac(process.env.WEBHOOK_SECRET, body)"] },
+    { where: "示例项目/.env.example 第 3 行", lines: [[{ t: "WEBHOOK_SECRET=" }, { t: "••••••••（已打码）", masked: true }]] },
+  ] },
+  reply: { purpose: "给推送请求签名", category: "token" },
+};
+
+async function openPayload(example) {
+  let data = PAYLOAD_EXAMPLE;
+  if (!example) {
+    try { data = await B.importPayload(); } catch (e) { toast(errText(e), true); return; }
+  }
   const d = data || {};
   const sample = d.sample || {};
   const blocks = Array.isArray(sample.blocks) ? sample.blocks : [];
   const reply = d.reply || {};
-  let body = `<p>一共 ${fmtNum(d.total)} 段，这里是其中 1 段，和发出去的一字不差。像密钥的字符串标黄，是打码后的样子。</p>`;
+  let body = example ? "<p>这是示例，不是你的代码。扫描时每个变量发给模型的就是这个样子：变量名加上用到它的几行代码，像密钥的字符串先打码（标黄），值本身不发。</p>"
+    : `<p>一共 ${fmtNum(d.total)} 段，这里是其中 1 段，和发出去的一字不差。像密钥的字符串标黄，是打码后的样子。</p>`;
   body += `<div class="payload"><div class="c">变量名</div><div>${esc(sample.var)}</div>`;
   blocks.forEach((b) => {
     body += `<div class="c">出现在 ${esc(b.where)}</div>` + (Array.isArray(b.lines) ? b.lines.map(payloadLine).join("") : "");
@@ -84,7 +98,7 @@ async function openPayload() {
     body += `<p style="margin-top:14px">模型回来的是：${reply.purpose ? `用途“${esc(reply.purpose)}”` : ""}${reply.purpose && catName ? "，" : ""}${catName ? `分类“${catName}”` : ""}。</p>`;
   }
   $("layer").innerHTML = `<div class="scrim drawer-scrim" id="scrim"><div class="sheet glass thick float" role="dialog" aria-modal="true" aria-labelledby="pl-t">
-    <div class="sheet-head"><h2 id="pl-t">发给模型的原文</h2><button type="button" class="icon-btn" data-act="closelayer" aria-label="关闭">${ic("x")}</button></div>
+    <div class="sheet-head"><h2 id="pl-t">${example ? "发给模型的样子（示例）" : "发给模型的原文"}</h2><button type="button" class="icon-btn" data-act="closelayer" aria-label="关闭">${ic("x")}</button></div>
     <div class="sheet-body">${body}</div></div></div>`;
   const sc = $("scrim");
   requestAnimationFrame(() => sc.classList.add("open"));
@@ -93,7 +107,7 @@ async function openPayload() {
 
 function closeLayer() {
   $("layer").innerHTML = "";
-  const b = document.querySelector('[data-act="payload"]');
+  const b = document.querySelector('[data-act^="payload"]');
   if (b) b.focus();
 }
 

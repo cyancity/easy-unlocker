@@ -129,7 +129,7 @@ const B = {
   },
   importLocations: () => capCall("importLocations"),
   importPickFolder: () => capCall("importPickFolder"),
-  importScan: (paths) => capCall("importScan", paths),
+  importScan: (paths, skipFiles) => capCall("importScan", paths, skipFiles || []),
   importCancel: () => (has("importCancel") ? capCall("importCancel") : Promise.resolve()),
   importPayload: () => capCall("importPayload"),
   importCommit: (decisions) => capCall("importCommit", decisions),

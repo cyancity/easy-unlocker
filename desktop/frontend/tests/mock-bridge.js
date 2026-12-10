@@ -1,7 +1,7 @@
 // 测试和验收截图用的模拟 Wails 后端。只在 Playwright 里通过 addInitScript 注入，不进 dist/。
 // 数据全部是演示用的假数据，值都是 demo 字样，不是任何真实密钥。
 // 用 window.__EU_MOCK = { fixture, caps } 选场景：
-//   fixture: default | empty | huge | worst | loading | offline | locked | unpaired | locerr
+//   fixture: default | empty | huge | worst | loading | offline | locked | unpaired | locerr | multipending
 //   caps: all（含待合并的 2A/2B 新方法）| legacy（只有现有方法）
 (function () {
   "use strict";
@@ -43,7 +43,7 @@
     { name: "cloudflare", title: "Cloudflare 控制台", category: "login", site: "dash.cloudflare.com", username: "cyancity", purpose: "管域名和网关 Worker。", purpose_source: "auto" },
     { name: "apple-dev", title: "Apple 开发者", category: "login", site: "developer.apple.com", username: "cyancity", purpose: "iOS 版签名和上架。", purpose_source: "auto" },
     { name: "router", title: "家里路由器", category: "login", site: "192.168.1.1", username: "admin", purpose: "", aliases: ["路由器"] },
-    { name: "github-2fa", title: "GitHub 两步验证", category: "totp", recovery_total: 8, recovery_used: 2, purpose: "登录 GitHub 主账号时的验证码，另存了 8 个备用恢复码。", purpose_source: "auto" },
+    { name: "github-2fa", title: "GitHub 两步验证", category: "totp", recovery_total: 8, recovery_used: 2, username: "demo-user", site: "github.com", purpose: "登录 GitHub 主账号时的验证码，另存了 8 个备用恢复码。", purpose_source: "auto" },
     { name: "cloudflare-2fa", title: "Cloudflare 两步验证", category: "totp", recovery_total: 4, recovery_used: 0, purpose: "登录 Cloudflare 控制台的验证码。", purpose_source: "auto" },
     { name: "google-recovery", title: "Google 恢复码", category: "totp", recovery_total: 6, recovery_used: 1, purpose: "手机丢了时登录 Google 用，每个只能用一次。", purpose_source: "auto" },
   ].map((x) => Object.assign({ aliases: [], has_value: true, has_note: false }, x));
@@ -80,6 +80,12 @@
     request_id: "r1", item: "BRIDGE_WEBHOOK_SECRET", requester: "小号机", purpose: "小号微信桥接要用它签推送",
     mode: "", delivery: "ephemeral", ttl: 300, expires_at: new Date(now + 240e3).toISOString(), items: [],
   }];
+  if (fx === "multipending") {
+    pending.push(
+      { request_id: "r2", item: "OPENAI_API_KEY", requester: "主力机终端", purpose: "跑一次翻译脚本", mode: "", delivery: "ephemeral", ttl: 300, expires_at: new Date(now + 90e3).toISOString(), items: [] },
+      { request_id: "r3", item: "HF_TOKEN", requester: "小号机", purpose: "下载模型", mode: "", delivery: "ephemeral", ttl: 300, expires_at: new Date(now + 280e3).toISOString(), items: [] },
+    );
+  }
   const itemMeta = (x) => JSON.parse(JSON.stringify(x));
   const find = (name) => ITEMS.find((x) => x.name === name);
 
@@ -110,8 +116,8 @@
     ]),
     RevokeDevice: () => Promise.resolve(),
     RenameDevice: () => Promise.resolve(),
-    Pending: () => (fx === "offline" ? Promise.reject(new Error("网关不可达")) : Promise.resolve(pending)),
-    Approve: () => Promise.resolve(),
+    Pending: () => (fx === "offline" ? Promise.reject(new Error("网关不可达")) : Promise.resolve(pending.slice())),
+    Approve: (rid) => { const i = pending.findIndex((r) => r.request_id === rid); if (i >= 0) pending.splice(i, 1); log.push(["approve", rid]); return Promise.resolve(); },
     Deny: () => Promise.resolve(),
     StartQRPair: () => Promise.resolve("data:image/svg+xml;utf8," + encodeURIComponent(qrSvg())),
     PollQRPair: () => { polls++; if (polls >= 2) { paired = true; vaultState = "locked"; return Promise.resolve("paired"); } return Promise.resolve("waiting"); },
@@ -142,7 +148,14 @@
 
   const next = {
     ItemDetail: (name) => Promise.resolve(itemMeta(find(name) || {})),
-    RevealItem: (name, field) => { log.push(["reveal", name, field]); return Promise.resolve(field === "note" ? "演示备注，不是真实内容" : "demo-not-a-real-key-" + ((find(name) || {}).tail || "0000")); },
+    RevealItem: (name, field) => {
+      log.push(["reveal", name, field]);
+      if (field === "recovery") {
+        const it = find(name) || {};
+        return Promise.resolve(Array.from({ length: it.recovery_total || 0 }, (_, i) => ({ code: `demo-rc-${String(i + 1).padStart(2, "0")}00-0000`, used: i < (it.recovery_used || 0) })));
+      }
+      return Promise.resolve(field === "note" ? "演示备注，不是真实内容" : "demo-not-a-real-key-" + ((find(name) || {}).tail || "0000"));
+    },
     ClearClipboard: () => { log.push(["clipboard-clear"]); return Promise.resolve(); },
     SetItemPurpose: (name, text) => { const it = find(name); if (it) { it.purpose = text; it.purpose_source = "user"; } return Promise.resolve(); },
     ImportEnvPendingCount: () => Promise.resolve(fx === "empty" ? 0 : 86),
@@ -152,14 +165,15 @@
       return {
         locations: [
           { path: "C:\\Users\\demo\\workspace\\.env", desc: "主力机共用的环境文件，48 个变量", checked: true },
-          { path: "D:\\code 下各项目的 .env", desc: "23 个文件", checked: true, error: fx === "locerr" ? "其中 D:\\code\\sellerpen\\.env 读不了：这个文件只允许管理员读。可以跳过它，或者用管理员身份重新打开 Easy Unlocker 再扫。" : "" },
+          { path: "D:\\code 下各项目的 .env", desc: "23 个文件", files: 23, bad_files: fx === "locerr" ? ["D:\\code\\sellerpen\\.env"] : [], checked: true, error: fx === "locerr" ? "其中 D:\\code\\sellerpen\\.env 读不了：这个文件只允许管理员读。可以跳过它，或者用管理员身份重新打开 Easy Unlocker 再扫。" : "" },
           { path: "C:\\Users\\demo\\.ssh", desc: "6 个公私钥文件", checked: true },
         ],
         repos: { count: 31, roots: ["D:\\code", "C:\\Users\\demo\\workspace"] },
       };
     },
     ImportEnvPickFolder: () => Promise.resolve({ path: "E:\\projects", desc: "新加的文件夹" }),
-    ImportEnvScan: async () => {
+    ImportEnvScan: async (paths, skip) => {
+      log.push(["scan", paths, skip]);
       scanCancelled = false;
       const steps = [
         { stage: "files", env_files: 24, key_files: 6 },
@@ -182,7 +196,7 @@
       ] },
       reply: { purpose: "小号微信桥接给面板推送时签名", category: "token" },
     }),
-    ImportEnvCommit: async (decisions) => { log.push(["commit", Object.keys(decisions).length]); await wait(cfg.commitMs || 600); return { read: 91, stored: 91, added: 86, duplicate: 5, by_cat: { api: 23, token: 21, db: 9, key: 6, login: 4, totp: 2 } }; },
+    ImportEnvCommit: async (decisions) => { log.push(["commit", Object.keys(decisions).length]); await wait(cfg.commitMs || 600); return { read: 91, stored: 91, added: 86, duplicate: 5, keys: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"], by_cat: { api: 23, token: 21, db: 9, key: 6, login: 4, totp: 2 } }; },
     RestoreSources: async () => {
       await wait(cfg.findMs || 500);
       return [

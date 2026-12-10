@@ -16,9 +16,7 @@ function secretRow(it, label, field, opts) {
   const o = opts || {};
   const mask = o.mask || (MASK + (it.tail ? " " + it.tail : ""));
   let acts = "";
-  if (!o.noReveal && B.has("reveal")) {
-    acts += `<button type="button" class="btn btn-sm btn-ghost hold" data-hold="${field}" aria-label="按住显示${label}">${ic("eye")}<span>按住显示</span></button>`;
-  }
+  if (!o.noReveal && B.has("reveal")) acts += holdBtn(field, label);
   acts += copyMainBtn(label, field);
   return `<div class="f-row key-row"><span class="f-label">${label}</span><span class="val"><span class="secret${o.plain ? " plain" : ""}"><span class="mask">${esc(mask)}</span><span class="real"></span></span>${o.note ? `<span class="hint-line">${o.note}</span>` : ""}</span><span class="f-acts">${acts}</span></div>`;
 }
@@ -30,8 +28,26 @@ function textRow(label, value, mono, copy) {
 
 function noteRow(it) {
   if (!it.hasNote) return "";
-  const reveal = B.has("reveal") ? `<button type="button" class="btn btn-sm btn-ghost hold" data-hold="note" aria-label="按住显示备注">${ic("eye")}<span>按住显示</span></button>` : "";
+  const reveal = B.has("reveal") ? holdBtn("note", "备注") : "";
   return `<div class="f-row"><span class="f-label">备注</span><span class="val"><span class="secret plain"><span class="mask">已存一段备注</span><span class="real"></span></span></span><span class="f-acts">${reveal}<button type="button" class="icon-btn" data-copy-secret="note" aria-label="复制备注" title="复制备注">${ic("copy")}</button></span></div>`;
+}
+
+const holdBtn = (field, label) => `<button type="button" class="btn btn-sm btn-ghost hold" data-hold="${field}" aria-label="按住显示${label}">${ic("eye")}<span>按住显示</span></button>`;
+
+function recoverySummary(it) {
+  const used = it.recoveryUsed || 0;
+  return `${fmtNum(it.recoveryTotal)} 个${used ? `，用掉 ${fmtNum(used)} 个` : ""}`;
+}
+
+function recoveryRow(it) {
+  const can = B.has("reveal");
+  return `<div class="f-row codes-row"><span class="f-label">恢复码</span><span class="val"><span class="secret plain codes"><span class="mask">${esc(recoverySummary(it))}</span><span class="real"></span></span>${can ? "" : '<span class="hint-line">恢复码在手机上看</span>'}</span><span class="f-acts">${can ? holdBtn("recovery", "恢复码") : ""}</span></div>`;
+}
+
+function revealText(field, v) {
+  if (field !== "recovery") return String(v ?? "");
+  const list = Array.isArray(v) ? v : String(v ?? "").split("\n");
+  return list.map((c) => (c && typeof c === "object" ? `${str(c.code)}${c.used ? "（已用）" : ""}` : String(c ?? "").trim())).filter(Boolean).join("\n");
 }
 
 function fieldsHtml(it) {
@@ -39,13 +55,13 @@ function fieldsHtml(it) {
   let h = "";
   if (it.hasValue) {
     if (it.cat === "key") h += secretRow(it, c.secret, "secret", { noReveal: true, plain: true, mask: "私钥不在屏幕上显示", note: "复制后 30 秒自动清空剪贴板" });
-    else h += secretRow(it, c.secret, "secret");
+    else h += secretRow(it, c.secret, "secret", it.cat === "totp" ? { mask: "••• •••" } : null);
   } else if (it.hasNote) {
     h += secretRow(it, "备注", "note", { plain: true, mask: "已存一段备注" });
   }
   if (it.hasValue) h += noteRow(it);
   if (it.cat === "login") h += textRow("用户名", it.username, false, true) + textRow("网站", it.site);
-  if (it.cat === "totp" && it.recoveryTotal != null) h += textRow("恢复码", `${fmtNum(it.recoveryTotal)} 个，用掉 ${fmtNum(it.recoveryUsed || 0)} 个`);
+  if (it.cat === "totp") h += textRow("对应账号", [it.username, it.site].filter(Boolean).join("，")) + (it.recoveryTotal ? recoveryRow(it) : "");
   if (it.cat === "api" || it.cat === "token") h += textRow("变量名", it.varName, true, true);
   if (it.cat === "token") {
     h += textRow("能做什么", it.scope);
@@ -75,7 +91,7 @@ function purposeHtml(it) {
 function usageHtml(it) {
   if (!it.usages.length) return "";
   return `<div class="section"><h3>谁在用它</h3><div class="fields">${it.usages.map((u) => {
-    const path = u.path + (u.line ? ` 第 ${fmtNum(u.line)} 行` : "");
+    const path = u.path + (u.line ? ` 第 ${u.line} 行` : "");
     return `<div class="usage"><span class="proj" title="${esc(u.project)}">${esc(u.project)}</span><span class="usage-path" title="${esc(path)}">${splitPath(path)}</span>${u.machine ? `<span class="chip" title="${esc(u.machine)}">${esc(u.machine)}</span>` : ""}</div>`;
   }).join("")}</div></div>`;
 }
@@ -168,7 +184,9 @@ async function holdOn(btn) {
   try {
     const v = await B.reveal(it.key, btn.dataset.hold);
     if (seq !== holdSeq || !btn.classList.contains("holding")) return;
-    row.querySelector(".real").textContent = String(v ?? "");
+    const real = row.querySelector(".real"), text = revealText(btn.dataset.hold, v);
+    if (btn.dataset.hold === "recovery") real.replaceChildren(...text.split("\n").map((t) => Object.assign(document.createElement("span"), { textContent: t })));
+    else real.textContent = text;
     row.classList.add("revealed");
   } catch (e) {
     holdOff(btn);

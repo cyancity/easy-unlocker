@@ -114,7 +114,7 @@ function renderRestore() {
   const step = rs.step;
   const [body, foot] = [rStep1, rStep2, rStep3, rStep4, rStep5, rStep6][step - 1]();
   const inApp = state.status?.paired && !gated();
-  const back = inApp && step !== 6 ? `<button type="button" class="btn btn-text" data-act="r-leave">${ic("left")}回到凭据库</button>` : "";
+  const back = inApp && step !== 6 ? `<button type="button" class="btn btn-text" data-act="r-leave" aria-label="回到凭据库">${ic("left")}<span class="lbl">回到凭据库</span></button>` : "";
   root.innerHTML = `<div class="onb"><section class="onb-card glass thick float" aria-label="换机恢复">
     <div class="onb-top"><span class="brand-mark">${ic("lock")}</span><span class="grow brand-name">Easy Unlocker</span>${back}${step <= R_TOTAL ? `<span class="onb-progress">第 ${step} 步，共 ${R_TOTAL} 步</span>` : ""}</div>
     <div class="bar" aria-hidden="true"><i style="transform:scaleX(${step / 6})"></i></div>${body}<div class="onb-foot">${foot}</div></section></div>`;

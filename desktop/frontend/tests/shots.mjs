@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { launch, openApp, nav, overflowReport, minFontReport, g5Report } from "./lib.mjs";
 
-const OUT = process.env.SHOTS_DIR || "/home/ubuntu/handoff-files/easy-unlocker-v2-impl-shots";
+const OUT = process.env.SHOTS_DIR || "/home/ubuntu/handoff-files/easy-unlocker-v2-impl-shots-r2";
 fs.mkdirSync(OUT, { recursive: true });
 
 const SIZES = [
@@ -31,6 +31,7 @@ const restoreTo = (step) => async (p) => {
   await p.waitForSelector(".done-mark");
 };
 
+const totp = async (p) => { await p.evaluate(() => navTo("cat:totp")); await p.click('[data-sel="github-2fa"]'); await p.waitForSelector(".codes-row"); };
 const openDetail = async (p) => { if (await p.evaluate(() => isNarrow())) { await p.click('[data-sel="OPENAI_API_KEY"]'); await p.waitForSelector(".detail-sheet [data-hold]"); } };
 
 // [文件名, 页面, mock, 准备动作]
@@ -40,7 +41,8 @@ const MAIN = [
   ["restore-pick", "restore", {}, restoreTo(3)],
 ];
 const EXTRA = [
-  ["library-totp", "library", {}, async (p) => { await p.click('.nav-item[data-nav="cat:totp"]'); }],
+  ["library-totp", "library", {}, totp],
+  ["library-totp-codes", "library", {}, async (p) => { await totp(p); await p.locator("[data-hold=recovery]").hover(); await p.mouse.down(); await p.waitForSelector(".codes-row.revealed"); }],
   ["library-key", "library", {}, async (p) => { await p.click('.nav-item[data-nav="cat:key"]'); }],
   ["library-db", "library", {}, async (p) => { await p.click('.nav-item[data-nav="cat:db"]'); }],
   ["library-holding", "library", {}, async (p) => { await openDetail(p); await p.locator("[data-hold=secret]").first().hover(); await p.mouse.down(); await p.waitForSelector(".revealed"); }],
@@ -55,6 +57,8 @@ const EXTRA = [
   ["library-legacy-backend", "library", { caps: "legacy" }, null],
   ["import-1-locations", "import", {}, async (p) => { await p.waitForSelector("[data-act=scan]"); }],
   ["import-1-error", "import", { fixture: "locerr" }, async (p) => { await p.waitForSelector(".loc.err"); }],
+  ["import-1-error-skipped", "import", { fixture: "locerr" }, async (p) => { await p.waitForSelector(".loc.err"); await p.click("[data-skipfile]"); }],
+  ["import-1-example", "import", {}, async (p) => { await p.waitForSelector("[data-act=payload-example]"); await p.click("[data-act=payload-example]"); await p.waitForSelector(".payload"); }],
   ["import-1-empty", "import", { fixture: "empty" }, async (p) => { await p.waitForSelector(".empty"); }],
   ["import-2-scanning", "import", { holdScan: true, scanStepMs: 200 }, async (p) => { await p.waitForSelector("[data-act=scan]"); await p.click("[data-act=scan]"); await p.waitForTimeout(1600); }],
   ["import-3-sorted", "import", {}, async (p) => { await scan(p); await p.click('[data-imptab="sorted"]'); await p.click("[data-ev]"); }],
@@ -70,6 +74,8 @@ const EXTRA = [
   ["restore-6-done", "restore", {}, restoreTo(6)],
   ["lock", null, { fixture: "locked" }, null],
   ["approve", "approve", {}, async (p) => { await p.waitForSelector(".req-card"); }],
+  ["approve-multi", "approve", { fixture: "multipending" }, async (p) => { await p.waitForFunction(() => document.querySelectorAll(".req-card").length === 3); }],
+  ["library-fresh", "import", {}, async (p) => { await scan(p); await p.click("[data-act=store]"); await p.waitForSelector(".done-mark"); await p.click("[data-act=tolib]"); await p.waitForSelector(".chip.ok"); }],
 ];
 
 const browser = await launch();
@@ -95,8 +101,8 @@ for (const [name, key, mock, prep] of MAIN) {
 }
 for (const [name, key, mock, prep] of EXTRA) {
   await shoot(name, key, mock, prep, 1440, 900, "light");
-  if (["library-empty", "import-5-done", "restore-6-done", "lock", "library-worst"].includes(name)) await shoot(name, key, mock, prep, 1440, 900, "dark");
-  if (["library-holding", "library-detail", "library-empty", "import-1-locations", "restore-4-unlock", "import-5-done", "restore-2-qr", "restore-6-done", "library-worst"].includes(name)) await shoot(name, key, mock, prep, 390, 844, "light");
+  if (["library-empty", "import-5-done", "restore-6-done", "lock", "library-worst", "approve-multi", "library-totp-codes"].includes(name)) await shoot(name, key, mock, prep, 1440, 900, "dark");
+  if (["library-holding", "library-detail", "library-empty", "import-1-locations", "restore-4-unlock", "import-5-done", "restore-2-qr", "restore-6-done", "library-worst", "library-totp", "library-totp-codes", "import-1-error", "import-1-error-skipped", "approve-multi", "import-3-sorted"].includes(name)) await shoot(name, key, mock, prep, 390, 844, "light");
 }
 await browser.close();
 

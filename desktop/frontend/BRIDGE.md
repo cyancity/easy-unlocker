@@ -16,16 +16,16 @@
 | CAPS 键 | Go 方法 | 入参 | 返回 | 没有时前端怎么办 |
 |---|---|---|---|---|
 | itemDetail | `ItemDetail` | name | 条目元数据（同下） | 只用 `Items` 给的字段 |
-| reveal | `RevealItem` | name, field（secret 或 note） | 明文字符串 | 不显示「按住显示」 |
+| reveal | `RevealItem` | name, field（secret、note 或 recovery） | 明文字符串；recovery 返回 `[{code, used}]` 或按行分隔的字符串 | 不显示「按住显示」；恢复码行写「恢复码在手机上看」 |
 | clearClipboard | `ClearClipboard` | 无 | 无 | 30 秒后用 Wails 运行时把剪贴板写空 |
 | setPurpose | `SetItemPurpose` | name, text | 无 | 不显示「改用途」 |
 | importPending | `ImportEnvPendingCount` | 无 | 整数 | 侧栏不挂徽标 |
-| importLocations | `ImportEnvLocations` | 无 | `{locations:[{path,desc,checked,error}], repos:{count,roots[]}}` | 导入页显示「这个版本还不能智能导入」 |
+| importLocations | `ImportEnvLocations` | 无 | `{locations:[{path,desc,checked,error,files,bad_files[]}], repos:{count,roots[]}}`；`bad_files` 是该位置里读不了的文件，有它时前端只跳过这些文件，没有时只能整个位置不扫 | 导入页显示「这个版本还不能智能导入」 |
 | importPickFolder | `ImportEnvPickFolder` | 无 | `{path,desc}` 或 null | 不显示「添加文件夹」 |
-| importScan | `ImportEnvScan` | paths[] | 核对数据（见下），扫描完成才返回 | 同 importLocations |
+| importScan | `ImportEnvScan` | paths[], skipFiles[]（用户选了跳过的文件） | 核对数据（见下），扫描完成才返回 | 同 importLocations |
 | importCancel | `ImportEnvCancel` | 无 | 无 | 只在前端停止等待 |
 | importPayload | `ImportEnvPayload` | 无 | `{total, sample:{var, blocks:[{where, lines}]}, reply:{purpose, category}}` | 账本不显示「看原文」 |
-| importCommit | `ImportEnvCommit` | `{变量名: 分类 \| "none" \| "take"}` | `{read, stored, added, duplicate, by_cat}` | 同 importLocations |
+| importCommit | `ImportEnvCommit` | `{变量名: 分类 \| "none" \| "take"}` | `{read, stored, added, duplicate, by_cat, keys[]}`；`keys` 可选，是这次新增的条目名，凭据库列表给它们挂「刚导入」 | 同 importLocations |
 | restoreSources | `RestoreSources` | 无 | `[{id, kind(device\|gateway\|file), label, updated_at, count}]` | 调 `SyncVault`，只列「同步网关上的密文副本」一份 |
 | restoreApply | `RestoreFrom` | id | 无 | 直接进入解锁 |
 | restorePickFile | `RestorePickFile` | 无 | `{label, updated_at, count}` 或 null | 不显示「导入备份文件」 |

@@ -212,6 +212,7 @@ async function renderPending(freshIds = []) {
   if (key !== lastPendingKey && !focusInside) {
     wrap.innerHTML = list.map((r) => pendingCard(r, freshIds)).join("");
     wrap.querySelectorAll(".req-card").forEach((c) => bindCard(c, list));
+    markLeadApprove(wrap);
     await fillItemSelects(wrap, list);
     tickCountdowns();
     // 焦点落在卡片本身而非批准按钮：窗口自动弹出时误按 Enter 不至于直接放密码。
@@ -220,6 +221,14 @@ async function renderPending(freshIds = []) {
     lastPendingKey = key;
   }
   tickCountdowns();
+}
+
+// 每屏一个主操作：最先到期的那张用实心主按钮，其余用浅底次按钮。
+function markLeadApprove(wrap) {
+  const btns = [...wrap.querySelectorAll(".req-card .approve-btn")];
+  const at = (b) => { const t = new Date(b.closest(".req-card").dataset.exp).getTime(); return Number.isFinite(t) ? t : Infinity; };
+  const lead = btns.reduce((a, b) => (!a || at(b) < at(a) ? b : a), null);
+  btns.forEach((b) => { b.classList.toggle("primary", b === lead); b.classList.toggle("btn-soft", b !== lead); });
 }
 
 // 1 秒滴答：只更新倒计时文字和进度条，不动 DOM 结构。
