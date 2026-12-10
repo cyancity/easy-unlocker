@@ -55,6 +55,9 @@ func (a *App) Approve(requestID, itemName, field string) error {
 	if target == nil {
 		return errors.New("请求已不在（过期或被其它设备处理）")
 	}
+	if err := validateApproveTarget(target); err != nil {
+		return err
+	}
 	var value []byte
 	if target.Item == "#items" {
 		value = a.itemListWire(v)
@@ -95,6 +98,16 @@ func (a *App) Approve(requestID, itemName, field string) error {
 		return errors.New("密封失败")
 	}
 	return client.decide(requestID, "approve", envelope)
+}
+
+func validateApproveTarget(target *pendingView) error {
+	if target == nil {
+		return errors.New("请求已不在（过期或被其它设备处理）")
+	}
+	if strings.TrimSpace(target.Item) == "#bundle" {
+		return errors.New("批量请求请在 Android 上批准")
+	}
+	return nil
 }
 
 // releaseField 决定这次放哪一栏，返回 "note" 或 "secret"。

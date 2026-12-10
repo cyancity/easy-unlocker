@@ -16,8 +16,18 @@ When the agent needs a credential, call `easyGet`. The phone approves. Plaintext
 # preferred: the child receives the value; its temporary carrier is removed on exit
 easyGet env OPENAI_API_KEY --exec 'python run.py' --for 'batch scoring job'
 
+# multi-secret project: declare vars in .easyget and run with a single batch approval
+easyGet run --for 'run test suite' -- pytest
+
 # only when a file must stay on this machine
 easyGet env my-service-token --write-to /tmp/app.env --for 'service token for local dev'
+
+# local memory lease management (when configured or requested via --lease)
+easyGet lease ls
+easyGet lease revoke --all
+
+# push-join a new machine from the phone's join link (no copying 8-char codes)
+easyGet join https://broker.example.com/j/<join_id>
 ```
 
 `--write-to` and `--exec` are mutually exclusive — exactly one is required. On success `easyGet` prints only `已完成` (with `--exec` you see the child's own output).
@@ -45,6 +55,7 @@ Windows binaries from `v2026.09.16` and earlier do not support native config or 
 
 | Situation | Use |
 |---|---|
+| Program needs several secrets for a project | declare `.easyget` (`ENV_VAR = vault-item[:field]`) and use `easyGet run --for '...' -- <cmd>` (one batch approval) |
 | Program reads the secret from env | `--exec`; rename with `--env-name NAME` |
 | Program insists on a file path (oci `key_file`, `ssh -i`) | `--exec`, use `$EASYGET_SECRET_FD` inside the command |
 | A file must stay on disk (e.g. `.env` another process reads) | `--write-to`, and accept that it persists |

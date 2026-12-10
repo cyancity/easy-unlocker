@@ -109,6 +109,16 @@ easyGet env MY_TOKEN --field note --exec 'python run.py' --for "调接口"
 easyGet list
 easyGet list --refresh   # 向手机要最新名单，需要批准一次
 
+# 多密钥项目：在 .easyget 声明映射，一次批量审批全部注入子进程
+easyGet run --for "跑测试套件" -- pytest
+
+# 可选本机内存租约（默认仅这次；可在配置里写 lease = 2h 或传 --lease）
+easyGet lease ls
+easyGet lease revoke --all
+
+# 推送式接入新机器：无需抄 8 位配对码（Android 端核对 6 位校验码批准）
+easyGet join https://broker.example.com/j/<join_id>
+
 # SSH 登录：手机签一张几分钟有效的证书，CA 私钥不出手机
 easyGet ssh my-ssh-ca --for "登录服务器跑诊断"
 ```
@@ -138,7 +148,8 @@ Windows 上应用常驻系统托盘：有新请求时弹通知并把窗口提到
 - 两种交出方式：写文件（权限 0600），或直接注入子进程环境变量、用完即焚
 - 条目名单：Agent 先 `easyGet list` 查名字再开口，不用瞎猜着反复弹你手机
 - SSH 短时证书：手机拿库里的 CA 私钥签几分钟有效的登录证书，私钥永远不出手机
-- 新机器自助配对：10 分钟一次性配对码或扫码，不用人工搬令牌；已配设备能列表、撤销、续期、改名
+- 批量项目运行与可选本机内存租约：用 `.easyget` 声明非敏感变量映射，`easyGet run -- <命令>` 合并为一次 `#bundle` 审批；可按需开启本机内存租约（`lease = 2h` 或 `--lease`，手机端只能缩短不能延长）
+- 新机器自助配对：10 分钟一次性配对码、扫码或推送式加入链接（`easyGet join <链接>`，Android 核对 6 位校验码批准）；已配设备能列表、撤销、续期、改名
 - 桌面审批：电脑上也能批准，库以 Broker 读不懂的整库密文同步过去
 - 保险库之间互相隔离：请求只路由到你这个库的设备；换新手机自动把旧机踢下线，用审批端配对码配上的桌面端不受影响
 - 多网关：同时配几台 Broker 随时切换，点通知自动跳到发请求的那台

@@ -57,6 +57,10 @@
 | `GET /v1/vault` | approver | 本租户整库密文 → `{blob, wrap?, updated_at}`；未同步过返回 404 |
 | `POST /v1/vault` | approver | `{blob, wrap?}` → `{status:"ok",updated_at}`。opaque 密文，broker 不解码；请求体 ≤2MiB |
 | `POST /v1/pair/offer` | approver | `{session, pub, name, role?}` → `{status:"ok"}`。QR 配对的手机半拍：在**本租户**下建一个设备，把 `{device_token, role, name}` 用 `pub`（桌面 X25519 公钥）密封后挂到 session 上，5 分钟有效、取一次即焚。省略 role = `approver` |
+| `POST /v1/device/join-link` | approver | `{rotate?: bool}` → `{join_id, created_at}`。每租户同时只保留一个有效加入链接；Broker 仅持久化 `SHA-256(join_id)` |
+| `DELETE /v1/device/join-link` | approver | → `{ok:true}`，立即作废当前加入链接 |
+| `GET /v1/device/join-requests` | approver | 本租户待处理的设备加入申请列表 `[{id, session, pub, name, remote_ip, received_at, expires_at}]` |
+| `POST /v1/device/join-requests/{id}` | approver | `{decision: "approve"\|"deny", pub?}` → `{ok:true}`。批准时 `pub` 必须与申请记录里的公钥一致（防止中间人替换），Broker 签发 `requester` 令牌并用 `pub` 密封挂到 `session` 上（5 分钟 TTL、取一次即焚） |
 
 ### 设备配对（无凭据入口）
 
@@ -64,6 +68,8 @@
 |---|---|---|
 | `POST /v1/pair/claim` | — | `{code, name}` → `{device_token, name, role, expires_at}`。response `role` 即配对码里烧录的角色 |
 | `GET /v1/pair/offer/{session}` | — | → `{envelope}`（v2 boxpayload 密封的 grant JSON）；无 offer/已过期返回 404。**响应只有密文**——拍到 QR 也拿不到令牌 |
+| `POST /v1/pair/join` | — | `{join_id, session, pub, name}` → `{expires_at}`。按 `join_id` 哈希查租户并建 10 分钟待批申请，触发 `kind=join` 推送（无通知栏直批签名）；限流：单 IP 5 次/10 分钟、单链接 10 次/10 分钟，超限返回 429 |
+| `GET /v1/pair/join/{session}` | — | → `{status: "waiting"\|"approved"\|"denied"\|"expired", envelope?}`。`approved` 时返回密封 grant 并**读一次即焚** |
 
 #### QR 配对时序（手机扫桌面）
 
@@ -97,11 +103,30 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
   "public_key":      "（sign 必填）authorized_keys 行格式的 SSH 公钥",
   "ssh_user":        "（sign）证书 principal",
   "cert_ttl":        "（sign）证书有效期秒，≤86400；0 = 签发方默认",
-  "request_key":     "客户端幂等键（≤128B，可空）"
+  "request_key":     "客户端幂等键（≤128B，可空）",
+  "items":           "（#bundle 必填，1..32 条）[{env, item, field?}]，env 须匹配 ^[A-Za-z_][A-Za-z0-9_]*$ 且不重复",
+  "lease_ttl":       "可选，请求方申请的本机内存租约秒数（0..28800；0 = 仅这次）"
 }
 ```
 
-校验要点：`item`/`purpose` 必填；`ttl` 1 ≤ x ≤ broker `--max-ttl`（默认 1h）；`mode=sign` 强制 `public_key` + `seal_public_key`；`item="#items"` 是 list 握手的保留名。
+校验要点：`item`/`purpose` 必填；`ttl` 1 ≤ x ≤ broker `--max-ttl`（默认 1h）；`mode=sign` 强制 `public_key` + `seal_public_key`；`item="#items"` 是 list 握手的保留名；`item="#bundle"` 是批量请求保留名（强制 `mode=write`、`delivery=ephemeral`、`seal_public_key` 与非空 `items`，且禁止通过通知栏 `sig` 直批）。
+
+#### 批量与租约密封载荷（`BundlePayload`）
+
+`#bundle` 响应与带 `lease_ttl > 0` 的单条批准响应，将以下 JSON 作为明文交给 `v2.` boxpayload 密封：
+
+```json
+{
+  "v": 1,
+  "kind": "bundle",
+  "items": [
+    { "env": "OPENAI_API_KEY", "item": "openai", "field": "password", "value": "..." }
+  ],
+  "lease_ttl": 7200
+}
+```
+
+校验要点：批准端只能保持或缩短 `lease_ttl`（`0 <= response.lease_ttl <= request.lease_ttl`）；CLI 解包时严格校验 `v==1`、`kind=="bundle"`、env 名格式与 `lease_ttl` 上界，绝不把非法载荷原样当密文或凭据落盘。
 
 #### 幂等续等（request_key）
 
@@ -159,11 +184,12 @@ wire  = "v2." + b64url( eph_pub[32] | nonce[12] | ct )
 
 ## 7. 推送与轮询
 
-- approver 注册 `push-token` 后，新请求触发 FCM：`{request_id, approve_sig, deny_sig}`，**只发同租户设备**
-- 无 FCM 时 App 前台 3s 轮询 `GET /v1/device/pending` 兜底
+- approver 注册 `push-token` 后，新请求触发 FCM：`{request_id, approve_sig, deny_sig}`，**只发同租户设备**；`#bundle` 请求不携带 `approve_sig`（禁用通知栏直批）
+- 推送式接入触发 FCM：`{kind: "join", join_request_id, name, remote_ip}`，无通知栏直批签名，用户点进 App 核对 6 位 SAS 校验码（`SHA-256("eu-join/v1" | session | pub)` 前 6 位十进制）后生物识别批准
+- 无 FCM 时 App 前台 3s 轮询 `GET /v1/device/pending` 与 `GET /v1/device/join-requests` 兜底
 
 ## 8. Broker 视野（威胁模型）
 
-**看得到**：item 名、purpose、target 路径、requester 字符串、mode、设备名/id、租户 UUID、时间戳、推送 token、vault 密文 blob 的存在/大小/更新时间（内容不可读，恢复码与解锁密码永不出端）。
-**看不到**：任何条目值、CA 私钥、证书明文（v2 密封后）、vault 内容。
+**看得到**：item 名、批量请求的 `items`（env 名、条目名、栏名提示）、`lease_ttl`、purpose、target 路径、requester 字符串、mode、设备名/id、推送接入申请的设备名/来源 IP/临时公钥、租户 UUID、时间戳、推送 token、vault 密文 blob 的存在/大小/更新时间（内容不可读，恢复码与解锁密码永不出端）。
+**看不到**：任何条目值、批量密封包里的明文值、CA 私钥、证书明文（v2 密封后）、推送接入的 `join_id` 明文（仅存 SHA-256 哈希）与密封后的设备令牌、vault 内容。
 **能作恶**：拖延/丢弃请求、发假推送（但没有有效 sig 就批不了东西；伪 approver 也只能批到假 pending）。机密性不依赖 broker 诚实。

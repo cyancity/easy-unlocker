@@ -48,3 +48,18 @@ func TestReleaseFieldKeepsRequestedEmptyColumn(t *testing.T) {
 		t.Fatalf("releaseField = %q, want note（指定栏是空的也不能换栏）", got)
 	}
 }
+
+func TestValidateApproveTargetRejectsBundle(t *testing.T) {
+	if err := validateApproveTarget(&pendingView{Item: "#bundle"}); err == nil {
+		t.Fatal("expected #bundle approval to be rejected on desktop")
+	}
+	if err := validateApproveTarget(&pendingView{Item: " #bundle "}); err == nil {
+		t.Fatal("expected whitespace-padded #bundle approval to be rejected on desktop")
+	}
+	if err := validateApproveTarget(&pendingView{Item: "#items"}); err != nil {
+		t.Fatalf("#items should remain allowed: %v", err)
+	}
+	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY"}); err != nil {
+		t.Fatalf("ordinary item should remain allowed: %v", err)
+	}
+}
