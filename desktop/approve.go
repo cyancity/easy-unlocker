@@ -12,7 +12,7 @@ import (
 
 // ---------- 待批准 ----------
 
-func (a *App) Pending() ([]pendingView, error) {
+func (a *App) Pending() ([]pendingCardView, error) {
 	client, err := a.requireClient()
 	if err != nil {
 		return nil, err
@@ -21,10 +21,10 @@ func (a *App) Pending() ([]pendingView, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]pendingView, 0, len(list))
+	out := make([]pendingCardView, 0, len(list))
 	for _, p := range list {
 		if p.State == "waiting" {
-			out = append(out, p)
+			out = append(out, pendingCardView{pendingView: p, Card: classifyPending(p)})
 		}
 	}
 	return out, nil
@@ -56,8 +56,9 @@ func (a *App) Approve(requestID, itemName, field string) error {
 	if target == nil {
 		return errors.New("请求已不在（过期或被其它设备处理）")
 	}
-	if err := validateApproveTarget(target); err != nil {
-		return err
+	card := classifyPending(*target)
+	if !card.Approvable {
+		return errors.New(card.BlockReason)
 	}
 	if strings.TrimSpace(target.SealPublicKey) == "" {
 		return errors.New("这次请求没有传输公钥，请用新版 easyGet 重发")
@@ -96,11 +97,7 @@ func (a *App) Approve(requestID, itemName, field string) error {
 				return errors.New("这条没有密码——若值在备注里，切到「备注」再批准")
 			}
 		}
-		if target.LeaseTTL > 0 && target.Delivery == protocol.DeliveryEphemeral {
-			leaseTTL := target.LeaseTTL
-			if leaseTTL > protocol.MaxLeaseTTLSeconds {
-				leaseTTL = protocol.MaxLeaseTTLSeconds
-			}
+		if leaseTTL := card.LeaseTTL; leaseTTL > 0 {
 			encoded, encErr := protocol.EncodeBundlePayload(protocol.BundlePayload{
 				Items: []protocol.BundlePayloadItem{{
 					Env:   safeSingleEnvName(item.Name),
@@ -140,30 +137,6 @@ func safeSingleEnvName(itemName string) string {
 
 func isCanonicalListItem(item string) bool {
 	return item == protocol.ReservedListItem
-}
-
-func validateApproveTarget(target *pendingView) error {
-	if target == nil {
-		return errors.New("请求已不在（过期或被其它设备处理）")
-	}
-	mode := strings.ToLower(protocol.TrimSpaceOrFormat(target.Mode))
-	if mode == protocol.ModeSign || strings.TrimSpace(target.PublicKey) != "" {
-		return errors.New("SSH 签名请求请在手机上批准")
-	}
-	if mode != "" && mode != protocol.ModeWrite {
-		return errors.New("桌面端不支持该请求模式，请在手机上批准")
-	}
-	if protocol.IsBundleItemName(target.Item) {
-		return errors.New("批量请求请在 Android 上批准")
-	}
-	if protocol.IsReservedItemName(target.Item) && !isCanonicalListItem(target.Item) {
-		return errors.New("保留条目名格式不规范，已拒绝批准")
-	}
-	delivery := strings.ToLower(protocol.TrimSpaceOrFormat(target.Delivery))
-	if !isCanonicalListItem(target.Item) && delivery != protocol.DeliveryEphemeral {
-		return errors.New("落盘写入请求请在手机上批准")
-	}
-	return nil
 }
 
 // releaseField 决定这次放哪一栏，返回 "note" 或 "secret"。

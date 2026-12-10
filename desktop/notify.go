@@ -3,7 +3,6 @@ package main
 import (
 	"time"
 
-	"github.com/cyancity/easy-unlocker/internal/protocol"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -45,11 +44,7 @@ func (a *App) watchPending() {
 		a.seenReqs = now
 		a.mu.Unlock()
 		for _, p := range fresh {
-			itemLabel := p.Item
-			if p.Mode != protocol.ModeSign && p.Item != protocol.ReservedListItem && p.Item != protocol.ReservedBundleItem && p.Delivery != protocol.DeliveryEphemeral {
-				itemLabel += "（落盘）"
-			}
-			a.notifyNewRequest(itemLabel, p.Requester, p.Purpose)
+			a.notifyNewRequest(classifyPending(p).summary(), p.Requester, p.Purpose)
 		}
 		// 前端跳到批准页并立即拉一次列表；窗口可能藏在托盘，事件照发不误。
 		if len(fresh) > 0 {
