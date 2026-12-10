@@ -1,9 +1,11 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -35,10 +37,15 @@ type BundlePayload struct {
 	LeaseTTL int                 `json:"lease_ttl"`
 }
 
-// IsReservedItemName reports whether name is a protocol-reserved item identifier.
+// IsReservedItemName reports whether name (trimmed, case-insensitive) is a protocol-reserved item identifier.
 func IsReservedItemName(name string) bool {
 	trimmed := strings.TrimSpace(name)
-	return trimmed == ReservedListItem || trimmed == ReservedBundleItem
+	return strings.EqualFold(trimmed, ReservedListItem) || strings.EqualFold(trimmed, ReservedBundleItem)
+}
+
+// IsBundleItemName reports whether name (trimmed, case-insensitive) refers to the reserved #bundle item.
+func IsBundleItemName(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), ReservedBundleItem)
 }
 
 // ValidateEnvName checks ^[A-Za-z_][A-Za-z0-9_]*$ with length <= MaxEnvNameLen.
@@ -62,6 +69,9 @@ func ValidateEnvName(name string) error {
 }
 
 func validateBundleFields(r Request) error {
+	if IsReservedItemName(r.Item) && r.Item != ReservedListItem && r.Item != ReservedBundleItem {
+		return errors.New("reserved item name must match exact canonical form")
+	}
 	isBundle := r.Item == ReservedBundleItem
 	hasItems := len(r.Items) > 0
 	if isBundle && !hasItems {
@@ -168,10 +178,16 @@ func EncodeBundlePayload(p BundlePayload) ([]byte, error) {
 }
 
 // DecodeBundlePayload strictly parses and validates a sealed BundlePayload.
-// Non-JSON or raw secret strings from older approver apps are rejected.
+// Non-JSON, unknown fields, trailing data, or raw secret strings from older approver apps are rejected.
 func DecodeBundlePayload(raw []byte, requestedLeaseTTL int) (BundlePayload, error) {
 	var p BundlePayload
-	if err := json.Unmarshal(raw, &p); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		return BundlePayload{}, errors.New("payload is not a valid bundle JSON")
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return BundlePayload{}, errors.New("payload is not a valid bundle JSON")
 	}
 	if err := p.Validate(requestedLeaseTTL); err != nil {

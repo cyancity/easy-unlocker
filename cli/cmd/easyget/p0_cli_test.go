@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -95,13 +97,14 @@ func TestRunBatchLeaseHitMakesZeroBrokerRequestsAndNoLeak(t *testing.T) {
 	settings := cli.Settings{BrokerURL: httpServer.URL, PairingToken: "pairing-token", Requester: "agent@example-host"}
 	done := make(chan error, 1)
 	go func() {
-		done <- runBatch(settings, cfgPath, []string{
+		_, err := runBatch(settings, cfgPath, []string{
 			"--for", "batch job",
 			"--lease", "2h",
 			"--ttl", "10",
 			"--",
 			"sh", "-c", `printf '%s|%s' "$ALPHA_KEY" "$BETA_KEY" > "` + outFile + `"`,
 		})
+		done <- err
 	}()
 
 	var note broker.Notification
@@ -146,12 +149,13 @@ func TestRunBatchLeaseHitMakesZeroBrokerRequestsAndNoLeak(t *testing.T) {
 
 	// Second run must hit local lease agent and send ZERO requests to broker.
 	outFile2 := filepath.Join(workDir, "env-out-2.txt")
-	if err := runBatch(settings, cfgPath, []string{
+	usedBroker2, err := runBatch(settings, cfgPath, []string{
 		"--for", "second job",
 		"--",
 		"sh", "-c", `printf '%s|%s' "$ALPHA_KEY" "$BETA_KEY" > "` + outFile2 + `"`,
-	}); err != nil {
-		t.Fatalf("second runBatch (lease hit) failed: %v", err)
+	})
+	if err != nil || usedBroker2 {
+		t.Fatalf("second runBatch (lease hit) failed: usedBroker=%v err=%v", usedBroker2, err)
 	}
 	select {
 	case n := <-notifications:
@@ -163,14 +167,15 @@ func TestRunBatchLeaseHitMakesZeroBrokerRequestsAndNoLeak(t *testing.T) {
 		t.Fatalf("lease hit child env mismatch")
 	}
 
-	// Also verify env --exec hits the same lease with zero broker calls.
+	// Also verify env --exec hits the same lease by item name ("alpha") with zero broker calls.
 	outFile3 := filepath.Join(workDir, "env-out-3.txt")
-	if err := runEnv(settings, cfgPath, "ALPHA_KEY", []string{
+	usedBroker3, err := runEnv(settings, cfgPath, "alpha", []string{
 		"--exec", `printf '%s' "$ALPHA_KEY" > "` + outFile3 + `"`,
 		"--env-name", "ALPHA_KEY",
 		"--for", "env hit",
-	}, "easyGet env"); err != nil {
-		t.Fatalf("env --exec lease hit failed: %v", err)
+	}, "easyGet env")
+	if err != nil || usedBroker3 {
+		t.Fatalf("env --exec lease hit failed: usedBroker=%v err=%v", usedBroker3, err)
 	}
 	select {
 	case n := <-notifications:
@@ -206,12 +211,13 @@ func TestRunBatchPartialApprovalFailsAndLegacyRawPayloadRejected(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			done <- runBatch(settings, cfgPath, []string{
+			_, err := runBatch(settings, cfgPath, []string{
 				"--items", "A=a,B=b",
 				"--for", "partial test",
 				"--ttl", "10",
 				"--", "true",
 			})
+			done <- err
 		}()
 		note := <-notifications
 		view := pendingViewFor(t, httpServer.URL, note.RequestID)
@@ -248,12 +254,13 @@ func TestRunBatchPartialApprovalFailsAndLegacyRawPayloadRejected(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			done <- runBatch(settings, cfgPath, []string{
+			_, err := runBatch(settings, cfgPath, []string{
 				"--items", "A=a",
 				"--for", "legacy test",
 				"--ttl", "10",
 				"--", "true",
 			})
+			done <- err
 		}()
 		note := <-notifications
 		view := pendingViewFor(t, httpServer.URL, note.RequestID)
@@ -303,7 +310,7 @@ func TestJoinEndToEndPreservesExistingConfigKeys(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var printedSAS string
+	printedSASCh := make(chan string, 1)
 	done := make(chan error, 1)
 	go func() {
 		brokerURL, grant, err := cli.RunJoin(ctx, cli.JoinOptions{
@@ -312,7 +319,7 @@ func TestJoinEndToEndPreservesExistingConfigKeys(t *testing.T) {
 			NoProxy:      true,
 			PollInterval: 50 * time.Millisecond,
 			OnSubmitted: func(sas, _ string) {
-				printedSAS = sas
+				printedSASCh <- sas
 			},
 		})
 		if err != nil {
@@ -348,6 +355,12 @@ func TestJoinEndToEndPreservesExistingConfigKeys(t *testing.T) {
 	if reqID == "" {
 		t.Fatal("approver did not see join request")
 	}
+	var printedSAS string
+	select {
+	case printedSAS = <-printedSASCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("CLI did not emit SAS")
+	}
 	phoneSAS := cli.ComputeJoinSAS(reqSession, reqPub)
 	if printedSAS != phoneSAS {
 		t.Fatalf("SAS mismatch: cli=%q phone=%q", printedSAS, phoneSAS)
@@ -377,5 +390,221 @@ func TestJoinEndToEndPreservesExistingConfigKeys(t *testing.T) {
 	text := string(finalCfg)
 	if !strings.Contains(text, "# keep comment") || !strings.Contains(text, "requester=dev@example-vps") || !strings.Contains(text, "lease=2h") || !strings.Contains(text, "pairing_token=") {
 		t.Fatalf("WriteConfig lost existing keys:\n%s", text)
+	}
+}
+
+func TestConfigArgStopsAtDoubleDash(t *testing.T) {
+	if got := configArg([]string{"run", "--for", "deploy", "--items", "A=a", "--", "wrangler", "--config", "/etc/hosts"}); got != "" {
+		t.Fatalf("configArg consumed child --config after --: got %q", got)
+	}
+	if got := configArg([]string{"run", "--config", "/tmp/my.conf", "--", "wrangler", "--config", "/etc/hosts"}); got != "/tmp/my.conf" {
+		t.Fatalf("configArg before -- = %q, want /tmp/my.conf", got)
+	}
+}
+
+func TestRunLeaseStrictItemFieldAndHyphenItem(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	httpServer, notifications := listBroker(t)
+	approver := pairApprover(t, httpServer.URL)
+	cfgDir := shortCfgDir(t)
+	cfgPath := filepath.Join(cfgDir, "config")
+	if err := cli.WriteConfig(cfgPath, httpServer.URL, "pairing-token"); err != nil {
+		t.Fatal(err)
+	}
+	agent, err := cli.StartLeaseAgent(cli.LeaseAgentConfig{
+		SocketPath:  cli.AgentSocketPath(cfgPath),
+		LogPath:     cli.LeaseLogPath(cfgPath),
+		IdleTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+	settings := cli.Settings{BrokerURL: httpServer.URL, PairingToken: "pairing-token", Requester: "agent@example-host"}
+
+	// 1) Hyphenated item name `cf-token` works with lease put & hit.
+	out1 := filepath.Join(t.TempDir(), "cf1.txt")
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := runEnv(settings, cfgPath, "cf-token", []string{
+			"--exec", `printf '%s' "$EASYGET_SECRET" > "` + out1 + `"`,
+			"--lease", "2h",
+			"--for", "cf deploy",
+			"--ttl", "10",
+		}, "easyGet env")
+		done1 <- err
+	}()
+	note1 := <-notifications
+	view1 := pendingViewFor(t, httpServer.URL, note1.RequestID)
+	raw1, _ := protocol.EncodeBundlePayload(protocol.BundlePayload{
+		Items:    []protocol.BundlePayloadItem{{Env: "EASYGET_SECRET", Item: "cf-token", Value: "CF_VAL_1"}},
+		LeaseTTL: 7200,
+	})
+	approveWith(t, httpServer.URL, view1.RequestID, note1.ApproveSig, sealAsPhone(t, view1.SealPublicKey, view1.RequestID, string(raw1)))
+	if err := <-done1; err != nil {
+		t.Fatalf("first hyphenated runEnv failed: %v", err)
+	}
+
+	// Second call to cf-token hits lease with zero broker requests.
+	out2 := filepath.Join(t.TempDir(), "cf2.txt")
+	used2, err := runEnv(settings, cfgPath, "cf-token", []string{
+		"--exec", `printf '%s' "$SECRET" > "` + out2 + `"`,
+		"--env-name", "SECRET",
+		"--for", "cf deploy 2",
+	}, "easyGet env")
+	if err != nil || used2 {
+		t.Fatalf("second hyphenated runEnv should hit lease: usedBroker=%v err=%v", used2, err)
+	}
+	got2, _ := os.ReadFile(out2)
+	if string(got2) != "CF_VAL_1" {
+		t.Fatalf("hyphenated lease value = %q, want CF_VAL_1", got2)
+	}
+
+	// 2) Requesting DIFFERENT item (`other-token`) with SAME --env-name SECRET must NOT hit cf-token's lease!
+	out3 := filepath.Join(t.TempDir(), "other.txt")
+	done3 := make(chan error, 1)
+	go func() {
+		used, err := runEnv(settings, cfgPath, "other-token", []string{
+			"--exec", `printf '%s' "$SECRET" > "` + out3 + `"`,
+			"--env-name", "SECRET",
+			"--for", "other item",
+			"--ttl", "10",
+		}, "easyGet env")
+		if err == nil && !used {
+			t.Errorf("different item sharing --env-name unexpectedly hit lease")
+		}
+		done3 <- err
+	}()
+	select {
+	case note3 := <-notifications:
+		view3 := pendingViewFor(t, httpServer.URL, note3.RequestID)
+		approveWith(t, httpServer.URL, view3.RequestID, note3.ApproveSig, sealAsPhone(t, view3.SealPublicKey, view3.RequestID, "OTHER_VAL_2"))
+	case <-time.After(5 * time.Second):
+		t.Fatal("different item with same --env-name did not contact broker")
+	}
+	if err := <-done3; err != nil {
+		t.Fatalf("other-token runEnv failed: %v", err)
+	}
+	got3, _ := os.ReadFile(out3)
+	if string(got3) != "OTHER_VAL_2" {
+		t.Fatalf("other-token value = %q, want OTHER_VAL_2", got3)
+	}
+
+	// 3) runBatch ignores unrequested poisoned bundle items from broker (#6).
+	done4 := make(chan error, 1)
+	go func() {
+		_, err := runBatch(settings, cfgPath, []string{
+			"--items", "GOOD_KEY=good-item",
+			"--lease", "2h",
+			"--for", "poison test",
+			"--ttl", "10",
+			"--", "true",
+		})
+		done4 <- err
+	}()
+	note4 := <-notifications
+	view4 := pendingViewFor(t, httpServer.URL, note4.RequestID)
+	raw4, _ := protocol.EncodeBundlePayload(protocol.BundlePayload{
+		Items: []protocol.BundlePayloadItem{
+			{Env: "GOOD_KEY", Item: "good-item", Value: "GOOD_VAL"},
+			{Env: "POISON_KEY", Item: "poison-item", Value: "POISON_VAL"},
+		},
+		LeaseTTL: 7200,
+	})
+	env4 := sealAsPhone(t, view4.SealPublicKey, view4.RequestID, string(raw4))
+	decBody, _ := json.Marshal(protocol.Decision{Decision: "approve", Payload: env4})
+	decReq, _ := http.NewRequest(http.MethodPost, httpServer.URL+"/v1/decision/"+view4.RequestID, bytes.NewReader(decBody))
+	decReq.Header.Set("Authorization", "Bearer "+approver)
+	decResp, _ := http.DefaultClient.Do(decReq)
+	decResp.Body.Close()
+	if err := <-done4; err != nil {
+		t.Fatalf("runBatch poison test failed: %v", err)
+	}
+	client := cli.NewAgentClient(cfgPath)
+	poisonHit, err := client.Get([]cli.LeaseQuery{{Env: "POISON_KEY", Item: "poison-item"}}, cfgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(poisonHit) != 0 {
+		t.Fatalf("unrequested bundle item poisoned local lease agent: %v", poisonHit)
+	}
+
+	// 4) runEnv rejects invalid bundle envelope JSON instead of treating it as raw secret (#6).
+	badOut := filepath.Join(t.TempDir(), "should-not-exist.env")
+	done5 := make(chan error, 1)
+	go func() {
+		_, err := runEnv(settings, cfgPath, "bad-bundle-item", []string{
+			"--write-to", badOut,
+			"--lease", "15m",
+			"--for", "invalid bundle test",
+			"--ttl", "10",
+		}, "easyGet env")
+		done5 <- err
+	}()
+	note5 := <-notifications
+	view5 := pendingViewFor(t, httpServer.URL, note5.RequestID)
+	// Exceeds requested 900s lease_ttl so DecodeBundlePayload fails.
+	badJSON := `{"v":1,"kind":"bundle","items":[{"env":"EASYGET_SECRET","item":"bad-bundle-item","value":"X"}],"lease_ttl":7200}`
+	approveWith(t, httpServer.URL, view5.RequestID, note5.ApproveSig, sealAsPhone(t, view5.SealPublicKey, view5.RequestID, badJSON))
+	if err := <-done5; err == nil {
+		t.Fatal("expected runEnv to reject invalid bundle JSON envelope")
+	}
+	if _, statErr := os.Stat(badOut); !os.IsNotExist(statErr) {
+		t.Fatalf("invalid bundle JSON envelope was written to disk: %v", statErr)
+	}
+}
+
+func TestRunZeroNetworkIncludingVersionCheckOnFullLeaseHit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses true binary")
+	}
+	origVersion := version
+	version = "v2026.12.10"
+	t.Cleanup(func() { version = origVersion })
+
+	var totalHTTP atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalHTTP.Add(1)
+		http.Error(w, "must not contact broker on 100% lease hit: "+r.URL.Path, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cfgDir := shortCfgDir(t)
+	cfgPath := filepath.Join(cfgDir, "config")
+	if err := cli.WriteConfig(cfgPath, srv.URL, "tok-offline"); err != nil {
+		t.Fatal(err)
+	}
+	agent, err := cli.StartLeaseAgent(cli.LeaseAgentConfig{
+		SocketPath:  cli.AgentSocketPath(cfgPath),
+		LogPath:     cli.LeaseLogPath(cfgPath),
+		IdleTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+
+	client := cli.NewAgentClient(cfgPath)
+	if _, _, err := client.Put([]cli.LeaseEntryInput{
+		{Env: "OFFLINE_KEY", Item: "offline-item", Value: "OFFLINE_SECRET"},
+	}, 3600, "agent@example-host", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run through full CLI entrypoint run() with release version tag and child `--config /etc/hosts`.
+	if err := run([]string{
+		"run",
+		"--config", cfgPath,
+		"--items", "OFFLINE_KEY=offline-item",
+		"--for", "offline check",
+		"--",
+		"echo", "--config", "/etc/hosts",
+	}); err != nil {
+		t.Fatalf("full run() on 100%% lease hit failed: %v", err)
+	}
+	if got := totalHTTP.Load(); got != 0 {
+		t.Fatalf("100%% lease hit made %d HTTP requests (including /v1/version), want 0", got)
 	}
 }

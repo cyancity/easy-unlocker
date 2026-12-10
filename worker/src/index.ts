@@ -2,7 +2,8 @@ import { BrokerState } from "./brokerState";
 import type { Outcome, PendingRecord } from "./brokerState";
 import type { Env } from "./env";
 import { sendFcm } from "./fcm";
-import { normalizeBundleItems, RESERVED_BUNDLE_ITEM, validateRequest } from "./protocol";
+import { routeJoinRequest } from "./joinHttp";
+import { isBundleItemName, normalizeBundleItems, validateRequest } from "./protocol";
 import { bearer, bearerToken, decisionSignature } from "./sign";
 
 export { BrokerState };
@@ -137,9 +138,9 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
   const id = crypto.randomUUID().replace(/-/g, "");
   const ttl = body.ttl as number;
   const receivedAt = Date.now();
-  const itemName = String(body.item).trim();
+  const itemName = String(body.item);
   const approveSig =
-    itemName === RESERVED_BUNDLE_ITEM
+    isBundleItemName(itemName)
       ? ""
       : await decisionSignature(env.EASY_UNLOCKER_DECISION_KEY, id, "approve");
   const record = {
@@ -178,8 +179,18 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
   const effective = reused ?? record;
   const effectiveId = effective.id;
   if (!reused) {
-    // 只记数量（token 本身是秘密）：0 说明没有设备注册过推送令牌
-    console.log("push targets:", pushTokens.length);
+    // 只记元数据（不记条目名或推送令牌），对齐 Go Broker 的脱敏审计日志。
+    console.log(
+      JSON.stringify({
+        event: "request_created",
+        request_id: effectiveId,
+        tenant,
+        is_bundle: isBundleItemName(itemName),
+        item_count: record.items?.length ?? 0,
+        lease_ttl: record.leaseTTL,
+        push_targets: pushTokens.length,
+      }),
+    );
     try {
       for (const pushToken of pushTokens) {
         await sendFcm(env.EASY_UNLOCKER_FCM_CREDENTIALS, pushToken, effectiveId, new URL(request.url).origin);
@@ -521,106 +532,6 @@ async function requireApproverTenant(request: Request, env: Env): Promise<string
   return authz.ok ? (authz.tenant ?? "default") : null;
 }
 
-async function handleDeviceJoinLink(request: Request, env: Env): Promise<Response> {
-  const tenant = await requireApproverTenant(request, env);
-  if (tenant === null) {
-    return json(401, { status: "unauthorized", message: "approver device required" });
-  }
-  if (request.method === "POST") {
-    const text = await request.text();
-    let rotate = false;
-    if (text.trim() !== "") {
-      if (text.length > MAX_BODY) return json(400, { status: "invalid_request", message: "invalid body" });
-      let body: any;
-      try {
-        body = JSON.parse(text);
-      } catch {
-        return json(400, { status: "invalid_request", message: "invalid body" });
-      }
-      if (body === null || typeof body !== "object" || Array.isArray(body)) {
-        return json(400, { status: "invalid_request", message: "invalid body" });
-      }
-      for (const k of Object.keys(body)) if (k !== "rotate") return json(400, { status: "invalid_request", message: "invalid body" });
-      rotate = body.rotate === true;
-    }
-    const res = await callDo<{ status: number; body: unknown }>(env, "/join-link-create", { tenant, rotate });
-    return json(res.status, res.body);
-  }
-  if (request.method === "DELETE") {
-    const res = await callDo<{ removed: number }>(env, "/join-link-delete", { tenant });
-    return json(200, { status: "ok", removed: res.removed });
-  }
-  return methodNotAllowed();
-}
-
-async function handlePairJoin(request: Request, env: Env): Promise<Response> {
-  if (request.method !== "POST") return methodNotAllowed();
-  const body = await readJson(request, ["join_id", "session", "pub", "name"]);
-  if (body === null) {
-    return json(400, { status: "invalid_request", message: "invalid join body" });
-  }
-  const remoteIp =
-    request.headers.get("cf-connecting-ip")?.trim() ||
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    "unknown";
-  const res = await callDo<{
-    status: number;
-    body: unknown;
-    joinRequestId?: string;
-    pushTokens?: string[];
-  }>(env, "/join-submit", {
-    joinId: str(body.join_id),
-    session: str(body.session),
-    pub: str(body.pub),
-    name: str(body.name),
-    remoteIp,
-  });
-  if (res.status === 200 && res.joinRequestId && Array.isArray(res.pushTokens)) {
-    const gateway = new URL(request.url).origin;
-    for (const pushToken of res.pushTokens) {
-      await sendFcm(env.EASY_UNLOCKER_FCM_CREDENTIALS, pushToken, "", gateway, {
-        kind: "join",
-        joinRequestId: res.joinRequestId,
-      }).catch(() => {});
-    }
-  }
-  return json(res.status, res.body);
-}
-
-async function handlePairJoinPoll(request: Request, env: Env, session: string): Promise<Response> {
-  if (request.method !== "GET") return methodNotAllowed();
-  const res = await callDo<{ status: string; envelope?: string }>(env, "/join-poll", { session });
-  return json(200, res);
-}
-
-async function handleDeviceJoinRequests(request: Request, env: Env): Promise<Response> {
-  if (request.method !== "GET") return methodNotAllowed();
-  const tenant = await requireApproverTenant(request, env);
-  if (tenant === null) {
-    return json(401, { status: "unauthorized", message: "approver device required" });
-  }
-  return json(200, await callDo(env, "/join-list", { tenant }));
-}
-
-async function handleDeviceJoinDecision(request: Request, env: Env, id: string): Promise<Response> {
-  if (request.method !== "POST") return methodNotAllowed();
-  const tenant = await requireApproverTenant(request, env);
-  if (tenant === null) {
-    return json(401, { status: "unauthorized", message: "approver device required" });
-  }
-  const body = await readJson(request, ["decision", "pub"]);
-  if (body === null || (body.decision !== "approve" && body.decision !== "deny")) {
-    return json(400, { status: "invalid_request", message: "invalid join decision" });
-  }
-  const res = await callDo<{ status: number; body: unknown }>(env, "/join-decide", {
-    tenant,
-    id,
-    decision: body.decision,
-    pub: str(body.pub),
-  });
-  return json(res.status, res.body);
-}
-
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
@@ -642,15 +553,16 @@ export default {
       if (path.startsWith("/v1/pair/offer/")) {
         return await handlePairOfferPoll(request, env, path.slice("/v1/pair/offer/".length));
       }
-      if (path === "/v1/device/join-link") return await handleDeviceJoinLink(request, env);
-      if (path === "/v1/pair/join") return await handlePairJoin(request, env);
-      if (path.startsWith("/v1/pair/join/")) {
-        return await handlePairJoinPoll(request, env, path.slice("/v1/pair/join/".length));
-      }
-      if (path === "/v1/device/join-requests") return await handleDeviceJoinRequests(request, env);
-      if (path.startsWith("/v1/device/join-requests/")) {
-        return await handleDeviceJoinDecision(request, env, path.slice("/v1/device/join-requests/".length));
-      }
+      const joinResp = await routeJoinRequest(request, path, {
+        requireApproverTenant: (req) => requireApproverTenant(req, env),
+        callDo: <T>(doPath: string, body: unknown) => callDo<T>(env, doPath, body),
+        sendJoinPush: (pushToken, gateway, joinRequestId) =>
+          sendFcm(env.EASY_UNLOCKER_FCM_CREDENTIALS, pushToken, "", gateway, {
+            kind: "join",
+            joinRequestId,
+          }),
+      });
+      if (joinResp !== null) return joinResp;
       if (path === "/v1/device/pair-code") return await handlePairCode(request, env);
       if (path === "/v1/device/devices") return await handleDevices(request, env);
       if (path === "/v1/device/revoke") return await handleRevoke(request, env);

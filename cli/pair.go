@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // DefaultConfigPath 与 LoadSettings 的解析顺序一致：--config > 环境变量 > 用户目录。
@@ -32,23 +34,38 @@ func WriteConfig(configPath, brokerURL, token string) error {
 	if strings.TrimSpace(configPath) == "" {
 		return errors.New("配置路径不能为空")
 	}
+	if err := rejectControlRunes(brokerURL); err != nil {
+		return err
+	}
+	if err := rejectControlRunes(token); err != nil {
+		return err
+	}
 	cleanBroker := strings.TrimRight(strings.TrimSpace(brokerURL), "/")
 	cleanToken := strings.TrimSpace(token)
 	if cleanBroker == "" || cleanToken == "" {
 		return errors.New("broker 地址和令牌都不能为空")
 	}
-	if strings.ContainsAny(cleanBroker, "\r\n") || strings.ContainsAny(cleanToken, "\r\n") {
-		return errors.New("broker 地址和令牌不能包含换行符")
+	if err := validateConfigValue(cleanBroker); err != nil {
+		return err
+	}
+	if err := validateConfigValue(cleanToken); err != nil {
+		return err
 	}
 	dir := filepath.Dir(configPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return errors.New("无法创建配置目录")
 	}
+	targetPerm := os.FileMode(0o600)
+	if info, statErr := os.Stat(configPath); statErr == nil {
+		if narrowed := info.Mode().Perm() & 0o600; narrowed != 0 {
+			targetPerm = narrowed
+		}
+	}
 	existing, err := os.ReadFile(configPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errors.New("无法读取现有配置文件")
 	}
-	content := mergeConfigContent(string(existing), cleanBroker, cleanToken)
+	content, droppedLines := mergeConfigContent(string(existing), cleanBroker, cleanToken)
 	tmp, err := os.CreateTemp(dir, ".easyget-config-*")
 	if err != nil {
 		return errors.New("无法写临时配置")
@@ -74,6 +91,12 @@ func WriteConfig(configPath, brokerURL, token string) error {
 		discard()
 		return errors.New("无法持久化配置文件")
 	}
+	if targetPerm != 0o600 {
+		if err := tmp.Chmod(targetPerm); err != nil {
+			discard()
+			return errors.New("无法保留配置文件权限")
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(name)
 		return errors.New("无法关闭配置文件")
@@ -82,14 +105,39 @@ func WriteConfig(configPath, brokerURL, token string) error {
 		_ = os.Remove(name)
 		return errors.New("无法替换配置文件")
 	}
+	if len(droppedLines) > 0 {
+		nums := make([]string, len(droppedLines))
+		for i, n := range droppedLines {
+			nums[i] = strconv.Itoa(n)
+		}
+		fmt.Fprintf(os.Stderr, "easyGet: removed invalid config line(s) at line %s\n", strings.Join(nums, ","))
+	}
 	return nil
 }
 
-func mergeConfigContent(existing, brokerURL, token string) string {
+func rejectControlRunes(v string) error {
+	for _, r := range v {
+		if unicode.IsControl(r) {
+			return errors.New("broker 地址和令牌不能包含引号、空白或控制字符")
+		}
+	}
+	return nil
+}
+
+func validateConfigValue(v string) error {
+	for _, r := range v {
+		if r == '"' || r == '\'' || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return errors.New("broker 地址和令牌不能包含引号、空白或控制字符")
+		}
+	}
+	return nil
+}
+
+func mergeConfigContent(existing, brokerURL, token string) (string, []int) {
 	brokerLine := "broker_url=" + brokerURL
 	tokenLine := "pairing_token=" + token
 	if existing == "" {
-		return brokerLine + "\n" + tokenLine + "\n"
+		return brokerLine + "\n" + tokenLine + "\n", nil
 	}
 
 	lineEnding := "\n"
@@ -101,26 +149,30 @@ func mergeConfigContent(existing, brokerURL, token string) string {
 	rawLines := strings.Split(trimmed, "\n")
 
 	out := make([]string, 0, len(rawLines)+2)
+	var droppedLines []int
 	var seenBroker, seenToken bool
-	for _, raw := range rawLines {
+	for idx, raw := range rawLines {
 		line := strings.TrimSuffix(raw, "\r")
 		stripped := strings.TrimSpace(line)
 		if stripped != "" && !strings.HasPrefix(stripped, "#") {
-			if parts := strings.SplitN(stripped, "=", 2); len(parts) == 2 {
-				switch strings.TrimSpace(parts[0]) {
-				case "broker_url":
-					if !seenBroker {
-						out = append(out, brokerLine)
-						seenBroker = true
-					}
-					continue
-				case "pairing_token":
-					if !seenToken {
-						out = append(out, tokenLine)
-						seenToken = true
-					}
-					continue
+			parts := strings.SplitN(stripped, "=", 2)
+			if len(parts) != 2 {
+				droppedLines = append(droppedLines, idx+1)
+				continue
+			}
+			switch strings.TrimSpace(parts[0]) {
+			case "broker_url":
+				if !seenBroker {
+					out = append(out, brokerLine)
+					seenBroker = true
 				}
+				continue
+			case "pairing_token":
+				if !seenToken {
+					out = append(out, tokenLine)
+					seenToken = true
+				}
+				continue
 			}
 		}
 		out = append(out, line)
@@ -131,7 +183,7 @@ func mergeConfigContent(existing, brokerURL, token string) string {
 	if !seenToken {
 		out = append(out, tokenLine)
 	}
-	return strings.Join(out, lineEnding) + lineEnding
+	return strings.Join(out, lineEnding) + lineEnding, droppedLines
 }
 
 // ClaimResult 是 /v1/pair/claim 的完整返回：桌面端要用 role 判断这台机器是

@@ -24,11 +24,17 @@ func (c AgentClient) call(req agentRequest) (agentResponse, error) {
 	if strings.TrimSpace(c.SocketPath) == "" {
 		return agentResponse{}, errors.New("agent socket path unavailable")
 	}
+	if err := verifyAgentSocketPath(c.SocketPath); err != nil {
+		return agentResponse{}, err
+	}
 	conn, err := net.DialTimeout("unix", c.SocketPath, 500*time.Millisecond)
 	if err != nil {
 		return agentResponse{}, err
 	}
 	defer conn.Close()
+	if err := verifyAgentPeer(conn); err != nil {
+		return agentResponse{}, err
+	}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	encoded, err := json.Marshal(req)
 	if err != nil {
@@ -75,8 +81,23 @@ func (c AgentClient) Put(items []LeaseEntryInput, ttlSeconds int, host, scopeDir
 	return resp.LeaseID, resp.ExpiresAt, nil
 }
 
-func (c AgentClient) Get(envs []string, cwd string) (map[string]string, error) {
-	resp, err := c.call(agentRequest{Op: "get", Envs: envs, Cwd: cwd})
+// EnsureAndPut stores lease entries, restarting the agent once if it raced with idle exit.
+func (c AgentClient) EnsureAndPut(configPath string, items []LeaseEntryInput, ttlSeconds int, host, scopeDir string) (string, string, error) {
+	if err := c.EnsureRunning(configPath); err != nil {
+		return "", "", err
+	}
+	id, exp, err := c.Put(items, ttlSeconds, host, scopeDir)
+	if err == nil {
+		return id, exp, nil
+	}
+	if err := c.EnsureRunning(configPath); err != nil {
+		return "", "", err
+	}
+	return c.Put(items, ttlSeconds, host, scopeDir)
+}
+
+func (c AgentClient) Get(queries []LeaseQuery, cwd string) (map[string]string, error) {
+	resp, err := c.call(agentRequest{Op: "get", Queries: queries, Cwd: cwd})
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +122,12 @@ func (c AgentClient) Revoke(id string, all bool) (int, error) {
 
 // EnsureRunning spawns a detached `easyGet agent` background process when none is listening.
 func (c AgentClient) EnsureRunning(configPath string) error {
+	if strings.TrimSpace(c.SocketPath) == "" {
+		return errors.New("agent socket path unavailable")
+	}
+	if err := verifyAgentSocketPath(c.SocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if c.Ping() == nil {
 		return nil
 	}
