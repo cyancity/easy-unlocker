@@ -44,21 +44,21 @@ function call(fn, ...args) {
 }
 
 // confirm 对话框：resolve(true)=确认。危险按钮放右侧，Esc/遮罩=取消。
-function dialog({ title, body, confirmText, danger }) {
+function dialog({ title, body, confirmText, danger, hideCancel }) {
   return new Promise((resolve) => {
     const root = $("dialog-root");
     root.innerHTML = `<div class="dialog-mask"><div class="dialog" role="dialog" aria-modal="true" aria-label="${esc(title)}">
       <h2>${esc(title)}</h2>
       <div class="body">${body}</div>
       <div class="actions">
-        <button type="button" class="btn quiet" data-act="cancel">取消</button>
+        ${hideCancel ? "" : '<button type="button" class="btn quiet" data-act="cancel">取消</button>'}
         <button type="button" class="btn ${danger ? "danger-primary" : "primary"}" data-act="ok">${esc(confirmText || "确定")}</button>
       </div>
     </div></div>`;
     const done = (v) => { root.innerHTML = ""; document.removeEventListener("keydown", onKey); resolve(v); };
     const onKey = (e) => { if (e.key === "Escape") done(false); if (e.key === "Enter") done(true); };
     document.addEventListener("keydown", onKey);
-    root.querySelector('[data-act="cancel"]').onclick = () => done(false);
+    root.querySelector('[data-act="cancel"]')?.addEventListener("click", () => done(false));
     root.querySelector('[data-act="ok"]').onclick = () => done(true);
     root.querySelector(".dialog-mask").onclick = (e) => { if (e.target === e.currentTarget) done(false); };
     root.querySelector('[data-act="ok"]').focus();

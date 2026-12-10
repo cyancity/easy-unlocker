@@ -19,8 +19,11 @@ easyGet env OPENAI_API_KEY --exec 'python run.py' --for 'batch scoring job'
 # multi-secret project: declare vars in .easyget and run with a single batch approval
 easyGet run --for 'run test suite' -- pytest
 
-# only when a file must stay on this machine
+# only when a file must stay on this machine (whole file)
 easyGet env my-service-token --write-to /tmp/app.env --for 'service token for local dev'
+
+# update a single KEY in an existing .env file atomically (preserves other lines; file delivery)
+easyGet env webhook-secret --write-to /path/to/app/.env --write-env-key WEBHOOK_SECRET --for 'update webhook key'
 
 # local memory lease management (when configured or requested via --lease)
 easyGet lease ls
@@ -58,7 +61,8 @@ Windows binaries from `v2026.09.16` and earlier do not support native config or 
 | Program needs several secrets for a project | declare `.easyget` (`ENV_VAR = vault-item [field=password|note]`) and use `easyGet run --for '...' -- <cmd>` (one batch approval) |
 | Program reads the secret from env | `--exec`; rename with `--env-name NAME` |
 | Program insists on a file path (oci `key_file`, `ssh -i`) | `--exec`, use `$EASYGET_SECRET_FD` inside the command |
-| A file must stay on disk (e.g. `.env` another process reads) | `--write-to`, and accept that it persists |
+| A file must stay on disk (whole-file overwrite) | `--write-to`, and accept that it persists |
+| Update one key inside an existing `.env` file | `--write-to <path> --write-env-key <KEY>` (atomic temp+rename, private permissions, preserves other lines, file delivery — always requires phone approval, no `--lease`) |
 | Private keys (PEM, key text) | prefer `--exec`; `--write-to` only if the user accepts disk |
 | The value lives in the item's **note** field, not its password | add `--field note` |
 
@@ -86,7 +90,7 @@ The phone's approval screen states the consequence up front ("will write to `<pa
 2. `command -v easyGet`; missing, or `easyGet ping` fails → stop and read `docs/AGENTS-SETUP.md` (build, write `~/.config/easy-unlocker/config` mode 0600). Never print the pairing token into the conversation.
 3. Pick a release mode (table above) and run it. Longer waits: `--ttl` up to 3600.
 4. Wait for the phone: biometric → if the name doesn't match, the user picks the item by hand → approve.
-5. Denied / expired / failed = non-zero exit. Do not proceed as if you hold the credential. Public-network long polls may be cut around 2 minutes (`Broker 请求失败`) — a known limitation, not a bug.
+5. Denied / expired / failed = non-zero exit. Do not proceed as if you hold the credential. `easyGet` sends an idempotent `request_key` and automatically reconnects within the broker's 15s grace window if a proxy drops the long-poll connection (without creating duplicate phone prompts); pass `--no-proxy` (or `EASYGET_NO_PROXY=1`) if a proxy aggressively cuts idle tunnels.
 
 Don't know the item name? `easyGet list` prints the names cached on this machine — free, offline. The cache is a signpost, not a ledger: a missing name does NOT mean the item doesn't exist — if the user names it, request it anyway. `easyGet list --refresh` pulls a fresh list and costs the user one phone approval; don't refresh before every fetch.
 

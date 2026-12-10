@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,5 +92,26 @@ func TestWindowsAgentAcceptsPrivateDirAndHardensSocket(t *testing.T) {
 	vals, err := client.Get([]LeaseQuery{{Env: "WIN_KEY", Item: "win-item"}}, dir)
 	if err != nil || vals["WIN_KEY"] != "WIN_VAL" {
 		t.Fatalf("Get on private Windows socket = (%v, %v)", vals, err)
+	}
+}
+
+func TestWindowsVerifyAgentPeerRejectsInvalidAndAcceptsCurrentProcess(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	if err := verifyAgentPeer(c1); err == nil {
+		t.Fatal("verifyAgentPeer accepted non-unix connection")
+	}
+	if err := verifyWindowsPeerPID(0); err == nil {
+		t.Fatal("verifyWindowsPeerPID accepted pid 0")
+	}
+	if err := verifyWindowsPeerPID(4); err == nil {
+		t.Fatal("verifyWindowsPeerPID accepted System pid 4")
+	}
+	if err := verifyWindowsPeerPID(0xFFFFFFFC); err == nil {
+		t.Fatal("verifyWindowsPeerPID accepted non-existent pid")
+	}
+	if err := verifyWindowsPeerPID(uint32(os.Getpid())); err != nil {
+		t.Fatalf("verifyWindowsPeerPID(self) failed: %v", err)
 	}
 }

@@ -386,6 +386,7 @@ select { appearance: none; cursor: pointer; }
 .chip.accent { color: var(--accent-text); border-color: color-mix(in oklch, var(--accent) 55%, transparent); background: var(--accent-quiet); }
 .chip.ok { color: var(--ok-text); border-color: color-mix(in oklch, var(--ok) 45%, transparent); background: var(--ok-quiet); }
 .chip.warn-chip { color: var(--warn-text); border-color: color-mix(in oklch, var(--warn) 45%, transparent); }
+.chip.danger-chip { color: var(--danger-text); border-color: color-mix(in oklch, var(--danger) 55%, transparent); background: var(--danger-quiet); }
 
 /* ── 锁屏 / 配对页 ──────────────────────────────────────────── */
 .lock-glyph {
@@ -433,6 +434,11 @@ select { appearance: none; cursor: pointer; }
   width: 4px;
   background: var(--accent);
 }
+.req-card.file-delivery::before { background: var(--danger); }
+.req-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.req-items { margin-top: 10px; padding: 10px 12px; border-radius: var(--r-ctrl); background: var(--fg-soft); border: 1px solid var(--hair); }
+.req-items-title { font-size: 11.5px; color: var(--dim); font-weight: 600; margin-bottom: 4px; }
+.req-items ul { list-style: none; display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
 .req-card.fresh { animation: cardIn .2s var(--ease); }
 @keyframes cardIn { from { opacity: 0; transform: translateY(6px) scale(0.99); } to { opacity: 1; } }
 

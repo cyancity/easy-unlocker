@@ -254,14 +254,14 @@ func loadVaultCache() vaultCache {
 	return cached
 }
 
-func saveVaultCache(cached vaultCache) {
+func saveVaultCache(cached vaultCache) error {
 	path, err := vaultCachePath()
 	if err != nil {
-		return
+		return err
 	}
 	raw, err := json.Marshal(cached)
 	if err != nil {
-		return
+		return err
 	}
-	_ = os.WriteFile(path, raw, 0o600)
+	return writePrivateFile(path, raw, 0o600)
 }

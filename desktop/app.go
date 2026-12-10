@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -22,12 +23,14 @@ import (
 type App struct {
 	ctx context.Context
 
-	mu        sync.Mutex
-	cfg       config
-	cached    vaultCache
-	vault     *vault // nil = 未解锁
-	requester *cli.Client
-	qrSession *qrPairSession // 进行中的扫码配对，nil = 无
+	mu            sync.Mutex
+	cfg           config
+	cached        vaultCache
+	vault         *vault // nil = 未解锁
+	requester     *cli.Client
+	qrSession     *qrPairSession // 进行中的扫码配对，nil = 无
+	startupNotice string
+	clipboardSet  func(context.Context, string) error
 
 	windowHidden atomic.Bool            // 窗口被关到托盘
 	quitting     atomic.Bool            // 托盘「退出」= 真退出，绕过 hide-on-close
@@ -37,14 +40,52 @@ type App struct {
 }
 
 func NewApp() *App {
-	app := &App{}
+	app := &App{
+		clipboardSet: wailsRuntime.ClipboardSetText,
+	}
+	var notices []string
+	if path, err := configPath(); err == nil {
+		if herr := hardenExistingPrivateFile(path); herr != nil {
+			msg := "安全提示：加固已有 desktop.json 私有权限失败，请检查文件权限或所有者。"
+			notices = append(notices, msg)
+			log.Println("security harden desktop.json failed:", herr)
+		}
+	}
+	if path, err := vaultCachePath(); err == nil {
+		if herr := hardenExistingPrivateFile(path); herr != nil {
+			msg := "安全提示：加固已有 vault-cache.json 私有权限失败，请检查文件权限或所有者。"
+			notices = append(notices, msg)
+			log.Println("security harden vault-cache.json failed:", herr)
+		}
+	}
 	cfg, _ := loadConfig()
 	app.cfg = cfg
 	app.cached = loadVaultCache()
 	if cfg.Token != "" {
 		app.requester = &cli.Client{BrokerURL: cfg.BrokerURL, PairingToken: cfg.Token}
 	}
+	if cleaned, err := cleanupLeakedApproverToken(cfg, easyGetConfigPathFn()); err != nil {
+		msg := "安全提示：检查或清理 easyGet 配置中的桌面 approver 令牌失败（" + err.Error() + "），请手动检查 easyGet 配置并改用独立 requester 令牌。"
+		notices = append(notices, msg)
+		log.Println("security cleanup failed:", err)
+	} else if cleaned {
+		msg := "安全升级：已从 easyGet 配置中清除桌面批准端（approver）高权限令牌。请使用手机配对码或加入链接重新为 easyGet 配对独立 requester 令牌。"
+		notices = append(notices, msg)
+		log.Println("security:", msg)
+	}
+	if len(notices) > 0 {
+		app.startupNotice = strings.Join(notices, "\n")
+	}
 	return app
+}
+
+// ConsumeStartupNotice returns and clears any one-time startup security notice for the UI.
+func (a *App) ConsumeStartupNotice() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	notice := a.startupNotice
+	a.startupNotice = ""
+	return notice
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -102,7 +143,7 @@ func (a *App) Status() statusView {
 // ---------- 配对 ----------
 
 // Pair 用手机上的一次性码换设备令牌。role=approver 的码 → 这台机器也是批准端。
-// 成功后顺手写 easyGet 配置——同一张令牌两边都能用，用户无感。
+// 仅 role=requester 时同步写 easyGet 配置，approver 令牌不会写入 CLI 配置。
 func (a *App) Pair(brokerURL, code string) (statusView, error) {
 	host, _ := os.Hostname()
 	result, err := cli.PairClaimFull(brokerURL, code, host+" (desktop)")
@@ -177,7 +218,9 @@ func (a *App) SyncVault() (bool, error) {
 	a.mu.Lock()
 	a.cached = cached
 	a.mu.Unlock()
-	saveVaultCache(cached)
+	if err := saveVaultCache(cached); err != nil {
+		log.Println("saveVaultCache:", err)
+	}
 	return true, nil
 }
 
@@ -234,13 +277,21 @@ func (a *App) Lock() {
 	a.vault = nil
 }
 
-func (a *App) requireVault() (*vault, error) {
+func (a *App) isVaultUnlocked() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.vault != nil
+}
+
+// withVault runs fn while holding a.mu so plaintext reads cannot race with Lock()/clear().
+// Callers must copy needed values out and never perform network or UI I/O inside fn.
+func (a *App) withVault(fn func(v *vault) error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.vault == nil {
-		return nil, errors.New("库已锁上，请先解锁")
+		return errors.New("库已锁上，请先解锁")
 	}
-	return a.vault, nil
+	return fn(a.vault)
 }
 
 func (a *App) requireClient() (*brokerClient, error) {
@@ -272,40 +323,51 @@ type itemMeta struct {
 
 // Items 只给名字与形状，不给值——值只在批准/复制时短暂经过内存。
 func (a *App) Items() ([]itemMeta, error) {
-	v, err := a.requireVault()
+	var out []itemMeta
+	err := a.withVault(func(v *vault) error {
+		out = make([]itemMeta, 0, len(v.plain.Items))
+		for _, item := range v.plain.Items {
+			out = append(out, itemMeta{
+				Name:     item.Name,
+				Aliases:  append([]string(nil), item.Aliases...),
+				HasValue: item.Secret != "",
+				HasNote:  item.Note != "",
+			})
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	out := make([]itemMeta, 0, len(v.plain.Items))
-	for _, item := range v.plain.Items {
-		out = append(out, itemMeta{
-			Name:     item.Name,
-			Aliases:  item.Aliases,
-			HasValue: item.Secret != "",
-			HasNote:  item.Note != "",
-		})
 	}
 	return out, nil
 }
 
 // CopyItem 把条目值写进系统剪贴板，不落盘也不回前端。
 func (a *App) CopyItem(name, field string) error {
-	v, err := a.requireVault()
+	var value string
+	err := a.withVault(func(v *vault) error {
+		item := v.matchItem(name)
+		if item == nil {
+			return errors.New("库里找不到这条凭据")
+		}
+		if field == "note" {
+			value = item.Note
+		} else {
+			value = item.Secret
+		}
+		if value == "" {
+			return errors.New("这条没有内容")
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	item := v.matchItem(name)
-	if item == nil {
-		return errors.New("库里找不到这条凭据")
+	setClip := a.clipboardSet
+	if setClip == nil {
+		setClip = wailsRuntime.ClipboardSetText
 	}
-	value := item.Secret
-	if field == "note" {
-		value = item.Note
-	}
-	if value == "" {
-		return errors.New("这条没有内容")
-	}
-	return wailsRuntime.ClipboardSetText(a.ctx, value)
+	return setClip(a.ctx, value)
 }
 
 // ---------- 发起请求（GUI 也能当 requester 用） ----------

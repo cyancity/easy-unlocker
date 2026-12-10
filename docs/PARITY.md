@@ -62,6 +62,7 @@
 | 能力 | 状态 |
 |---|---|
 | env / list / sign 请求 | ✅ |
+| `--write-env-key <KEY>`（`.env` 单键原子更新） | ✅ | 配合 `--write-to <path>` 使用，保留原文件其它行与注释，临时文件 + 原子替换（Windows 用 `MoveFileEx`），私有权限/ACL；`delivery=file` 每次必经手机确认且禁用 `--lease` |
 | `--field password\|note`（点名放哪栏） | ✅ | 请求方的建议，批准端可改；空 = 批准端按「有密码放密码、没密码放备注」自己定 |
 | `--ssh-user`/`--cert-ttl`/`--identity` | ✅ |
 | `pair --code`（绑租户） | ✅ | 设备名默认 `user@host`（可用 `--name` 覆盖），手机设备页显示的就是它 |
@@ -69,24 +70,24 @@
 | `version` 子命令 + ping 报新版本 | ✅ | 版本经 release.sh `-X main.version=$TAG` 注入；`env/ssh/list` 成功后一天一次静默检查（`~/.config/easy-unlocker/.version-check`） |
 | Windows 原生配置 / 文件 / `--exec` | ✅ | NTFS 私有 ACL，保护失败则停止写入；cmd 语法，临时载体在子进程退出后删除；支持 PowerShell/.NET 文件读取。`version` / `--version` 不依赖配置 |
 | 项目清单批量运行（`.easyget` + `easyGet run`） | ✅ | 向上查找 `.easyget`，合并一次 `#bundle` 请求，直接 `exec` 注入多环境变量（不经 shell） |
-| 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux 校验 `SO_PEERCRED` 同 uid）；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
+| 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED` 同 uid）；Windows 经 `SIO_AF_UNIX_GETPEERPID` 校验对端进程 Token SID；租约读写失败明确报错并回退正常审批；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
 | 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置 |
 
 ## Desktop（Wails，Windows/macOS）
 
 | 能力 | 状态 | 备注 |
 |---|---|---|
-| 配对码配对（requester / approver 皆可） | ✅ | 填 broker + 手机上的一次性码；成功后令牌同时写进 easyGet 配置，CLI 立即可用 |
+| 配对码配对（requester / approver 皆可） | ✅ | 填 broker + 手机上的一次性码；仅 requester 角色同步写入 easyGet 配置，approver 令牌绝不写入 CLI 配置（升级后首次启动自动清理旧残留并弹窗提示） |
 | QR 配对（生成码 + 轮询 offer） | ✅ | 一次性 X25519 密钥对；密封 grant 解出令牌，轮询 2s，5min TTL；手动输码仍兜底 |
 | 发起 write 请求（GUI 当 requester） | ✅ | 批准结果进剪贴板，不落盘 |
-| 待批准轮询 + 批准/拒绝（approver） | ✅ | 3s 轮询；密封走 v2 boxpayload，与手机同路径；纯备注条目默认放备注（与 Android `VaultField.defaultFor` 对齐）；请求方用 `--field` 点名的栏优先 |
-| vault 密文同步下载 + 本地解锁 | ✅ | 密码 wrap 先试，恢复码兜底；明文只活内存 |
+| 待批准轮询 + 批准/拒绝（approver） | ✅ | 3s 轮询；仅允许批准不落盘（`ephemeral`）与 `#items` 请求；落盘请求（`delivery != "ephemeral"`）由 UI 与后端双重拦截、仅允许拒绝并提示在手机上批准；批准卡展示 `delivery`/`target`/`lease_ttl`/`items`；单条不落盘租约封装为 `BundlePayload`；明文库读取全在锁内防锁屏竞态 |
+| vault 密文同步下载 + 本地解锁 | ✅ | 密码 wrap 先试，恢复码兜底；明文只活内存；`desktop.json` 与 `vault-cache.json` 写入时和启动时均调用 `HardenPrivateFile` 设私有 ACL |
 | 条目浏览 + 复制 | ✅ | 只列名字/形状；值只在复制时过内存 |
 | 设备列表/撤销/改名（approver） | ✅ | |
 | 解除本机配对（登出） | ✅ | 撤销自己 + 清本地配置/vault 缓存 |
 | 单机离线模式 | ✅ | 不配 broker 就只本地——库密文可手动放 `vault-cache.json` |
 | Windows 安装/开始菜单/App Paths/自启动 | ✅ | `scripts/install-desktop.ps1`（可 `-Uninstall`）；单实例锁（二次启动唤起既有窗口）；PerMonitorV2 DPI manifest（`desktop/rsrc_windows_*.syso`） |
-| sign 模式批准 | ❌ | 桌面暂不签发 SSH 证书（需要 CA，仍归手机） |
+| sign 模式批准 | ❌ | 桌面不签发 SSH 证书；UI 不显示批准按钮，后端 `validateApproveTarget` 拒绝 `mode=="sign"`，仅允许拒绝 |
 | `#bundle` 批量请求护栏 | ✅ | 显示「批量请求请在 Android 上批准」，UI 与后端 `Approve` 双重拦截，仅允许拒绝 |
 | 推送式接入审批（`join-requests`） | ❌ | 仅 Android 支持；桌面不轮询 `join-requests` |
 

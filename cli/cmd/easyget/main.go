@@ -256,6 +256,7 @@ func listAge(d time.Duration) string {
 func runEnv(settings cli.Settings, configPath, item string, args []string, name string) (bool, error) {
 	flags := newCommonFlags(name, settings)
 	writeTo := flagsSetString(flags, "write-to", "", "write the value to this file (stays on disk)")
+	writeEnvKey := flagsSetString(flags, "write-env-key", "", "atomically update only this KEY in the --write-to .env file (preserves other lines)")
 	execCmd := flagsSetString(flags, "exec", "", "run this command with the value; temporary carrier removed on exit")
 	envName := flagsSetString(flags, "env-name", "", "env var carrying the value for --exec (default EASYGET_SECRET)")
 	field := flagsSetString(flags, "field", "", "which field to release: password (short values) or note (long text)")
@@ -266,6 +267,16 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 	flags.applyTo(&settings)
 	if flags.purpose == "" {
 		return false, errors.New("--for 是必需的")
+	}
+	writeEnvKeySet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "write-env-key" {
+			writeEnvKeySet = true
+		}
+	})
+	envKey, err := resolveWriteEnvKey(writeEnvKeySet, *writeEnvKey, *writeTo, *execCmd)
+	if err != nil {
+		return false, err
 	}
 	target, delivery, err := resolveReleaseTarget(*writeTo, *execCmd)
 	if err != nil {
@@ -299,6 +310,8 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 			if hit, ok := cached[item]; ok {
 				value = []byte(hit)
 			}
+		} else if !errors.Is(cerr, cli.ErrAgentNotRunning) {
+			fmt.Fprintf(os.Stderr, "easyGet: 读取本机租约失败（%v），已回退到正常审批\n", cerr)
 		}
 	}
 
@@ -328,9 +341,11 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 				}
 				value = []byte(bundle.Items[0].Value)
 				if bundle.LeaseTTL > 0 {
-					_, _, _ = agent.EnsureAndPut(configPath, []cli.LeaseEntryInput{
+					if _, _, perr := agent.EnsureAndPut(configPath, []cli.LeaseEntryInput{
 						{Item: item, Field: wanted, Value: bundle.Items[0].Value},
-					}, bundle.LeaseTTL, flags.requester, "")
+					}, bundle.LeaseTTL, flags.requester, ""); perr != nil {
+						fmt.Fprintf(os.Stderr, "easyGet: 写入本机租约失败（%v），本次仍正常执行，后续将回退到正常审批\n", perr)
+					}
 				}
 			} else if isBundleEnvelopeJSON(raw) {
 				cli.ClearBytes(raw)
@@ -354,8 +369,14 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 		}
 		return usedBroker, nil
 	}
-	if err := cli.WriteSecret(target, value); err != nil {
-		return usedBroker, err
+	if envKey != "" {
+		if err := cli.WriteEnvKey(target, envKey, value); err != nil {
+			return usedBroker, err
+		}
+	} else {
+		if err := cli.WriteSecret(target, value); err != nil {
+			return usedBroker, err
+		}
 	}
 	fmt.Fprintln(os.Stdout, "已完成")
 	return usedBroker, nil
@@ -414,8 +435,27 @@ func resolveReleaseTarget(writeTo, execCommand string) (string, string, error) {
 	}
 }
 
+func resolveWriteEnvKey(set bool, writeEnvKey, writeTo, execCommand string) (string, error) {
+	if !set {
+		return "", nil
+	}
+	if strings.TrimSpace(writeEnvKey) == "" {
+		return "", errors.New("--write-env-key 不能为空")
+	}
+	if strings.TrimSpace(execCommand) != "" {
+		return "", errors.New("--write-env-key 不能与 --exec 同时使用")
+	}
+	if strings.TrimSpace(writeTo) == "" {
+		return "", errors.New("--write-env-key 需要配合 --write-to <path> 指定目标 .env 文件")
+	}
+	if err := protocol.ValidateEnvName(writeEnvKey); err != nil {
+		return "", errors.New("--write-env-key 键名无效（仅允许 ASCII 字母/数字/下划线，且不能以数字开头）")
+	}
+	return writeEnvKey, nil
+}
+
 func runGeneric(settings cli.Settings, item string, args []string) error {
-	if !hasFlag(args, "write-to") && !hasFlag(args, "exec") {
+	if !hasFlag(args, "write-to") && !hasFlag(args, "exec") && !hasFlag(args, "write-env-key") {
 		return runSSH(settings, item, args)
 	}
 	_, err := runEnv(settings, configArg(args), item, args, "easyGet")
@@ -689,7 +729,8 @@ HOW IT WORKS
 USAGE
   easyGet run --for "<reason>" [--lease 2h] -- <cmd> [args...]
                                                             batch fetch via .easyget & run directly
-  easyGet env <item> --write-to <path> --for "<reason>"     release to a FILE
+  easyGet env <item> --write-to <path> [--write-env-key <KEY>] --for "<reason>"
+                                                            release to a FILE (or update one .env KEY)
   easyGet env <item> --exec "<command>" --for "<reason>"    release to a PROCESS
   easyGet fill <item> --origin <url> --selector <css> --for "<reason>"
                                                             fill a trusted browser form directly
@@ -733,7 +774,10 @@ MANIFEST (.easyget)
 RELEASE MODES (choose exactly one)
   --write-to <path>   Writes the value to <path> (0600 on Unix; private ACL on
                       Windows) and prints "已完成".
+                      Add --write-env-key <KEY> to atomically update only KEY in
+                      an existing .env file while preserving all other lines.
                       The file STAYS on this machine. Parent directory must exist.
+                      Always requests phone approval (never uses local leases).
                       Use it only when something really needs a file on disk.
 
   --exec "<command>"  Runs <command> with the value in environment variables and
@@ -757,6 +801,8 @@ FLAGS
   --for "<reason>"     required; shown on the phone so the user knows why
   --ttl <seconds>      how long the request stays approvable (default 300, max 3600)
   --write-to <path>    release to this file
+  --write-env-key <KEY>
+                       update only KEY inside the --write-to .env file (preserves other lines)
   --exec "<command>"   release to this command instead of a file
   --env-name <NAME>    env var name for the value in --exec (default EASYGET_SECRET)
   --field <password|note>

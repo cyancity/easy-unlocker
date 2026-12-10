@@ -356,7 +356,7 @@ func WriteSecret(path string, value []byte) error {
 	if err := file.Close(); err != nil {
 		return errors.New("无法关闭目标文件")
 	}
-	if err := os.Rename(temporary, path); err != nil {
+	if err := atomicReplaceFile(temporary, path); err != nil {
 		return errors.New("无法替换目标文件")
 	}
 	removeTemporary = false

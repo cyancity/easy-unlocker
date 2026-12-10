@@ -64,6 +64,11 @@ func currentUserSID() (*windows.SID, error) {
 	return current.User.Sid, nil
 }
 
+// HardenPrivateFile restricts file NTFS ACL to the current user only.
+func HardenPrivateFile(path string) error {
+	return hardenPrivateFile(path)
+}
+
 func hardenPrivateFile(path string) error {
 	return hardenPrivatePath(path, 0)
 }

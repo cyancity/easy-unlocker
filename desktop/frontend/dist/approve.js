@@ -6,17 +6,87 @@
 
 let lastPendingKey = "";
 
+function fmtLeaseTtl(sec) {
+  if (!sec || sec <= 0) return "";
+  if (sec % 3600 === 0) return `${sec / 3600} 小时`;
+  if (sec % 60 === 0) return `${sec / 60} 分钟`;
+  return `${sec} 秒`;
+}
+
 function pendingCard(r, freshIds) {
   const ttl = r.ttl > 0 ? r.ttl : 300;
-  const meta = `
-    <div><dt>来源</dt><dd class="mono">${esc(r.requester || "?")}</dd></div>
-    <div><dt>用途</dt><dd>${esc(r.purpose || "未说明")}</dd></div>`;
-  const chips = r.mode === "sign" ? `<span class="chip warn-chip">SSH 签名</span>` : "";
+  const mode = (r.mode || "").trim().toLowerCase();
+  const isSignReq = mode === "sign" || !!(r.public_key && r.public_key.trim());
+  const isUnsupportedMode = !isSignReq && mode !== "" && mode !== "write";
   const isItemsReq = r.item === "#items";
-  const isBundleReq = (r.item || "").trim() === "#bundle";
-  const body = isBundleReq
+  const isBundleReq = (r.item || "").trim().toLowerCase() === "#bundle";
+  const isEphemeral = (r.delivery || "").trim().toLowerCase() === "ephemeral";
+  const isFileDelivery = !isSignReq && !isUnsupportedMode && !isItemsReq && !isBundleReq && !isEphemeral;
+  const leaseLabel = isEphemeral ? fmtLeaseTtl(r.lease_ttl) : "";
+  const items = Array.isArray(r.items) ? r.items : [];
+
+  const metaParts = [
+    `<div><dt>来源</dt><dd class="mono">${esc(r.requester || "?")}</dd></div>`,
+    `<div><dt>用途</dt><dd>${esc(r.purpose || "未说明")}</dd></div>`,
+  ];
+  if (isSignReq) {
+    if (r.ssh_user) metaParts.push(`<div><dt>SSH 账号</dt><dd class="mono">${esc(r.ssh_user)}</dd></div>`);
+    if (r.cert_ttl > 0) metaParts.push(`<div><dt>证书有效期</dt><dd>${esc(fmtLeaseTtl(r.cert_ttl))}</dd></div>`);
+  } else if (!isItemsReq && !isUnsupportedMode) {
+    if (isFileDelivery) {
+      metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">落盘写入（会留在本机磁盘，请在手机上批准）</dd></div>`);
+    } else if (isEphemeral) {
+      metaParts.push(`<div><dt>交付方式</dt><dd class="ok">不落盘（仅交给子进程）</dd></div>`);
+    } else {
+      metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">非临时交付（请在手机上处理）</dd></div>`);
+    }
+    if (r.target) {
+      metaParts.push(`<div><dt>目标路径</dt><dd class="mono">${esc(r.target)}</dd></div>`);
+    } else if (isFileDelivery) {
+      metaParts.push(`<div><dt>目标路径</dt><dd class="warn">未指定路径（落盘）</dd></div>`);
+    }
+    if (leaseLabel) {
+      metaParts.push(`<div><dt>免批租约</dt><dd>${esc(leaseLabel)}</dd></div>`);
+    }
+  }
+  const meta = metaParts.join("\n    ");
+
+  const chipList = [];
+  if (isSignReq) chipList.push(`<span class="chip warn-chip">SSH 签名</span>`);
+  if (isUnsupportedMode) chipList.push(`<span class="chip warn-chip">未知模式</span>`);
+  if (isFileDelivery) chipList.push(`<span class="chip danger-chip">落盘写入</span>`);
+  if (!isSignReq && !isUnsupportedMode && !isItemsReq && isEphemeral) chipList.push(`<span class="chip ok">不落盘</span>`);
+  if (leaseLabel) chipList.push(`<span class="chip warn-chip">租约 ${esc(leaseLabel)}</span>`);
+  if (items.length > 0) chipList.push(`<span class="chip accent">${items.length} 条变量</span>`);
+  const chips = chipList.join(" ");
+
+  const itemsBlock = items.length > 0
+    ? `<div class="req-items"><div class="req-items-title">请求条目</div><ul>${
+        items.map((it) => {
+          const fieldSuffix = it.field ? ` <span class="muted">(${esc(it.field)})</span>` : "";
+          return `<li class="mono">${esc(it.env || "?")} = ${esc(it.item || "?")}${fieldSuffix}</li>`;
+        }).join("")
+      }</ul></div>`
+    : "";
+
+  const body = isSignReq
+    ? `<div class="req-actions">
+         <span class="small muted">SSH 签名请求请在手机上批准</span>
+         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
+       </div>`
+    : isUnsupportedMode
+    ? `<div class="req-actions">
+         <span class="small muted">桌面端不支持该请求模式，请在手机上批准</span>
+         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
+       </div>`
+    : isBundleReq
     ? `<div class="req-actions">
          <span class="small muted">批量请求请在 Android 上批准</span>
+         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
+       </div>`
+    : isFileDelivery
+    ? `<div class="req-actions">
+         <span class="small danger-text">落盘写入请求请在手机上批准</span>
          <button type="button" class="btn quiet danger deny-btn">拒绝</button>
        </div>`
     : isItemsReq
@@ -37,13 +107,19 @@ function pendingCard(r, freshIds) {
            <button type="button" class="seg-btn" data-field="note">备注</button>
          </div>
        </div>`;
-  return `<article class="req-card${freshIds.includes(r.request_id) ? " fresh" : ""}" data-rid="${esc(r.request_id)}" data-exp="${esc(r.expires_at)}" data-ttl="${ttl}">
+  const cardClasses = [
+    "req-card",
+    freshIds.includes(r.request_id) ? "fresh" : "",
+    isFileDelivery ? "file-delivery" : "",
+  ].filter(Boolean).join(" ");
+  return `<article class="${cardClasses}" data-rid="${esc(r.request_id)}" data-exp="${esc(r.expires_at)}" data-ttl="${ttl}">
     <div class="req-top">
       <span class="req-item">${esc(isBundleReq ? "批量请求（#bundle）" : (isItemsReq ? "条目清单" : r.item))}</span>
       <span class="req-ttl">${ic("clock")}<span data-countdown></span></span>
     </div>
     <dl class="req-meta">${meta}</dl>
-    ${chips ? `<div style="margin-top:8px">${chips}</div>` : ""}
+    ${chips ? `<div class="req-chips">${chips}</div>` : ""}
+    ${itemsBlock}
     <div class="req-bar"><i></i></div>
     ${body}
   </article>`;
@@ -125,7 +201,7 @@ async function renderPending(freshIds = []) {
   if (!state.status?.paired) return;
   const list = state.pending;
   const wrap = $("pending-list");
-  const key = list.map((r) => r.request_id + ":" + r.item).join("|");
+  const key = list.map((r) => [r.request_id, r.item, r.mode, r.delivery, r.target, r.lease_ttl, (r.items || []).length].join(":")).join("|");
   if (!list.length) {
     wrap.innerHTML = `<div class="empty"><div class="glyph">${ic("shield-check")}</div>
       现在没有等待批准的请求<div class="hint">窗口留在托盘；新请求到达时自动弹出并提醒</div></div>`;

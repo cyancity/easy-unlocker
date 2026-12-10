@@ -165,11 +165,17 @@ token 拿不到时停下来问用户，不要扫全盘找。
 `--for` 必需，并且**必须选一种放出方式**：`--write-to`（落盘）或 `--exec`（不落盘），二者互斥。默认 TTL 300 秒，上限 3600。
 
 ```bash
-# 1) 落盘：值写进文件，会留在本机
+# 1) 落盘：整文件写入（会留在本机）
 ./dist/easyGet env MY_API_KEY \
   --write-to /tmp/easy-unlocker.env \
   --for '说明用途' \
   --ttl 3600
+
+# 1b) 落盘单键更新：只原子更新 .env 里的指定键，原样保留其它行与注释
+./dist/easyGet env WEBHOOK_SECRET \
+  --write-to /path/to/app/.env \
+  --write-env-key WEBHOOK_SECRET \
+  --for '更新本地桥接配置中的 Webhook 密钥'
 
 # 2) 不落盘：值只交给子进程
 ./dist/easyGet env MY_SERVICE_TOKEN \
@@ -183,7 +189,8 @@ token 拿不到时停下来问用户，不要扫全盘找。
 |---|---|
 | 程序从环境变量读密钥；跑完就不要了 | `--exec`（不落盘） |
 | 需要给程序一个**文件路径**（oci 的 `key_file`、`ssh -i` 这类） | `--exec` + `$EASYGET_SECRET_FD` |
-| 确实要一个文件留在本机（如给别的进程读的 `.env`） | `--write-to`（会落盘） |
+| 确实要整文件落盘留在本机 | `--write-to`（会落盘，覆盖整个文件） |
+| 只需要更新已有 `.env` 里的单个键 | `--write-to <path> --write-env-key <KEY>`（会落盘，临时文件+原子替换、私有权限、保留其它行，每次必经手机确认且不支持 `--lease`） |
 | 私钥类（PEM、私钥文件） | 优先 `--exec`；非要落盘时让用户知道 |
 
 **值在备注里还是密码里**：每条凭据分两栏——「密码」放短值（token、密码），「备注」放长文本（SSH 私钥、整段 `.env`）。不给 `--field` 时批准端自己挑：有密码放密码，没密码放备注。
@@ -218,9 +225,9 @@ easyGet env MY_API_KEY --exec 'powershell.exe -NoProfile -File job.ps1' --for '�
 
 `job.ps1` 内用 `$env:EASYGET_SECRET` 或 `$env:EASYGET_SECRET_FD`，不要在外层提前展开凭据变量。Windows 路径可直接传给 `--write-to`，无需转换为 `/mnt/c/...`。
 
-落盘时成功只打印 `已完成`，值在 `--write-to` 文件里（`0600`）。不要 `cat` 该文件到对话。
+落盘时成功只打印 `已完成`，值在 `--write-to` 文件里（Unix `0600` / Windows 私有 ACL；配合 `--write-env-key <KEY>` 时仅原子更新该键并保留原文件其余行）。不要 `cat` 该文件到对话。
 
-拒绝 / 过期 / 失败：非零退出。公网长轮询大约 2 分钟会被掐，终端可能报 `Broker 请求失败`——这是已知限制；手机待批准会在约 1 秒内一起消失。要批完就在掐线前在手机上点。
+拒绝 / 过期 / 失败：非零退出。`easyGet` 发起请求时携带幂等键 `request_key`，代理或网络中途掐断长轮询后会在 Broker 的 15 秒断线宽限期内自动重连续等原请求，不会在手机端重复弹窗；若代理空闲超时频繁掐线且本机可直连 Broker，可加 `--no-proxy`（或 `EASYGET_NO_PROXY=1`）。
 
 条目名只是请求提示，不必和库里名称相同；对不上时用户在手机上手选。
 
