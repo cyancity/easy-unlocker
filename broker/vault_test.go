@@ -128,7 +128,7 @@ func TestVaultSinceRev(t *testing.T) {
 	if status, got := getVaultRev(t, httpServer.URL, approver, "?since_rev=0"); status != http.StatusOK || got.Blob != "one" || got.Rev != 1 {
 		t.Fatalf("changed since_rev status=%d body=%+v", status, got)
 	}
-	for _, bad := range []string{"-1", "abc", "1.5"} {
+	for _, bad := range []string{"-1", "abc", "1.5", "+1", "1234567890123456"} {
 		if status, _ := getVaultRev(t, httpServer.URL, approver, "?since_rev="+bad); status != http.StatusBadRequest {
 			t.Fatalf("since_rev=%s status=%d", bad, status)
 		}

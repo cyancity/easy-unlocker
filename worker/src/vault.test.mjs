@@ -130,7 +130,7 @@ test("since_rev returns 304 when unchanged and full body otherwise", async () =>
   const changed = await call(storage, "GET", "approver", { query: "?since_rev=0" });
   assert.equal(changed.status, 200);
   assert.equal(changed.body.rev, 1);
-  for (const bad of ["-1", "abc", "1.5", "+1"]) {
+  for (const bad of ["-1", "abc", "1.5", "+1", "1234567890123456"]) {
     assert.equal((await call(storage, "GET", "approver", { query: `?since_rev=${bad}` })).status, 400);
   }
 });

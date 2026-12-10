@@ -125,7 +125,7 @@ func parseRev(raw string) (value int64, present bool, ok bool) {
 	if raw == "" {
 		return 0, false, true
 	}
-	if strings.Trim(raw, "0123456789") != "" {
+	if len(raw) > 15 || strings.Trim(raw, "0123456789") != "" {
 		return 0, true, false
 	}
 	parsed, err := strconv.ParseInt(raw, 10, 64)
