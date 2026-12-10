@@ -223,11 +223,19 @@ func TestEnvWriteEnvKeyValidationRejectsBadFlagsBeforeBroker(t *testing.T) {
 	httpServer, notifications := listBroker(t)
 	settings := cli.Settings{BrokerURL: httpServer.URL, PairingToken: "pairing-token", Requester: "agent@example-host"}
 	envPath := filepath.Join(t.TempDir(), ".env")
+	orig := "KEEP_ME=untouched\n"
+	if err := os.WriteFile(envPath, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	cases := []struct {
 		name string
 		args []string
 	}{
+		{"explicit empty write-env-key", []string{"--write-to", envPath, "--write-env-key", "", "--for", "test"}},
+		{"explicit whitespace write-env-key", []string{"--write-to", envPath, "--write-env-key", "   ", "--for", "test"}},
+		{"explicit padded key", []string{"--write-to", envPath, "--write-env-key", " MY_KEY ", "--for", "test"}},
+		{"explicit newline key", []string{"--write-to", envPath, "--write-env-key", "MY_KEY\n", "--for", "test"}},
 		{"missing write-to", []string{"--write-env-key", "MY_KEY", "--for", "test"}},
 		{"combined with exec", []string{"--exec", "true", "--write-env-key", "MY_KEY", "--for", "test"}},
 		{"combined with lease", []string{"--write-to", envPath, "--write-env-key", "MY_KEY", "--lease", "2h", "--for", "test"}},
@@ -244,5 +252,9 @@ func TestEnvWriteEnvKeyValidationRejectsBadFlagsBeforeBroker(t *testing.T) {
 	case n := <-notifications:
 		t.Fatalf("validation errors must not contact broker, got: %+v", n)
 	case <-time.After(150 * time.Millisecond):
+	}
+	got, _ := os.ReadFile(envPath)
+	if string(got) != orig {
+		t.Fatalf("existing .env modified after rejected flags: %q", string(got))
 	}
 }

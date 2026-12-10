@@ -268,7 +268,13 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 	if flags.purpose == "" {
 		return false, errors.New("--for 是必需的")
 	}
-	envKey, err := resolveWriteEnvKey(*writeEnvKey, *writeTo, *execCmd)
+	writeEnvKeySet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "write-env-key" {
+			writeEnvKeySet = true
+		}
+	})
+	envKey, err := resolveWriteEnvKey(writeEnvKeySet, *writeEnvKey, *writeTo, *execCmd)
 	if err != nil {
 		return false, err
 	}
@@ -429,10 +435,12 @@ func resolveReleaseTarget(writeTo, execCommand string) (string, string, error) {
 	}
 }
 
-func resolveWriteEnvKey(writeEnvKey, writeTo, execCommand string) (string, error) {
-	key := strings.TrimSpace(writeEnvKey)
-	if key == "" {
+func resolveWriteEnvKey(set bool, writeEnvKey, writeTo, execCommand string) (string, error) {
+	if !set {
 		return "", nil
+	}
+	if strings.TrimSpace(writeEnvKey) == "" {
+		return "", errors.New("--write-env-key 不能为空")
 	}
 	if strings.TrimSpace(execCommand) != "" {
 		return "", errors.New("--write-env-key 不能与 --exec 同时使用")
@@ -440,10 +448,10 @@ func resolveWriteEnvKey(writeEnvKey, writeTo, execCommand string) (string, error
 	if strings.TrimSpace(writeTo) == "" {
 		return "", errors.New("--write-env-key 需要配合 --write-to <path> 指定目标 .env 文件")
 	}
-	if err := protocol.ValidateEnvName(key); err != nil {
+	if err := protocol.ValidateEnvName(writeEnvKey); err != nil {
 		return "", errors.New("--write-env-key 键名无效（仅允许 ASCII 字母/数字/下划线，且不能以数字开头）")
 	}
-	return key, nil
+	return writeEnvKey, nil
 }
 
 func runGeneric(settings cli.Settings, item string, args []string) error {

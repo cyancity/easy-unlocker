@@ -105,6 +105,12 @@ func TestWindowsVerifyAgentPeerRejectsInvalidAndAcceptsCurrentProcess(t *testing
 	if err := verifyWindowsPeerPID(0); err == nil {
 		t.Fatal("verifyWindowsPeerPID accepted pid 0")
 	}
+	if err := verifyWindowsPeerPID(4); err == nil {
+		t.Fatal("verifyWindowsPeerPID accepted System pid 4")
+	}
+	if err := verifyWindowsPeerPID(0xFFFFFFFC); err == nil {
+		t.Fatal("verifyWindowsPeerPID accepted non-existent pid")
+	}
 	if err := verifyWindowsPeerPID(uint32(os.Getpid())); err != nil {
 		t.Fatalf("verifyWindowsPeerPID(self) failed: %v", err)
 	}
