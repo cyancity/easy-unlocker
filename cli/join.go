@@ -19,7 +19,7 @@ import (
 	"github.com/cyancity/easy-unlocker/internal/boxpayload"
 )
 
-const joinSASDomain = "eu-join/v1"
+const joinSASDomain = "eu-join/v2"
 
 // JoinGrant is the sealed payload returned after the approver accepts a join request.
 type JoinGrant struct {
@@ -51,14 +51,17 @@ func ParseJoinURL(raw string) (string, string, error) {
 }
 
 // ComputeJoinSAS derives the 6-digit human verification code:
-// first 6 decimal digits of SHA-256("eu-join/v1" | session | pub), formatted as "XXXX XX".
-func ComputeJoinSAS(session, pub string) string {
+// first 6 decimal digits of SHA-256("eu-join/v2" | session | pub | broker_nonce), formatted as "XXXX XX".
+// Binding the broker-assigned random nonce prevents offline SAS grinding by an attacker.
+func ComputeJoinSAS(session, pub, brokerNonce string) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(joinSASDomain))
 	_, _ = h.Write([]byte("|"))
 	_, _ = h.Write([]byte(strings.TrimSpace(session)))
 	_, _ = h.Write([]byte("|"))
 	_, _ = h.Write([]byte(strings.TrimSpace(pub)))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(strings.TrimSpace(brokerNonce)))
 	sum := h.Sum(nil)
 	code := binary.BigEndian.Uint32(sum[:4]) % 1000000
 	return fmt.Sprintf("%04d %02d", code/100, code%100)
@@ -91,7 +94,6 @@ func RunJoin(ctx context.Context, opts JoinOptions) (string, JoinGrant, error) {
 	}
 	session := hex.EncodeToString(sesBytes)
 	pub := kp.PublicBase64()
-	sas := ComputeJoinSAS(session, pub)
 
 	name := strings.TrimSpace(opts.DeviceName)
 	if name == "" {
@@ -123,9 +125,14 @@ func RunJoin(ctx context.Context, opts JoinOptions) (string, JoinGrant, error) {
 		return "", JoinGrant{}, fmt.Errorf("提交加入申请失败（HTTP %d）", resp.StatusCode)
 	}
 	var submitOut struct {
-		ExpiresAt string `json:"expires_at"`
+		ExpiresAt   string `json:"expires_at"`
+		BrokerNonce string `json:"broker_nonce"`
 	}
 	_ = json.Unmarshal(raw, &submitOut)
+	if strings.TrimSpace(submitOut.BrokerNonce) == "" {
+		return "", JoinGrant{}, errors.New("网关未返回 broker_nonce，请升级网关后重试")
+	}
+	sas := ComputeJoinSAS(session, pub, submitOut.BrokerNonce)
 	if opts.OnSubmitted != nil {
 		opts.OnSubmitted(sas, submitOut.ExpiresAt)
 	}

@@ -233,6 +233,7 @@ fun LeaseSelectorBlock(
 fun JoinRequestCard(
     req: JoinRequest,
     now: Long,
+    duplicateWarning: Boolean = false,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
 ) {
@@ -243,12 +244,21 @@ fun JoinRequestCard(
             .padding(bottom = 14.dp)
             .clip(RoundedCornerShape(Dimens.rCard))
             .background(Tokens.surface)
-            .border(1.dp, Tokens.accent, RoundedCornerShape(Dimens.rCard))
+            .border(1.dp, if (duplicateWarning) Tokens.warnText else Tokens.accent, RoundedCornerShape(Dimens.rCard))
             .padding(16.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
             Text("新设备申请加入", color = Tokens.fg, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             Chip("剩余 ${remain}s", warn = remain < 60)
+        }
+        if (duplicateWarning) {
+            Text(
+                "注意：当前存在校验码相同或设备名相同的其他待批申请，请务必核对终端画面后再决定",
+                color = Tokens.warnText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 8.dp),
+            )
         }
         Text(
             "设备名：${req.name} · 来源 IP：${req.remoteIp}",

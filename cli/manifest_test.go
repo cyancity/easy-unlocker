@@ -109,3 +109,51 @@ func TestConfigLeaseKeyParsing(t *testing.T) {
 		t.Fatal("expected error for lease > 8h")
 	}
 }
+
+func TestManifestG7BOMInlineCommentsAndEmptyItem(t *testing.T) {
+	bomContent := "\xef\xbb\xbf# header comment\r\n" +
+		"OPENAI_API_KEY # inline comment on shorthand\r\n" +
+		"STRIPE_KEY = stripe-prod # inline comment after item\r\n" +
+		"DEPLOY_KEY = deploy-ssh field=note # inline comment after field\r\n" +
+		"HASH_ITEM = app#prod # literal hash without leading space kept\r\n"
+	items, err := ParseManifestBytes([]byte(bomContent), ".easyget")
+	if err != nil {
+		t.Fatalf("ParseManifestBytes with BOM & inline comments: %v", err)
+	}
+	if len(items) != 4 {
+		t.Fatalf("got %d items, want 4: %+v", len(items), items)
+	}
+	if items[0].Env != "OPENAI_API_KEY" || items[0].Item != "OPENAI_API_KEY" {
+		t.Fatalf("item[0] = %+v", items[0])
+	}
+	if items[1].Env != "STRIPE_KEY" || items[1].Item != "stripe-prod" {
+		t.Fatalf("item[1] = %+v", items[1])
+	}
+	if items[2].Env != "DEPLOY_KEY" || items[2].Item != "deploy-ssh" || items[2].Field != protocol.FieldNote {
+		t.Fatalf("item[2] = %+v", items[2])
+	}
+	if items[3].Env != "HASH_ITEM" || items[3].Item != "app#prod" {
+		t.Fatalf("item[3] = %+v", items[3])
+	}
+
+	// BOM directly before first entry (no leading comment).
+	directBOM, err := ParseManifestBytes([]byte("\xef\xbb\xbfAPI_KEY = prod-key\n"), ".easyget")
+	if err != nil || len(directBOM) != 1 || directBOM[0].Env != "API_KEY" || directBOM[0].Item != "prod-key" {
+		t.Fatalf("direct BOM parse = (%+v, %v)", directBOM, err)
+	}
+
+	// Missing item name cases must fail with line number.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"empty_before_field", "FOO = field=note\n"},
+		{"empty_before_comment", "FOO = # comment only\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseManifestBytes([]byte(tc.raw), ".easyget"); err == nil || !strings.Contains(err.Error(), ":1:") {
+				t.Fatalf("%s: err = %v, want line-numbered error", tc.name, err)
+			}
+		})
+	}
+}
