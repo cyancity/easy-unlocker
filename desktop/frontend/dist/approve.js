@@ -18,7 +18,7 @@ function pendingCard(r, freshIds) {
   const mode = (r.mode || "").trim().toLowerCase();
   const isSignReq = mode === "sign" || !!(r.public_key && r.public_key.trim());
   const isUnsupportedMode = !isSignReq && mode !== "" && mode !== "write";
-  const isItemsReq = (r.item || "").trim().toLowerCase() === "#items";
+  const isItemsReq = r.item === "#items";
   const isBundleReq = (r.item || "").trim().toLowerCase() === "#bundle";
   const isEphemeral = (r.delivery || "").trim().toLowerCase() === "ephemeral";
   const isFileDelivery = !isSignReq && !isUnsupportedMode && !isItemsReq && !isBundleReq && !isEphemeral;

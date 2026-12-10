@@ -68,7 +68,7 @@ func (a *App) Approve(requestID, itemName, field string) error {
 	}
 	var value []byte
 	err = a.withVault(func(v *vault) error {
-		if target.Item == protocol.ReservedListItem {
+		if isCanonicalListItem(target.Item) {
 			value = a.itemListWire(v)
 			return nil
 		}
@@ -138,6 +138,10 @@ func safeSingleEnvName(itemName string) string {
 	return "EASYGET_SECRET"
 }
 
+func isCanonicalListItem(item string) bool {
+	return item == protocol.ReservedListItem
+}
+
 func validateApproveTarget(target *pendingView) error {
 	if target == nil {
 		return errors.New("请求已不在（过期或被其它设备处理）")
@@ -152,9 +156,11 @@ func validateApproveTarget(target *pendingView) error {
 	if protocol.IsBundleItemName(target.Item) {
 		return errors.New("批量请求请在 Android 上批准")
 	}
-	isItems := strings.EqualFold(protocol.TrimSpaceOrFormat(target.Item), protocol.ReservedListItem)
+	if protocol.IsReservedItemName(target.Item) && !isCanonicalListItem(target.Item) {
+		return errors.New("保留条目名格式不规范，已拒绝批准")
+	}
 	delivery := strings.ToLower(protocol.TrimSpaceOrFormat(target.Delivery))
-	if !isItems && delivery != protocol.DeliveryEphemeral {
+	if !isCanonicalListItem(target.Item) && delivery != protocol.DeliveryEphemeral {
 		return errors.New("落盘写入请求请在手机上批准")
 	}
 	return nil
