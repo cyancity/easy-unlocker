@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,26 +47,29 @@ type ServerConfig struct {
 	VaultFile string
 	// TrustProxyHeader 可选反代 IP 头（如 X-Forwarded-For / CF-Connecting-IP），用于记录 join 来源 IP。
 	TrustProxyHeader string
+	// TrustProxyCIDRs 可信反代来源网段/IP 列表（默认空：不信任任何转发头，直接使用 RemoteAddr）。
+	TrustProxyCIDRs []string
 	// JoinLinksFile 是 join-link 哈希表的持久化文件（仅存 SHA-256 哈希，不存明文 join_id）；空则仅内存。
 	JoinLinksFile string
 }
 
 type Server struct {
-	pairingToken     []byte
-	adminToken       []byte
-	decisionKey      []byte
-	store            SecretStore
-	notifier         Notifier
-	audit            AuditSink
-	maxTTL           time.Duration
-	notifyTimeout    time.Duration
-	deviceFile       string
-	fcm              *FCMClient
-	maxPending       int
-	version          string
-	trustProxyHeader string
-	joinLinksFile    string
-	join             *joinState
+	pairingToken       []byte
+	adminToken         []byte
+	decisionKey        []byte
+	store              SecretStore
+	notifier           Notifier
+	audit              AuditSink
+	maxTTL             time.Duration
+	notifyTimeout      time.Duration
+	deviceFile         string
+	fcm                *FCMClient
+	maxPending         int
+	version            string
+	trustProxyHeader   string
+	trustProxyPrefixes []netip.Prefix
+	joinLinksFile      string
+	join               *joinState
 
 	mu        sync.Mutex
 	pending   map[string]*pendingRequest
@@ -207,26 +211,31 @@ func NewServer(config ServerConfig) (*Server, error) {
 	if config.NotifyTimeout <= 0 {
 		config.NotifyTimeout = defaultNotifyTimeout
 	}
+	trustProxyPrefixes, err := parseTrustProxyCIDRs(config.TrustProxyCIDRs)
+	if err != nil {
+		return nil, err
+	}
 	decisionKey := make([]byte, 32)
 	if _, err := rand.Read(decisionKey); err != nil {
 		return nil, errors.New("cannot initialize decision signer")
 	}
 	s := &Server{
-		pairingToken:     []byte(config.PairingToken),
-		adminToken:       []byte(config.AdminToken),
-		decisionKey:      decisionKey,
-		store:            config.Store,
-		notifier:         config.Notifier,
-		audit:            config.Audit,
-		maxTTL:           config.MaxTTL,
-		notifyTimeout:    config.NotifyTimeout,
-		deviceFile:       strings.TrimSpace(config.DeviceFile),
-		vaultFile:        strings.TrimSpace(config.VaultFile),
-		fcm:              config.FCM,
-		version:          config.Version,
-		trustProxyHeader: strings.TrimSpace(config.TrustProxyHeader),
-		joinLinksFile:    strings.TrimSpace(config.JoinLinksFile),
-		join:             newJoinState(),
+		pairingToken:       []byte(config.PairingToken),
+		adminToken:         []byte(config.AdminToken),
+		decisionKey:        decisionKey,
+		store:              config.Store,
+		notifier:           config.Notifier,
+		audit:              config.Audit,
+		maxTTL:             config.MaxTTL,
+		notifyTimeout:      config.NotifyTimeout,
+		deviceFile:         strings.TrimSpace(config.DeviceFile),
+		vaultFile:          strings.TrimSpace(config.VaultFile),
+		fcm:                config.FCM,
+		version:            config.Version,
+		trustProxyHeader:   strings.TrimSpace(config.TrustProxyHeader),
+		trustProxyPrefixes: trustProxyPrefixes,
+		joinLinksFile:      strings.TrimSpace(config.JoinLinksFile),
+		join:               newJoinState(),
 		maxPending:       defaultMaxPending,
 		pending:          make(map[string]*pendingRequest),
 		pendingByKey:     make(map[string]*pendingRequest),

@@ -179,8 +179,18 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
   const effective = reused ?? record;
   const effectiveId = effective.id;
   if (!reused) {
-    // 只记数量（token 本身是秘密）：0 说明没有设备注册过推送令牌
-    console.log("push targets:", pushTokens.length);
+    // 只记元数据（不记条目名或推送令牌），对齐 Go Broker 的脱敏审计日志。
+    console.log(
+      JSON.stringify({
+        event: "request_created",
+        request_id: effectiveId,
+        tenant,
+        is_bundle: isBundleItemName(itemName),
+        item_count: record.items?.length ?? 0,
+        lease_ttl: record.leaseTTL,
+        push_targets: pushTokens.length,
+      }),
+    );
     try {
       for (const pushToken of pushTokens) {
         await sendFcm(env.EASY_UNLOCKER_FCM_CREDENTIALS, pushToken, effectiveId, new URL(request.url).origin);

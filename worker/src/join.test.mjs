@@ -27,6 +27,7 @@ import {
   JOIN_MAX_PENDING_PER_LINK,
   JOIN_MAX_PER_IP_PER_HOUR,
   JOIN_MAX_PER_LINK_PER_HOUR,
+  JOIN_RATE_WINDOW_MS,
   JOIN_REQUEST_TTL_MS,
   JOIN_TERMINAL_RETENTION_MS,
   JoinCore,
@@ -453,4 +454,108 @@ test("worker HTTP routing enforces auth, CF-Connecting-IP only, empty poll 404, 
   assert.ok(auditJson.includes("join_request_created"));
   assert.equal(auditJson.includes(joinId), false);
   assert.equal(auditJson.includes(pubB64), false);
+});
+
+test("JoinCore N1/N3: full IP table fails closed without evicting blocked IPs, avoids O(N^2) txn.list, and schedules alarm on 403/409", async () => {
+  const baseStorage = new AsyncTransactionalStorage();
+  baseStorage.delay = () => Promise.resolve();
+  let ipListCalls = 0;
+  let ipListKeysRead = 0;
+  const wrapOps = (ops) => ({
+    get: (k) => ops.get(k),
+    put: (k, v) => ops.put(k, v),
+    delete: (k) => ops.delete(k),
+    async list(options) {
+      const m = await ops.list(options);
+      if (options?.prefix === "jrate_ip:") {
+        ipListCalls++;
+        ipListKeysRead += m.size;
+      }
+      return m;
+    },
+  });
+  const countedStorage = {
+    ...wrapOps(baseStorage),
+    transaction: (closure) => baseStorage.transaction((txn) => closure(wrapOps(txn))),
+  };
+
+  let now = 1_700_000_000_000;
+  const alarms = [];
+  const core = new JoinCore(countedStorage, {
+    now: () => now,
+    seal: async () => "v2.sealed",
+    prepareRequesterDevice: (tenant, name) => ({ token: "tok", name, storageKey: "dev:tok", record: { tenant, name } }),
+    approverPushTokens: async () => [],
+    scheduleAlarm: async (deadline) => {
+      alarms.push(deadline);
+    },
+  });
+
+  const created = await core.createOrRotateLink("tenant-a", false);
+  const joinId = created.body.join_id;
+  const { pubB64 } = await generateX25519Pair();
+
+  // 1) Block 203.0.113.1 via 10 invalid join_id probes (also verifies N3 alarm scheduled on 403).
+  const blockedIp = "203.0.113.1";
+  for (let i = 0; i < JOIN_MAX_PER_IP_PER_HOUR; i++) {
+    const r = await core.submitJoin({
+      joinId: "INVALIDJOINID0000000000000",
+      session: `sess-block-w-${String(i).padStart(8, "0")}`,
+      pub: pubB64,
+      name: "probe",
+      remoteIp: blockedIp,
+    });
+    assert.equal(r.status, 403);
+  }
+  assert.ok(alarms.length >= 1, "403 probe must schedule alarm for rate-limit cleanup");
+
+  const beforeFlood = await core.submitJoin({
+    joinId,
+    session: "sess-blocked-before-0001",
+    pub: pubB64,
+    name: "probe",
+    remoteIp: blockedIp,
+  });
+  assert.equal(beforeFlood.status, 429);
+
+  // 2) Flood with 4096 distinct IPv6 addresses: fills remaining 4095 slots, then fails closed with 429.
+  let flood403 = 0;
+  let flood429 = 0;
+  for (let i = 1; i <= 4100; i++) {
+    const r = await core.submitJoin({
+      joinId: "INVALIDJOINID0000000000000",
+      session: `sess-flood-w-${String(i).padStart(8, "0")}`,
+      pub: pubB64,
+      name: "flood",
+      remoteIp: `2001:db8::${i.toString(16)}`,
+    });
+    if (r.status === 403) flood403++;
+    else if (r.status === 429) flood429++;
+    else assert.fail(`unexpected status during flood: ${r.status}`);
+  }
+  assert.equal(flood403, 4095, "remaining 4095 slots filled");
+  assert.equal(flood429, 5, "overflow IPs fail closed with 429");
+  assert.ok(ipListCalls <= 2, `expected <= 2 jrate_ip list calls during 4100-IP flood, got ${ipListCalls}`);
+  assert.ok(ipListKeysRead <= 4096, `expected <= 4096 jrate_ip keys scanned, got ${ipListKeysRead}`);
+
+  // 3) Originally blocked IP MUST still be blocked (never evicted by flood).
+  const afterFlood = await core.submitJoin({
+    joinId,
+    session: "sess-blocked-after-00001",
+    pub: pubB64,
+    name: "probe",
+    remoteIp: blockedIp,
+  });
+  assert.equal(afterFlood.status, 429);
+
+  // 4) After 1-hour rate window passes, expired keys are swept and new IP succeeds.
+  now += JOIN_RATE_WINDOW_MS + 60_000;
+  const recovered = await core.submitJoin({
+    joinId,
+    session: "sess-recovered-after-001",
+    pub: pubB64,
+    name: "ok",
+    remoteIp: "2001:db8:abcd::1",
+  });
+  assert.equal(recovered.status, 200);
 });

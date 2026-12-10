@@ -40,6 +40,10 @@ func pairApproverForTenant(t *testing.T, baseURL, name, vaultID string) string {
 
 func newJoinTestServerWithConfig(t *testing.T, trustHeader, joinLinksFile string) (*Server, *httptest.Server, *chanNotifier, *recordingAudit, string) {
 	t.Helper()
+	var trustCIDRs []string
+	if trustHeader != "" {
+		trustCIDRs = []string{"127.0.0.1/32", "::1/128"}
+	}
 	notifier := &chanNotifier{ch: make(chan Notification, 64)}
 	audit := &recordingAudit{}
 	srv, err := NewServer(ServerConfig{
@@ -50,6 +54,7 @@ func newJoinTestServerWithConfig(t *testing.T, trustHeader, joinLinksFile string
 		Audit:            audit,
 		MaxTTL:           time.Minute,
 		TrustProxyHeader: trustHeader,
+		TrustProxyCIDRs:  trustCIDRs,
 		JoinLinksFile:    joinLinksFile,
 	})
 	if err != nil {
@@ -458,9 +463,9 @@ func TestBrokerJoinRateLimitsProxyAndPersistence(t *testing.T) {
 		if r11.StatusCode != http.StatusTooManyRequests {
 			t.Fatalf("11th request from same IP status=%d, want 429", r11.StatusCode)
 		}
-		srv.mu.Lock()
+		srv.join.mu.Lock()
 		ipKeyCount := len(srv.join.ipRateHits)
-		srv.mu.Unlock()
+		srv.join.mu.Unlock()
 		if ipKeyCount != 1 {
 			t.Fatalf("spoofed XFF should not create extra ipRateHits keys, got %d", ipKeyCount)
 		}
@@ -492,7 +497,7 @@ func TestBrokerJoinRateLimitsProxyAndPersistence(t *testing.T) {
 				t.Fatalf("over-limit link req %d status=%d, want 429", i, r.StatusCode)
 			}
 		}
-		srv.mu.Lock()
+		srv.join.mu.Lock()
 		for ip, hits := range srv.join.ipRateHits {
 			if len(hits) == 0 {
 				t.Fatalf("429 leaked empty ipRateHits key for %q", ip)
@@ -501,7 +506,7 @@ func TestBrokerJoinRateLimitsProxyAndPersistence(t *testing.T) {
 		if len(srv.join.ipRateHits) != joinMaxPerLinkPerHour {
 			t.Fatalf("ipRateHits size = %d, want %d (no empty keys from 429)", len(srv.join.ipRateHits), joinMaxPerLinkPerHour)
 		}
-		srv.mu.Unlock()
+		srv.join.mu.Unlock()
 	})
 
 	t.Run("JoinLinksFile persists hashed join links across server restart without plaintext", func(t *testing.T) {
@@ -531,6 +536,125 @@ func TestBrokerJoinRateLimitsProxyAndPersistence(t *testing.T) {
 		r.Body.Close()
 		if r.StatusCode != http.StatusOK {
 			t.Fatalf("join after server restart status=%d, want 200", r.StatusCode)
+		}
+	})
+}
+
+func TestBrokerJoinRateTableFullProtectsBlockedIPAndMultiLineXFF(t *testing.T) {
+	t.Run("full IP table fails closed for new IPs and never unblocks a blocked IP", func(t *testing.T) {
+		srv, ts, _, _, approver := newJoinTestServer(t)
+		_, joinID := createJoinLink(t, ts.URL, approver, false)
+		kp, _ := boxpayload.Generate()
+		defer kp.Clear()
+
+		const blockedIP = "203.0.113.1"
+		var nowMu sync.Mutex
+		curNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		srv.join.nowFn = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return curNow
+		}
+
+		// 1) Exhaust hourly quota for blockedIP.
+		for i := 0; i < joinMaxPerIPPerHour; i++ {
+			r := submitJoinReq(t, ts.URL, "INVALIDJOINID0000000000000", fmt.Sprintf("sess-block-%08d", i), kp.PublicBase64(), "b", blockedIP)
+			r.Body.Close()
+			if r.StatusCode != http.StatusForbidden {
+				t.Fatalf("probe %d status=%d, want 403", i, r.StatusCode)
+			}
+		}
+		rBlocked := submitJoinReq(t, ts.URL, joinID, "sess-blocked-check-01", kp.PublicBase64(), "b", blockedIP)
+		rBlocked.Body.Close()
+		if rBlocked.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("blockedIP before flood status=%d, want 429", rBlocked.StatusCode)
+		}
+
+		// 2) Pre-fill table to maxTrackedJoinIPs with active entries, then flood with brand-new IPs.
+		srv.join.mu.Lock()
+		for i := 1; len(srv.join.ipRateHits) < maxTrackedJoinIPs; i++ {
+			srv.join.ipRateHits[fmt.Sprintf("2001:db8::%x", i)] = []time.Time{curNow}
+		}
+		srv.join.mu.Unlock()
+
+		for i := 0; i < 5; i++ {
+			rFlood := submitJoinReq(t, ts.URL, "INVALIDJOINID0000000000000", fmt.Sprintf("sess-flood-%08d", i), kp.PublicBase64(), "f", fmt.Sprintf("2001:db8:ffff::%x", i+1))
+			rFlood.Body.Close()
+			if rFlood.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("flood new IP %d when table full status=%d, want 429 fail-closed", i, rFlood.StatusCode)
+			}
+		}
+
+		// 3) Blocked IP MUST remain blocked (never evicted by flood).
+		rStillBlocked := submitJoinReq(t, ts.URL, joinID, "sess-blocked-after-01", kp.PublicBase64(), "b", blockedIP)
+		rStillBlocked.Body.Close()
+		if rStillBlocked.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("blockedIP after flood status=%d, want 429", rStillBlocked.StatusCode)
+		}
+
+		// 4) After 1-hour window passes, expired entries sweep cleanly and new IP succeeds.
+		nowMu.Lock()
+		curNow = curNow.Add(joinRateWindow + time.Minute)
+		nowMu.Unlock()
+		rRecovered := submitJoinReq(t, ts.URL, joinID, "sess-after-window-01", kp.PublicBase64(), "ok", "2001:db8:abcd::1")
+		rRecovered.Body.Close()
+		if rRecovered.StatusCode != http.StatusOK {
+			t.Fatalf("new IP after window expiry status=%d, want 200", rRecovered.StatusCode)
+		}
+	})
+
+	t.Run("multi-line XFF takes rightmost hop and untrusted RemoteAddr/empty CIDRs ignore XFF", func(t *testing.T) {
+		// 1) Empty TrustProxyCIDRs ignores XFF even if TrustProxyHeader is set.
+		srvNoCIDR, err := NewServer(ServerConfig{
+			PairingToken:     "pairing-token",
+			Store:            NewMapStore(map[string][]byte{}),
+			TrustProxyHeader: "X-Forwarded-For",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req1 := httptest.NewRequest(http.MethodPost, "/v1/pair/join", nil)
+		req1.RemoteAddr = "127.0.0.1:12345"
+		req1.Header.Add("X-Forwarded-For", "10.0.0.1")
+		req1.Header.Add("X-Forwarded-For", "203.0.113.10")
+		if got := srvNoCIDR.clientIP(req1); got != "127.0.0.1" {
+			t.Fatalf("empty TrustProxyCIDRs clientIP = %q, want 127.0.0.1", got)
+		}
+
+		// 2) Configured TrustProxyCIDRs trusts multi-line XFF ONLY from trusted proxy CIDR.
+		srvTrusted, err := NewServer(ServerConfig{
+			PairingToken:     "pairing-token",
+			Store:            NewMapStore(map[string][]byte{}),
+			TrustProxyHeader: "X-Forwarded-For",
+			TrustProxyCIDRs:  []string{"127.0.0.1/32", "10.10.0.0/16"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqMulti := httptest.NewRequest(http.MethodPost, "/v1/pair/join", nil)
+		reqMulti.RemoteAddr = "127.0.0.1:12345"
+		reqMulti.Header.Add("X-Forwarded-For", "10.0.0.1")
+		reqMulti.Header.Add("X-Forwarded-For", "192.0.2.5, 203.0.113.10")
+		if got := srvTrusted.clientIP(reqMulti); got != "203.0.113.10" {
+			t.Fatalf("multi-line XFF from trusted proxy = %q, want 203.0.113.10", got)
+		}
+
+		// 3) Request directly from untrusted RemoteAddr ignores forged multi-line XFF.
+		reqUntrusted := httptest.NewRequest(http.MethodPost, "/v1/pair/join", nil)
+		reqUntrusted.RemoteAddr = "198.51.100.77:54321"
+		reqUntrusted.Header.Add("X-Forwarded-For", "10.0.0.1")
+		reqUntrusted.Header.Add("X-Forwarded-For", "203.0.113.10")
+		if got := srvTrusted.clientIP(reqUntrusted); got != "198.51.100.77" {
+			t.Fatalf("XFF from untrusted RemoteAddr = %q, want 198.51.100.77", got)
+		}
+
+		// 4) Invalid CIDR rejected at NewServer.
+		if _, err := NewServer(ServerConfig{
+			PairingToken:    "pairing-token",
+			Store:           NewMapStore(map[string][]byte{}),
+			TrustProxyCIDRs: []string{"not-a-cidr"},
+		}); err == nil {
+			t.Fatal("expected NewServer to reject invalid TrustProxyCIDRs")
 		}
 	})
 }

@@ -1,12 +1,15 @@
 package broker
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,8 +30,11 @@ const (
 	joinMaxPerLinkPerHour = 10
 	joinMaxPerIPPerHour   = 10
 	joinRateWindow        = time.Hour
+	joinPruneInterval     = 30 * time.Second
 	maxTrackedJoinIPs     = 4096
+	maxJoinLinkBodyBytes  = 4096
 	joinStatusPending     = "pending"
+	joinStatusApproving   = "approving"
 	joinStatusApproved    = "approved"
 	joinStatusDenied      = "denied"
 	joinStatusExpired     = "expired"
@@ -67,12 +74,15 @@ type joinRequestRecord struct {
 }
 
 type joinState struct {
+	mu           sync.Mutex
 	linksByHash  map[string]joinLinkRecord
 	hashByTenant map[string]string
 	reqByID      map[string]*joinRequestRecord
 	reqBySession map[string]*joinRequestRecord
 	linkRateHits map[string][]time.Time
 	ipRateHits   map[string][]time.Time
+	lastPrune    time.Time
+	lastIPSweep  time.Time
 	nowFn        func() time.Time
 }
 
@@ -159,54 +169,104 @@ func saveRateHits(m map[string][]time.Time, key string, hits []time.Time) {
 	m[key] = hits
 }
 
-func parseValidIP(raw string) (string, bool) {
+func parseTrustProxyCIDRs(cidrs []string) ([]netip.Prefix, error) {
+	if len(cidrs) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, raw := range cidrs {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(item); err == nil {
+			out = append(out, p)
+			continue
+		}
+		if addr, err := netip.ParseAddr(item); err == nil {
+			unmapped := addr.Unmap()
+			out = append(out, netip.PrefixFrom(unmapped, unmapped.BitLen()))
+			continue
+		}
+		return nil, fmt.Errorf("invalid trust proxy CIDR or IP: %q", item)
+	}
+	return out, nil
+}
+
+func parseAddr(raw string) (netip.Addr, bool) {
 	candidate := strings.TrimSpace(raw)
 	if candidate == "" {
-		return "", false
+		return netip.Addr{}, false
 	}
 	if addr, err := netip.ParseAddr(candidate); err == nil {
-		return addr.Unmap().String(), true
+		return addr.Unmap(), true
 	}
 	if host, _, err := net.SplitHostPort(candidate); err == nil {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
-			return addr.Unmap().String(), true
+			return addr.Unmap(), true
 		}
 	}
-	return "", false
+	return netip.Addr{}, false
+}
+
+func (s *Server) isTrustedProxy(addr netip.Addr) bool {
+	if !addr.IsValid() || len(s.trustProxyPrefixes) == 0 {
+		return false
+	}
+	for _, p := range s.trustProxyPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // clientIP resolves the requester IP safely:
-//   - By default (trustProxyHeader == ""), proxy headers are completely ignored.
-//   - When trustProxyHeader is set: for X-Forwarded-For, take the RIGHTMOST hop appended
-//     by the trusted reverse proxy (never the attacker-controlled leftmost value);
-//     validate with netip.ParseAddr and fall back to r.RemoteAddr on invalid values.
+//   - Requires both trustProxyHeader and matching trustProxyPrefixes for r.RemoteAddr.
+//     When trustProxyPrefixes is empty (default), forwarded headers are never trusted.
+//   - Reads ALL header lines (r.Header.Values) and takes the RIGHTMOST non-empty hop
+//     so multi-line X-Forwarded-For spoofing cannot bypass rate limits.
 func (s *Server) clientIP(r *http.Request) string {
-	if hdr := strings.TrimSpace(s.trustProxyHeader); hdr != "" {
-		if val := strings.TrimSpace(r.Header.Get(hdr)); val != "" {
-			candidate := val
-			if strings.EqualFold(hdr, "X-Forwarded-For") {
-				parts := strings.Split(val, ",")
-				candidate = strings.TrimSpace(parts[len(parts)-1])
-			}
-			if ip, ok := parseValidIP(candidate); ok {
-				return ip
+	remoteAddr, remoteOK := parseAddr(r.RemoteAddr)
+	if hdr := strings.TrimSpace(s.trustProxyHeader); hdr != "" && remoteOK && s.isTrustedProxy(remoteAddr) {
+		lines := r.Header.Values(hdr)
+		isXFF := strings.EqualFold(hdr, "X-Forwarded-For")
+		for i := len(lines) - 1; i >= 0; i-- {
+			if isXFF {
+				parts := strings.Split(lines[i], ",")
+				for j := len(parts) - 1; j >= 0; j-- {
+					if addr, ok := parseAddr(parts[j]); ok {
+						return addr.String()
+					}
+				}
+			} else if addr, ok := parseAddr(lines[i]); ok {
+				return addr.String()
 			}
 		}
 	}
-	if ip, ok := parseValidIP(r.RemoteAddr); ok {
-		return ip
+	if remoteOK {
+		return remoteAddr.String()
 	}
 	return "unknown"
 }
 
-func (s *Server) pruneJoinStateLocked(now time.Time) {
+func (s *Server) sweepExpiredIPHitsLocked(now time.Time) {
+	cutoff := now.Add(-joinRateWindow)
+	for k, hits := range s.join.ipRateHits {
+		saveRateHits(s.join.ipRateHits, k, pruneWindow(hits, cutoff))
+	}
+	s.join.lastIPSweep = now
+}
+
+func (s *Server) pruneJoinStateLocked(now time.Time, force bool) {
+	if !force && !s.join.lastPrune.IsZero() && now.Sub(s.join.lastPrune) < joinPruneInterval {
+		return
+	}
 	cutoff := now.Add(-joinRateWindow)
 	for k, hits := range s.join.linkRateHits {
 		saveRateHits(s.join.linkRateHits, k, pruneWindow(hits, cutoff))
 	}
-	for k, hits := range s.join.ipRateHits {
-		saveRateHits(s.join.ipRateHits, k, pruneWindow(hits, cutoff))
-	}
+	s.sweepExpiredIPHitsLocked(now)
 	for id, rec := range s.join.reqByID {
 		switch rec.Status {
 		case joinStatusPending:
@@ -233,31 +293,37 @@ func (s *Server) pruneJoinStateLocked(now time.Time) {
 			}
 		}
 	}
+	s.join.lastPrune = now
+}
+
+// checkIPQuotaLocked checks per-IP hourly quota and table capacity BEFORE join_id lookup.
+// When the tracked IP table is at capacity (4096 active entries), unexpired and blocked IPs
+// are never evicted; new IPs fail closed with 429 until existing windows naturally expire.
+func (s *Server) checkIPQuotaLocked(remoteIP string, now time.Time) ([]time.Time, bool, string) {
+	cutoff := now.Add(-joinRateWindow)
+	rawHits, exists := s.join.ipRateHits[remoteIP]
+	ipHits := pruneWindow(rawHits, cutoff)
+	if len(ipHits) >= joinMaxPerIPPerHour {
+		saveRateHits(s.join.ipRateHits, remoteIP, ipHits)
+		return ipHits, false, "ip"
+	}
+	if exists && len(ipHits) == 0 {
+		delete(s.join.ipRateHits, remoteIP)
+		exists = false
+	}
+	if !exists && len(s.join.ipRateHits) >= maxTrackedJoinIPs {
+		if s.join.lastIPSweep.IsZero() || now.Sub(s.join.lastIPSweep) >= joinPruneInterval {
+			s.sweepExpiredIPHitsLocked(now)
+		}
+		if len(s.join.ipRateHits) >= maxTrackedJoinIPs {
+			return nil, false, "ip_table_full"
+		}
+	}
+	return ipHits, true, ""
 }
 
 func (s *Server) recordIPHitLocked(remoteIP string, ipHits []time.Time, now time.Time) {
-	updated := append(ipHits, now)
-	if _, exists := s.join.ipRateHits[remoteIP]; !exists && len(s.join.ipRateHits) >= maxTrackedJoinIPs {
-		// Evict oldest tracked IP entries to keep memory strictly bounded.
-		type ipAge struct {
-			ip   string
-			last time.Time
-		}
-		ages := make([]ipAge, 0, len(s.join.ipRateHits))
-		for k, v := range s.join.ipRateHits {
-			var last time.Time
-			if len(v) > 0 {
-				last = v[len(v)-1]
-			}
-			ages = append(ages, ipAge{ip: k, last: last})
-		}
-		sort.Slice(ages, func(i, j int) bool { return ages[i].last.Before(ages[j].last) })
-		evict := len(s.join.ipRateHits) - maxTrackedJoinIPs + 1
-		for i := 0; i < evict && i < len(ages); i++ {
-			delete(s.join.ipRateHits, ages[i].ip)
-		}
-	}
-	s.join.ipRateHits[remoteIP] = updated
+	s.join.ipRateHits[remoteIP] = append(ipHits, now)
 }
 
 func (s *Server) expirePendingForLinkLocked(tenant, oldHash string, now time.Time) {
@@ -282,8 +348,8 @@ func (s *Server) loadJoinLinks() {
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.join.mu.Lock()
+	defer s.join.mu.Unlock()
 	for _, rec := range list {
 		if rec.Hash == "" || rec.Tenant == "" {
 			continue
@@ -340,5 +406,41 @@ func (s *Server) saveJoinLinksLocked() error {
 		return err
 	}
 	cleanup = false
+	return nil
+}
+
+func (s *Server) authorizeApprover(authHeader string) (deviceRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	caller, ok := s.authorizedDeviceLocked(authHeader)
+	if !ok || caller.role() != deviceRoleApprover {
+		return deviceRecord{}, false
+	}
+	return caller, true
+}
+
+func decodeOptionalJSON(r *http.Request, out *struct {
+	Rotate bool `json:"rotate"`
+}) error {
+	if r.Body == nil {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJoinLinkBodyBytes+1))
+	if err != nil || len(raw) > maxJoinLinkBodyBytes {
+		return io.ErrUnexpectedEOF
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return io.ErrUnexpectedEOF
+	}
 	return nil
 }

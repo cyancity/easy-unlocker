@@ -16,6 +16,9 @@ const JOIN_REQ_PREFIX = "jreq:";
 const JOIN_SES_PREFIX = "jses:";
 const RATE_LINK_PREFIX = "jrate_link:";
 const RATE_IP_PREFIX = "jrate_ip:";
+const RATE_IP_COUNT_KEY = "jrate_ip_count";
+const RATE_IP_SWEEP_AT_KEY = "jrate_ip_sweep_at";
+const JOIN_IP_SWEEP_INTERVAL_MS = 30 * 1000;
 
 // RFC 7748 Curve25519 low-order points (masked to 255 bits) that produce an all-zero shared secret.
 const LOW_ORDER_HEX = [
@@ -133,31 +136,19 @@ async function saveRateHits(txn: KVStoreOps, key: string, hits: number[]): Promi
   await txn.put(key, hits);
 }
 
-async function recordIpHitBounded(
-  txn: KVStoreOps,
-  remoteIp: string,
-  ipHits: number[],
-  now: number,
-  cutoff: number,
-): Promise<void> {
-  const key = RATE_IP_PREFIX + remoteIp;
-  if (!(await txn.get<number[]>(key))) {
-    const allIp = await txn.list<number[]>({ prefix: RATE_IP_PREFIX });
-    const live: Array<{ key: string; last: number }> = [];
-    const staleKeys: string[] = [];
-    for (const [k, arr] of allIp) {
-      const filtered = arr.filter((t) => t > cutoff);
-      if (filtered.length === 0) staleKeys.push(k);
-      else live.push({ key: k, last: filtered[filtered.length - 1] });
-    }
-    if (staleKeys.length > 0) await txn.delete(staleKeys);
-    if (live.length >= MAX_TRACKED_JOIN_IPS) {
-      live.sort((a, b) => a.last - b.last);
-      const evict = live.slice(0, live.length - MAX_TRACKED_JOIN_IPS + 1).map((x) => x.key);
-      if (evict.length > 0) await txn.delete(evict);
-    }
+async function sweepExpiredIpHits(txn: KVStoreOps, now: number, cutoff: number): Promise<number> {
+  const allIp = await txn.list<number[]>({ prefix: RATE_IP_PREFIX });
+  const staleKeys: string[] = [];
+  let liveCount = 0;
+  for (const [k, arr] of allIp) {
+    const filtered = arr.filter((t) => t > cutoff);
+    if (filtered.length === 0) staleKeys.push(k);
+    else liveCount++;
   }
-  await txn.put(key, [...ipHits, now]);
+  if (staleKeys.length > 0) await txn.delete(staleKeys);
+  await txn.put(RATE_IP_COUNT_KEY, liveCount);
+  await txn.put(RATE_IP_SWEEP_AT_KEY, now);
+  return liveCount;
 }
 
 async function expirePendingForLink(txn: KVStoreOps, tenant: string, oldHash: string, now: number): Promise<void> {
@@ -189,9 +180,7 @@ export class JoinCore {
     return await this.storage.transaction(async (txn) => {
       const cutoff = now - JOIN_RATE_WINDOW_MS;
       let nextDeadline: number | null = null;
-      const track = (ts: number) => {
-        if (nextDeadline === null || ts < nextDeadline) nextDeadline = ts;
-      };
+      const track = (ts: number) => { if (nextDeadline === null || ts < nextDeadline) nextDeadline = ts; };
       const deleteKeys: string[] = [];
       for (const [key, rec] of await txn.list<JoinRequestRecord>({ prefix: JOIN_REQ_PREFIX })) {
         if (rec.status === "pending") {
@@ -200,9 +189,7 @@ export class JoinCore {
             rec.terminalAt = rec.expiresAt;
             await txn.put(key, rec);
             track(rec.terminalAt + JOIN_TERMINAL_RETENTION_MS);
-          } else {
-            track(rec.expiresAt);
-          }
+          } else track(rec.expiresAt);
           continue;
         }
         if (rec.status === "approved") {
@@ -215,18 +202,22 @@ export class JoinCore {
         if (now - ref >= JOIN_TERMINAL_RETENTION_MS) deleteKeys.push(key, JOIN_SES_PREFIX + rec.session);
         else track(ref + JOIN_TERMINAL_RETENTION_MS);
       }
+      let liveIpCount = 0;
       for (const prefix of [RATE_LINK_PREFIX, RATE_IP_PREFIX]) {
         for (const [key, arr] of await txn.list<number[]>({ prefix })) {
           const filtered = arr.filter((t) => t > cutoff);
           if (filtered.length === 0) {
             deleteKeys.push(key);
           } else {
+            if (prefix === RATE_IP_PREFIX) liveIpCount++;
             if (filtered.length !== arr.length) await txn.put(key, filtered);
             track(filtered[0] + JOIN_RATE_WINDOW_MS);
           }
         }
       }
       if (deleteKeys.length > 0) await txn.delete(deleteKeys);
+      await txn.put(RATE_IP_COUNT_KEY, liveIpCount);
+      await txn.put(RATE_IP_SWEEP_AT_KEY, now);
       return nextDeadline;
     });
   }
@@ -289,19 +280,38 @@ export class JoinCore {
     const cutoff = now - JOIN_RATE_WINDOW_MS;
 
     const txRes = await this.storage.transaction(async (txn) => {
-      const ipHits = ((await txn.get<number[]>(RATE_IP_PREFIX + remoteIp)) ?? []).filter((t) => t > cutoff);
+      const ipKey = RATE_IP_PREFIX + remoteIp;
+      const rawIpHits = await txn.get<number[]>(ipKey);
+      const ipHits = (rawIpHits ?? []).filter((t) => t > cutoff);
       if (ipHits.length >= JOIN_MAX_PER_IP_PER_HOUR) {
-        await saveRateHits(txn, RATE_IP_PREFIX + remoteIp, ipHits);
-        return { status: 429 as const, rateReason: "ip" as const, body: { status: "rate_limited", message: "too many join requests" } };
+        if (rawIpHits !== undefined && ipHits.length !== rawIpHits.length) await saveRateHits(txn, ipKey, ipHits);
+        return { status: 429 as const, rateReason: "ip" as const, scheduleRateAlarm: false, body: { status: "rate_limited", message: "too many join requests" } };
       }
+      const existed = rawIpHits !== undefined;
+      let trackedCount: number | undefined;
+      if (!existed) {
+        trackedCount = await txn.get<number>(RATE_IP_COUNT_KEY);
+        if (trackedCount === undefined) trackedCount = await sweepExpiredIpHits(txn, now, cutoff);
+        if (trackedCount >= MAX_TRACKED_JOIN_IPS) {
+          const lastSweep = (await txn.get<number>(RATE_IP_SWEEP_AT_KEY)) ?? 0;
+          if (now - lastSweep >= JOIN_IP_SWEEP_INTERVAL_MS) trackedCount = await sweepExpiredIpHits(txn, now, cutoff);
+          if (trackedCount >= MAX_TRACKED_JOIN_IPS) {
+            return { status: 429 as const, rateReason: "ip_table_full" as const, scheduleRateAlarm: false, body: { status: "rate_limited", message: "too many join requests" } };
+          }
+        }
+      }
+      const recordHit = async () => {
+        await txn.put(ipKey, [...ipHits, now]);
+        if (!existed) await txn.put(RATE_IP_COUNT_KEY, (trackedCount ?? 0) + 1);
+      };
       const link = await txn.get<JoinLinkRecord>(LINK_HASH_PREFIX + hash);
       if (!link) {
-        await recordIpHitBounded(txn, remoteIp, ipHits, now, cutoff);
-        return { status: 403 as const, body: { status: "invalid_join", message: "invalid join link" } };
+        await recordHit();
+        return { status: 403 as const, scheduleRateAlarm: true, body: { status: "invalid_join", message: "invalid join link" } };
       }
       if (await txn.get<string>(JOIN_SES_PREFIX + session)) {
-        await recordIpHitBounded(txn, remoteIp, ipHits, now, cutoff);
-        return { status: 409 as const, body: { status: "invalid_request", message: "duplicate session" } };
+        await recordHit();
+        return { status: 409 as const, scheduleRateAlarm: true, body: { status: "invalid_request", message: "duplicate session" } };
       }
       const linkHits = ((await txn.get<number[]>(RATE_LINK_PREFIX + hash)) ?? []).filter((t) => t > cutoff);
       let activePending = 0;
@@ -316,8 +326,14 @@ export class JoinCore {
       }
       if (activePending >= JOIN_MAX_PENDING_PER_LINK || linkHits.length >= JOIN_MAX_PER_LINK_PER_HOUR) {
         await saveRateHits(txn, RATE_LINK_PREFIX + hash, linkHits);
-        await saveRateHits(txn, RATE_IP_PREFIX + remoteIp, ipHits);
-        return { status: 429 as const, tenant: link.tenant, rateReason: "link" as const, body: { status: "rate_limited", message: "too many join requests" } };
+        if (existed) {
+          await saveRateHits(txn, ipKey, ipHits);
+          if (ipHits.length === 0) {
+            const cur = await txn.get<number>(RATE_IP_COUNT_KEY);
+            if (cur !== undefined && cur > 0) await txn.put(RATE_IP_COUNT_KEY, cur - 1);
+          }
+        }
+        return { status: 429 as const, tenant: link.tenant, rateReason: "link" as const, scheduleRateAlarm: false, body: { status: "rate_limited", message: "too many join requests" } };
       }
       const id = randomId();
       const expiresAt = now + JOIN_REQUEST_TTL_MS;
@@ -325,11 +341,16 @@ export class JoinCore {
       await txn.put(JOIN_REQ_PREFIX + id, rec);
       await txn.put(JOIN_SES_PREFIX + session, id);
       await txn.put(RATE_LINK_PREFIX + hash, [...linkHits, now]);
-      await recordIpHitBounded(txn, remoteIp, ipHits, now, cutoff);
-      return { status: 200 as const, tenant: link.tenant, joinRequestId: id, expiresAt, body: { status: "pending", expires_at: new Date(expiresAt).toISOString() } };
+      await recordHit();
+      return { status: 200 as const, tenant: link.tenant, joinRequestId: id, expiresAt, scheduleRateAlarm: false, body: { status: "pending", expires_at: new Date(expiresAt).toISOString() } };
     });
 
-    if (txRes.status !== 200) return { ...txRes, pushTokens: [] as string[] };
+    if (txRes.status !== 200) {
+      if (txRes.scheduleRateAlarm && this.hooks.scheduleAlarm) {
+        await this.hooks.scheduleAlarm(now + JOIN_RATE_WINDOW_MS);
+      }
+      return { ...txRes, pushTokens: [] as string[] };
+    }
     if (this.hooks.scheduleAlarm) await this.hooks.scheduleAlarm(txRes.expiresAt);
     const pushTokens = await this.hooks.approverPushTokens(txRes.tenant);
     return { status: 200 as const, tenant: txRes.tenant, joinRequestId: txRes.joinRequestId, pushTokens, body: txRes.body };
