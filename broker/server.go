@@ -175,10 +175,12 @@ type PendingView struct {
 	State         string    `json:"state"`
 	SealPublicKey string    `json:"seal_public_key,omitempty"`
 	// sign 请求的三个字段：手机要看到 public_key/ssh_user/cert_ttl 才能签发证书。
-	PublicKey  string `json:"public_key,omitempty"`
-	SSHUser    string `json:"ssh_user,omitempty"`
-	CertTTL    int    `json:"cert_ttl,omitempty"`
-	DeviceID   string `json:"device_id,omitempty"`
+	PublicKey  string                `json:"public_key,omitempty"`
+	SSHUser    string                `json:"ssh_user,omitempty"`
+	CertTTL    int                   `json:"cert_ttl,omitempty"`
+	Items      []protocol.BundleItem `json:"items,omitempty"`
+	LeaseTTL   int                   `json:"lease_ttl,omitempty"`
+	DeviceID   string                `json:"device_id,omitempty"`
 	DeviceName string `json:"device_name,omitempty"`
 }
 
@@ -354,12 +356,17 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot create request"})
 		return
 	}
+	approveSig := s.decisionSignature(id, "approve")
+	// 批量请求禁用通知栏直达批准：必须打开 App 看完完整清单再生物识别。
+	if request.Item == protocol.ReservedBundleItem {
+		approveSig = ""
+	}
 	pending := &pendingRequest{
 		id:         id,
 		request:    request,
 		received:   now,
 		expires:    now.Add(time.Duration(request.TTL) * time.Second),
-		approve:    s.decisionSignature(id, "approve"),
+		approve:    approveSig,
 		deny:       s.decisionSignature(id, "deny"),
 		done:       make(chan protocol.Response, 1),
 		stop:       make(chan struct{}),
@@ -559,7 +566,10 @@ func (s *Server) claimDecision(id, decision, signature, authorization, payload s
 	if decision == "deny" {
 		expected = pending.deny
 	}
-	sigOK := signature != "" && hmac.Equal([]byte(expected), []byte(signature))
+	sigOK := expected != "" && signature != "" && hmac.Equal([]byte(expected), []byte(signature))
+	if decision == "approve" && pending.request.Item == protocol.ReservedBundleItem {
+		sigOK = false
+	}
 	// 设备令牌决定只能批自己租户的请求；FCM sig 本来就绑定单个 request_id，
 	// 别的租户手机拿不到 sig，天然进不来。
 	deviceOK := s.approverAuthorizedTenantLocked(authorization, pending.tenant)
@@ -592,6 +602,8 @@ func (s *Server) pendingView(pending *pendingRequest, state string) PendingView 
 		PublicKey:     pending.request.PublicKey,
 		SSHUser:       pending.request.SSHUser,
 		CertTTL:       pending.request.CertTTL,
+		Items:         pending.request.Items,
+		LeaseTTL:      pending.request.LeaseTTL,
 		DeviceID:      pending.deviceID,
 		DeviceName:    pending.deviceName,
 	}
@@ -1394,6 +1406,8 @@ func (s *Server) auditRequest(pending *pendingRequest, event, result, reason str
 		Target:    pending.request.Target,
 		Device:    device,
 		Tenant:    pending.tenant,
+		ItemCount: len(pending.request.Items),
+		LeaseTTL:  pending.request.LeaseTTL,
 		Result:    result,
 		Decision:  reason,
 	})

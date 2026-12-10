@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
+import type { BundleItem } from "./protocol";
+import { allowsDirectSigApproval, buildPendingView } from "./protocol";
 import { timingSafeEqual } from "./sign";
 import { sealToPublic } from "./box";
 
@@ -26,6 +28,8 @@ export interface PendingRecord {
   publicKey: string;
   sshUser: string;
   certTTL: number;
+  items?: BundleItem[];
+  leaseTTL?: number;
   deviceId: string;
   deviceName: string;
   /** 租户 = 发起方令牌绑定的 vault_id；pairing token 直发归 "default"。 */
@@ -145,26 +149,7 @@ function outcomeOf(record: PendingRecord): Outcome {
 }
 
 function pendingView(record: PendingRecord) {
-  return {
-    request_id: record.id,
-    item: record.item,
-    mode: record.mode,
-    purpose: record.purpose,
-    ttl: record.ttl,
-    target: record.target || undefined,
-    requester: record.requester || undefined,
-    delivery: record.delivery || undefined,
-    field: record.field || undefined,
-    received_at: new Date(record.receivedAt).toISOString(),
-    expires_at: new Date(record.expiresAt).toISOString(),
-    state: "waiting",
-    seal_public_key: record.sealPublicKey || undefined,
-    public_key: record.publicKey || undefined,
-    ssh_user: record.sshUser || undefined,
-    cert_ttl: record.certTTL || undefined,
-    device_id: record.deviceId || undefined,
-    device_name: record.deviceName || undefined,
-  };
+  return buildPendingView(record);
 }
 
 export class BrokerState extends DurableObject<Env> {
@@ -363,7 +348,11 @@ export class BrokerState extends DurableObject<Env> {
       return { ok: false, reason: "invalid or already used decision" };
     }
     const expected = decision === "deny" ? record.denySig : record.approveSig;
-    const sigOK = sig !== "" && timingSafeEqual(sig, expected);
+    const sigOK =
+      allowsDirectSigApproval(record.item, decision) &&
+      expected !== "" &&
+      sig !== "" &&
+      timingSafeEqual(sig, expected);
     // 设备令牌决定只能批自己租户的请求；FCM sig 绑定单个 request_id，别的租户拿不到。
     const deviceOK =
       deviceToken !== "" &&

@@ -19,6 +19,8 @@ type AuditEvent struct {
 	Target    string `json:"target,omitempty"`
 	Device    string `json:"device,omitempty"`
 	Tenant    string `json:"tenant,omitempty"`
+	ItemCount int    `json:"item_count,omitempty"`
+	LeaseTTL  int    `json:"lease_ttl,omitempty"`
 	Decision  string `json:"decision,omitempty"`
 	Result    string `json:"result,omitempty"`
 	Reason    string `json:"reason,omitempty"`
