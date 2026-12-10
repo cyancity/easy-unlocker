@@ -126,7 +126,7 @@ struct LegacyRecoveryMigrationSheet: View {
                         .padding(.horizontal, 16)
                     }
                     if !state.legacyRecoveryFiles.isEmpty {
-                        FootNote(text: "待清理文件：\n\(state.legacyRecoveryFiles.joined(separator: "\n"))", alignLeft: true, mono: true)
+                        FootNote(text: "待清理文件：\n\(state.legacyRecoveryFiles.joined(separator: "\n"))", mono: true, alignLeft: true)
                     }
                     if !state.legacyRecoveryDeleteFailedPaths.isEmpty {
                         Notice(tone: .warn, title: "上次删除失败",
