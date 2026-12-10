@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -224,5 +227,129 @@ func TestBrokerRejectsInvalidBundleAndLeaseRequests(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("payload %s status=%d, want 400", payload, resp.StatusCode)
 		}
+	}
+}
+
+func TestBrokerG1PendingOrderStable(t *testing.T) {
+	notifier := &chanNotifier{ch: make(chan Notification, 8)}
+	srv, err := NewServer(ServerConfig{
+		PairingToken: "pairing-token",
+		Store:        NewMapStore(map[string][]byte{}),
+		Notifier:     notifier,
+		MaxTTL:       time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer srv.ClosePending()
+
+	pairReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/device/pair", bytes.NewBufferString(`{"name":"phone"}`))
+	pairReq.Header.Set("Authorization", "Bearer pairing-token")
+	pairResp, err := http.DefaultClient.Do(pairReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paired struct {
+		DeviceToken string `json:"device_token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
+	pairResp.Body.Close()
+
+	kp, _ := boxpayload.Generate()
+	defer kp.Clear()
+	send := func(envName string) {
+		body, _ := json.Marshal(protocol.Request{
+			Item: protocol.ReservedBundleItem, Mode: protocol.ModeWrite, Purpose: "p", TTL: 30,
+			Delivery: protocol.DeliveryEphemeral, Requester: "agent", SealPublicKey: kp.PublicBase64(),
+			Items: []protocol.BundleItem{{Env: envName, Item: strings.ToLower(envName)}},
+		})
+		go func() {
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/request", bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer pairing-token")
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+	}
+	send("A_FIRST")
+	<-notifier.ch
+	time.Sleep(15 * time.Millisecond)
+	send("B_SECOND")
+	<-notifier.ch
+
+	for i := 0; i < 40; i++ {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/device/pending", nil)
+		req.Header.Set("Authorization", "Bearer "+paired.DeviceToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var views []PendingView
+		_ = json.NewDecoder(resp.Body).Decode(&views)
+		resp.Body.Close()
+		if len(views) != 2 || views[0].Items[0].Env != "A_FIRST" || views[1].Items[0].Env != "B_SECOND" {
+			t.Fatalf("poll %d unstable order: %+v", i, views)
+		}
+	}
+}
+
+func TestBrokerG6HTTPRequestParityFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "internal", "protocol", "testdata", "request_parity.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		MaxTTL int `json:"max_ttl"`
+		Cases  []struct {
+			Name     string          `json:"name"`
+			Body     json.RawMessage `json:"body"`
+			ExpectOK bool            `json:"expect_ok"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	notifier := &chanNotifier{ch: make(chan Notification, 64)}
+	srv, err := NewServer(ServerConfig{
+		PairingToken: "pairing-token",
+		Store:        NewMapStore(map[string][]byte{}),
+		Notifier:     notifier,
+		MaxTTL:       time.Duration(fixture.MaxTTL) * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	defer srv.ClosePending()
+
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/v1/request", bytes.NewReader(tc.Body))
+			req.Header.Set("Authorization", "Bearer pairing-token")
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if tc.ExpectOK {
+				// Accepted requests block waiting for decision until context cancels or notifier fires.
+				if err == nil {
+					resp.Body.Close()
+					t.Fatalf("expected request %s to be accepted (waiting), got immediate HTTP %d", tc.Name, resp.StatusCode)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected HTTP 400 for rejected case %s, got transport err %v", tc.Name, err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("rejected case %s status = %d, want 400", tc.Name, resp.StatusCode)
+			}
+		})
 	}
 }
