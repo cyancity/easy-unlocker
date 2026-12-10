@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -9,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -61,6 +59,7 @@ type joinRequestRecord struct {
 	ID             string
 	Session        string
 	Pub            string
+	BrokerNonce    string
 	Name           string
 	RemoteIP       string
 	Tenant         string
@@ -417,30 +416,4 @@ func (s *Server) authorizeApprover(authHeader string) (deviceRecord, bool) {
 		return deviceRecord{}, false
 	}
 	return caller, true
-}
-
-func decodeOptionalJSON(r *http.Request, out *struct {
-	Rotate bool `json:"rotate"`
-}) error {
-	if r.Body == nil {
-		return nil
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJoinLinkBodyBytes+1))
-	if err != nil || len(raw) > maxJoinLinkBodyBytes {
-		return io.ErrUnexpectedEOF
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return err
-	}
-	var trailing json.RawMessage
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
 }
