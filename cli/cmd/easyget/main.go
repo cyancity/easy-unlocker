@@ -271,15 +271,23 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 			return false, err
 		}
 	}
+	if delivery != protocol.DeliveryEphemeral {
+		if strings.TrimSpace(*leaseFlag) != "" && leaseTTL > 0 {
+			return false, errors.New("--write-to 落盘模式不支持 --lease，每次落盘必须经手机确认")
+		}
+		leaseTTL = 0
+	}
 
-	// Lookup local memory lease strictly by (item, field) so hyphenated items work and
-	// different items sharing --env-name never cross-contaminate.
+	// Only ephemeral child-process delivery (--exec) may read or store local memory leases.
+	// Lookup is strictly scoped by (broker_url, pairing_token) and (item, field).
 	cwd, _ := os.Getwd()
-	agent := cli.NewAgentClient(configPath)
+	agent := cli.NewAgentClientWithScope(configPath, settings.BrokerURL, settings.PairingToken)
 	var value []byte
-	if cached, cerr := agent.Get([]cli.LeaseQuery{{Item: item, Field: wanted}}, cwd); cerr == nil {
-		if hit, ok := cached[item]; ok {
-			value = []byte(hit)
+	if delivery == protocol.DeliveryEphemeral {
+		if cached, cerr := agent.Get([]cli.LeaseQuery{{Item: item, Field: wanted}}, cwd); cerr == nil {
+			if hit, ok := cached[item]; ok {
+				value = []byte(hit)
+			}
 		}
 	}
 

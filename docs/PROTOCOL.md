@@ -59,7 +59,7 @@
 | `POST /v1/pair/offer` | approver | `{session, pub, name, role?}` → `{status:"ok"}`。QR 配对的手机半拍：在**本租户**下建一个设备，把 `{device_token, role, name}` 用 `pub`（桌面 X25519 公钥）密封后挂到 session 上，5 分钟有效、取一次即焚。省略 role = `approver` |
 | `POST /v1/device/join-link` | approver | `{rotate?: bool}` → `{join_id, created_at}`。每租户同时只保留一个有效加入链接；Broker 仅持久化 `SHA-256(join_id)` |
 | `DELETE /v1/device/join-link` | approver | → `{ok:true}`，立即作废当前加入链接 |
-| `GET /v1/device/join-requests` | approver | 本租户待处理的设备加入申请列表 `[{id, session, pub, name, remote_ip, received_at, expires_at}]` |
+| `GET /v1/device/join-requests` | approver | 本租户待处理的设备加入申请列表 `[{id, session, pub, broker_nonce, name, remote_ip, received_at, expires_at}]` |
 | `POST /v1/device/join-requests/{id}` | approver | `{decision: "approve"\|"deny", pub?}` → `{ok:true}`。批准时 `pub` 必须与申请记录里的公钥一致（防止中间人替换），Broker 签发 `requester` 令牌并用 `pub` 密封挂到 `session` 上（沿用申请的 10 分钟 TTL、取一次即焚） |
 
 ### 设备配对（无凭据入口）
@@ -68,7 +68,7 @@
 |---|---|---|
 | `POST /v1/pair/claim` | — | `{code, name}` → `{device_token, name, role, expires_at}`。response `role` 即配对码里烧录的角色 |
 | `GET /v1/pair/offer/{session}` | — | → `{envelope}`（v2 boxpayload 密封的 grant JSON）；无 offer/已过期返回 404。**响应只有密文**——拍到 QR 也拿不到令牌 |
-| `POST /v1/pair/join` | — | `{join_id, session, pub, name}` → `{status: "pending", expires_at}`。按 `join_id` 哈希查租户并建 10 分钟待批申请，触发 `kind=join` 推送（无通知栏直批签名）；限流：单链接最多 3 条并发待批、单链接 10 次/小时、单 IP 10 次/小时，超限返回 429 |
+| `POST /v1/pair/join` | — | `{join_id, session, pub, name}` → `{status: "pending", expires_at, broker_nonce}`。按 `join_id` 哈希查租户并建 10 分钟待批申请（附 128-bit 随机 `broker_nonce` 绑定校验码，防止离线撞码），触发 `kind=join` 推送（无通知栏直批签名）；限流：单链接最多 3 条并发待批、单链接 10 次/小时、单 IP 10 次/小时，超限返回 429 |
 | `GET /v1/pair/join/{session}` | — | → `{status: "pending"\|"approved"\|"denied"\|"expired", envelope?}`。`approved` 时返回密封 grant 并**读一次即焚**（批准后 5 分钟未取走亦自动过期销毁） |
 
 #### QR 配对时序（手机扫桌面）
@@ -185,7 +185,7 @@ wire  = "v2." + b64url( eph_pub[32] | nonce[12] | ct )
 ## 7. 推送与轮询
 
 - approver 注册 `push-token` 后，新请求触发 FCM：`{request_id, approve_sig, deny_sig}`，**只发同租户设备**；`#bundle` 请求不携带 `approve_sig`（禁用通知栏直批）
-- 推送式接入触发 FCM：`{kind: "join", join_request_id, gateway}`（不向 FCM 传设备名或来源 IP），无通知栏直批签名，用户点进 App 核对 6 位 SAS 校验码（`SHA-256("eu-join/v1" | session | pub)` 前 6 位十进制）后生物识别批准
+- 推送式接入触发 FCM：`{kind: "join", join_request_id, gateway}`（不向 FCM 传设备名或来源 IP），无通知栏直批签名，用户点进 App 核对 6 位 SAS 校验码（`SHA-256("eu-join/v2" | session | pub | broker_nonce)` 前 6 位十进制）后生物识别批准；同一链接下出现相同校验码或相同设备名的多条申请时，手机端显示警告提示
 - 无 FCM 时 App 前台 3s 轮询 `GET /v1/device/pending` 与 `GET /v1/device/join-requests` 兜底
 
 ## 8. Broker 视野（威胁模型）

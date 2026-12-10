@@ -57,7 +57,7 @@ export async function routeJoinRequest(request: Request, path: string, deps: Joi
     if (request.method === "POST") {
       const text = await request.text();
       let rotate = false;
-      if (text.trim() !== "") {
+      if (text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "") !== "") {
         if (text.length > MAX_BODY) return jsonResp(400, { status: "invalid_request", message: "invalid body" });
         let parsed: unknown;
         try {

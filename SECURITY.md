@@ -36,7 +36,8 @@
 当用户显式配置 `lease`（如 `lease = 2h`）或传 `--lease` 且手机端批准非零租约时长时，`easyGet agent` 将已批准条目缓存在本机用户态进程内存中：
 
 - **传输与访问边界**：Unix 使用私有权限目录（非符号链接、属主 UID 一致、`0700`）内的 AF_UNIX socket（`0600`），服务端与客户端在连接前均校验目录和 socket 权限，保护失败即拒绝启动或连接；Linux 通过 `SO_PEERCRED`、macOS 通过 `LOCAL_PEERCRED` 双向校验对端 UID 与当前用户一致；Windows 校验目录与 socket 的私有 NTFS ACL 并拒绝重解析点。
-- **不落盘**：租约值不写入任何文件、不进入 `lease.log` / stdout / stderr；进程退出、注销、休眠回收或重启后即清零；支持 `easyGet lease revoke` 随时撤销。
+- **不落盘且仅限子进程投递**：租约值不写入任何文件、不进入 `lease.log` / stdout / stderr；进程退出、注销、休眠回收或重启后即清零；支持 `easyGet lease revoke` 随时撤销。只有把值交给子进程的方式（`easyGet run`、`easyGet env --exec`）会读写租约，`--write-to` 等落盘方式一律跳过租约并要求手机逐次确认。
+- **跨配置与目录私有性隔离**：租约按 `SHA-256(broker_url | pairing_token)` 隔离，不同配置文件或 `--broker`/`--token` 覆盖后互不命中；`easyGet agent` 在启动和每次接受连接时复检配置目录私有性，发现权限放宽即清空全部内存租约并退出，`lease ls`/`revoke` 遇到不可信目录时非零退出。
 - **不在防线内**：与当前用户同 UID 的恶意本地进程或 root 用户理论上可访问同一本机 socket 或读取进程内存。`--lease-scope here` 仅用于防止意外跨项目复用，不是安全边界（`cwd` 由客户端自报且同 UID 进程可自行 `chdir`）。需要单次隔离时保持默认「仅这次」（`lease = 0`）或在手机审批时缩短为「仅这次」。
 
 ### 已知限制

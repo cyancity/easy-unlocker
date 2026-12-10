@@ -330,8 +330,8 @@ func TestJoinEndToEndPreservesExistingConfigKeys(t *testing.T) {
 		done <- cli.WriteConfig(cfgPath, brokerURL, grant.DeviceToken)
 	}()
 
-	// Approver polls join-requests, verifies SAS matches CLI's SAS, and approves.
-	var reqID, reqPub, reqSession string
+	// Approver polls join-requests, verifies v2 SAS (including broker_nonce) matches CLI's SAS, and approves.
+	var reqID, reqPub, reqSession, reqBrokerNonce string
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		listReq, _ := http.NewRequest(http.MethodGet, httpServer.URL+"/v1/device/join-requests", nil)
@@ -341,20 +341,21 @@ func TestJoinEndToEndPreservesExistingConfigKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 		var reqs []struct {
-			ID      string `json:"id"`
-			Session string `json:"session"`
-			Pub     string `json:"pub"`
+			ID          string `json:"id"`
+			Session     string `json:"session"`
+			Pub         string `json:"pub"`
+			BrokerNonce string `json:"broker_nonce"`
 		}
 		_ = json.NewDecoder(listResp.Body).Decode(&reqs)
 		listResp.Body.Close()
 		if len(reqs) == 1 {
-			reqID, reqSession, reqPub = reqs[0].ID, reqs[0].Session, reqs[0].Pub
+			reqID, reqSession, reqPub, reqBrokerNonce = reqs[0].ID, reqs[0].Session, reqs[0].Pub, reqs[0].BrokerNonce
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if reqID == "" {
-		t.Fatal("approver did not see join request")
+	if reqID == "" || len(reqBrokerNonce) != 32 {
+		t.Fatalf("approver did not see join request with 32-char broker_nonce: id=%q nonce=%q", reqID, reqBrokerNonce)
 	}
 	var printedSAS string
 	select {
@@ -362,7 +363,7 @@ func TestJoinEndToEndPreservesExistingConfigKeys(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("CLI did not emit SAS")
 	}
-	phoneSAS := cli.ComputeJoinSAS(reqSession, reqPub)
+	phoneSAS := cli.ComputeJoinSAS(reqSession, reqPub, reqBrokerNonce)
 	if printedSAS != phoneSAS {
 		t.Fatalf("SAS mismatch: cli=%q phone=%q", printedSAS, phoneSAS)
 	}
@@ -523,7 +524,7 @@ func TestRunLeaseStrictItemFieldAndHyphenItem(t *testing.T) {
 	if err := <-done4; err != nil {
 		t.Fatalf("runBatch poison test failed: %v", err)
 	}
-	client := cli.NewAgentClient(cfgPath)
+	client := cli.NewAgentClientWithScope(cfgPath, settings.BrokerURL, settings.PairingToken)
 	poisonHit, err := client.Get([]cli.LeaseQuery{{Env: "POISON_KEY", Item: "poison-item"}}, cfgDir)
 	if err != nil {
 		t.Fatal(err)
@@ -537,7 +538,7 @@ func TestRunLeaseStrictItemFieldAndHyphenItem(t *testing.T) {
 	done5 := make(chan error, 1)
 	go func() {
 		_, err := runEnv(settings, cfgPath, "bad-bundle-item", []string{
-			"--write-to", badOut,
+			"--exec", `printf '%s' "$EASYGET_SECRET" > "` + badOut + `"`,
 			"--lease", "15m",
 			"--for", "invalid bundle test",
 			"--ttl", "10",
@@ -587,7 +588,7 @@ func TestRunZeroNetworkIncludingVersionCheckOnFullLeaseHit(t *testing.T) {
 	}
 	defer agent.Close()
 
-	client := cli.NewAgentClient(cfgPath)
+	client := cli.NewAgentClientWithScope(cfgPath, srv.URL, "tok-offline")
 	if _, _, err := client.Put([]cli.LeaseEntryInput{
 		{Env: "OFFLINE_KEY", Item: "offline-item", Value: "OFFLINE_SECRET"},
 	}, 3600, "agent@example-host", ""); err != nil {
@@ -700,7 +701,7 @@ func TestLeaseInteropEnvToRunAndDifferentEnvNamesAndBundleJSONBoundary(t *testin
 	doneEmpty := make(chan error, 1)
 	go func() {
 		_, err := runEnv(settings, cfgPath, "empty-bundle-item", []string{
-			"--write-to", badEmpty,
+			"--exec", `printf '%s' "$EASYGET_SECRET" > "` + badEmpty + `"`,
 			"--lease", "15m",
 			"--for", "empty bundle test",
 			"--ttl", "10",
@@ -713,5 +714,223 @@ func TestLeaseInteropEnvToRunAndDifferentEnvNamesAndBundleJSONBoundary(t *testin
 	emptyErr := <-doneEmpty
 	if emptyErr == nil || strings.Contains(emptyErr.Error(), "<nil>") {
 		t.Fatalf("empty bundle items error = %v, want non-nil explicit error without <nil>", emptyErr)
+	}
+}
+
+func TestRunAndEnvG3CrossConfigAndFlagOverrideIsolation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	brokerA, notesA := listBroker(t)
+	brokerB, notesB := listBroker(t)
+	approverA := pairApprover(t, brokerA.URL)
+	approverB := pairApprover(t, brokerB.URL)
+
+	// Two config files inside the SAME directory share agent.sock but must never share leases.
+	cfgDir := shortCfgDir(t)
+	cfgA := filepath.Join(cfgDir, "tenant-a.conf")
+	cfgB := filepath.Join(cfgDir, "tenant-b.conf")
+	if err := cli.WriteConfig(cfgA, brokerA.URL, "pairing-token"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.WriteConfig(cfgB, brokerB.URL, "pairing-token"); err != nil {
+		t.Fatal(err)
+	}
+	agent, err := cli.StartLeaseAgent(cli.LeaseAgentConfig{
+		SocketPath:  cli.AgentSocketPath(cfgA),
+		LogPath:     cli.LeaseLogPath(cfgA),
+		IdleTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+
+	settingsA := cli.Settings{BrokerURL: brokerA.URL, PairingToken: "pairing-token", Requester: "dev"}
+	settingsB := cli.Settings{BrokerURL: brokerB.URL, PairingToken: "pairing-token", Requester: "dev"}
+
+	// Tenant A populates lease for `db-pass`.
+	outA := filepath.Join(t.TempDir(), "a.txt")
+	doneA := make(chan error, 1)
+	go func() {
+		_, err := runBatch(settingsA, cfgA, []string{
+			"--items", "DB_PASS=db-pass", "--lease", "2h", "--for", "tenant A", "--ttl", "10",
+			"--", "sh", "-c", `printf '%s' "$DB_PASS" > "` + outA + `"`,
+		})
+		doneA <- err
+	}()
+	noteA := <-notesA
+	viewA := pendingViewFor(t, brokerA.URL, noteA.RequestID)
+	rawA, _ := protocol.EncodeBundlePayload(protocol.BundlePayload{
+		Items: []protocol.BundlePayloadItem{{Env: "DB_PASS", Item: "db-pass", Value: "SECRET_FROM_A"}}, LeaseTTL: 7200,
+	})
+	decBodyA, _ := json.Marshal(protocol.Decision{Decision: "approve", Payload: sealAsPhone(t, viewA.SealPublicKey, viewA.RequestID, string(rawA))})
+	reqA, _ := http.NewRequest(http.MethodPost, brokerA.URL+"/v1/decision/"+viewA.RequestID, bytes.NewReader(decBodyA))
+	reqA.Header.Set("Authorization", "Bearer "+approverA)
+	respA, _ := http.DefaultClient.Do(reqA)
+	respA.Body.Close()
+	if err := <-doneA; err != nil {
+		t.Fatalf("tenant A runBatch failed: %v", err)
+	}
+
+	// 1) Tenant B (different config file in same dir, different broker) MUST miss tenant A's lease and contact brokerB.
+	outB := filepath.Join(t.TempDir(), "b.txt")
+	doneB := make(chan error, 1)
+	go func() {
+		used, err := runBatch(settingsB, cfgB, []string{
+			"--items", "DB_PASS=db-pass", "--for", "tenant B", "--ttl", "10",
+			"--", "sh", "-c", `printf '%s' "$DB_PASS" > "` + outB + `"`,
+		})
+		if err == nil && !used {
+			doneB <- context.DeadlineExceeded
+			return
+		}
+		doneB <- err
+	}()
+	noteB := <-notesB
+	viewB := pendingViewFor(t, brokerB.URL, noteB.RequestID)
+	rawB, _ := protocol.EncodeBundlePayload(protocol.BundlePayload{
+		Items: []protocol.BundlePayloadItem{{Env: "DB_PASS", Item: "db-pass", Value: "SECRET_FROM_B"}}, LeaseTTL: 0,
+	})
+	decBodyB, _ := json.Marshal(protocol.Decision{Decision: "approve", Payload: sealAsPhone(t, viewB.SealPublicKey, viewB.RequestID, string(rawB))})
+	reqB, _ := http.NewRequest(http.MethodPost, brokerB.URL+"/v1/decision/"+viewB.RequestID, bytes.NewReader(decBodyB))
+	reqB.Header.Set("Authorization", "Bearer "+approverB)
+	respB, _ := http.DefaultClient.Do(reqB)
+	respB.Body.Close()
+	if err := <-doneB; err != nil {
+		t.Fatalf("tenant B runBatch failed (or hit tenant A lease): %v", err)
+	}
+	if gotB, _ := os.ReadFile(outB); string(gotB) != "SECRET_FROM_B" {
+		t.Fatalf("tenant B got %q, want SECRET_FROM_B", string(gotB))
+	}
+
+	// 2) Same config file A, overridden via --broker flag to brokerB, MUST miss tenant A's lease.
+	outOverride := filepath.Join(t.TempDir(), "override.txt")
+	doneO := make(chan error, 1)
+	go func() {
+		used, err := runEnv(settingsA, cfgA, "db-pass", []string{
+			"--broker", brokerB.URL,
+			"--exec", `printf '%s' "$EASYGET_SECRET" > "` + outOverride + `"`,
+			"--for", "override broker", "--ttl", "10",
+		}, "easyGet env")
+		if err == nil && !used {
+			doneO <- context.DeadlineExceeded
+			return
+		}
+		doneO <- err
+	}()
+	noteO := <-notesB
+	viewO := pendingViewFor(t, brokerB.URL, noteO.RequestID)
+	approveWith(t, brokerB.URL, viewO.RequestID, noteO.ApproveSig, sealAsPhone(t, viewO.SealPublicKey, viewO.RequestID, "SECRET_OVERRIDE"))
+	if err := <-doneO; err != nil {
+		t.Fatalf("flag override runEnv failed (or hit tenant A lease): %v", err)
+	}
+	if gotO, _ := os.ReadFile(outOverride); string(gotO) != "SECRET_OVERRIDE" {
+		t.Fatalf("override got %q, want SECRET_OVERRIDE", string(gotO))
+	}
+}
+
+func TestRunEnvG4WriteToNeverHitsOrWritesLease(t *testing.T) {
+	httpServer, notifications := listBroker(t)
+	cfgDir := shortCfgDir(t)
+	cfgPath := filepath.Join(cfgDir, "config")
+	if err := cli.WriteConfig(cfgPath, httpServer.URL, "pairing-token"); err != nil {
+		t.Fatal(err)
+	}
+	agent, err := cli.StartLeaseAgent(cli.LeaseAgentConfig{
+		SocketPath:  cli.AgentSocketPath(cfgPath),
+		LogPath:     cli.LeaseLogPath(cfgPath),
+		IdleTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+
+	// Pre-populate a valid lease for `disk-item` under the exact same auth scope.
+	scopedClient := cli.NewAgentClientWithScope(cfgPath, httpServer.URL, "pairing-token")
+	if _, _, err := scopedClient.Put([]cli.LeaseEntryInput{
+		{Item: "disk-item", Value: "CACHED_MUST_NOT_WRITE_TO_DISK"},
+	}, 3600, "dev", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Even when config has `lease = 2h`, --write-to must NOT hit the cached lease and must send LeaseTTL=0.
+	settings := cli.Settings{BrokerURL: httpServer.URL, PairingToken: "pairing-token", Requester: "dev", LeaseTTL: 7200}
+	outFile := filepath.Join(t.TempDir(), "secret.txt")
+	done := make(chan error, 1)
+	go func() {
+		used, err := runEnv(settings, cfgPath, "disk-item", []string{
+			"--write-to", outFile, "--for", "write to disk", "--ttl", "10",
+		}, "easyGet env")
+		if err == nil && !used {
+			done <- context.DeadlineExceeded
+			return
+		}
+		done <- err
+	}()
+
+	var note broker.Notification
+	select {
+	case note = <-notifications:
+	case <-time.After(5 * time.Second):
+		t.Fatal("--write-to silently hit lease instead of asking phone")
+	}
+	view := pendingViewFor(t, httpServer.URL, note.RequestID)
+	if view.LeaseTTL != 0 {
+		t.Fatalf("--write-to requested LeaseTTL=%d, want 0", view.LeaseTTL)
+	}
+	approveWith(t, httpServer.URL, view.RequestID, note.ApproveSig, sealAsPhone(t, view.SealPublicKey, view.RequestID, "FRESH_PHONE_VAL"))
+	if err := <-done; err != nil {
+		t.Fatalf("--write-to failed: %v", err)
+	}
+	if got, _ := os.ReadFile(outFile); string(got) != "FRESH_PHONE_VAL" {
+		t.Fatalf("written file = %q, want FRESH_PHONE_VAL", string(got))
+	}
+
+	// Explicit --write-to with --lease > 0 must be rejected immediately.
+	if _, err := runEnv(settings, cfgPath, "disk-item", []string{
+		"--write-to", outFile, "--lease", "15m", "--for", "bad combo",
+	}, "easyGet env"); err == nil {
+		t.Fatal("expected error when combining --write-to with --lease 15m")
+	}
+}
+
+func TestLeaseG5LsAndRevokeFailLoudlyOnUntrustedDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX chmod 0755 to widen directory")
+	}
+	// 1) No running agent in a private dir succeeds with friendly message.
+	emptyDir := shortCfgDir(t)
+	emptyCfg := filepath.Join(emptyDir, "config")
+	if err := runLease(emptyCfg, []string{"ls"}); err != nil {
+		t.Fatalf("lease ls with no agent: %v", err)
+	}
+	if err := runLease(emptyCfg, []string{"revoke", "--all"}); err != nil {
+		t.Fatalf("lease revoke with no agent: %v", err)
+	}
+
+	// 2) Running agent whose dir is widened to 0755 causes lease ls / revoke to fail loudly (non-zero).
+	dir := shortCfgDir(t)
+	cfgPath := filepath.Join(dir, "config")
+	agent, err := cli.StartLeaseAgent(cli.LeaseAgentConfig{
+		SocketPath:  cli.AgentSocketPath(cfgPath),
+		LogPath:     cli.LeaseLogPath(cfgPath),
+		IdleTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+
+	if err := runLease(cfgPath, []string{"ls"}); err == nil {
+		t.Fatal("lease ls must fail non-zero when agent dir is widened")
+	}
+	if err := runLease(cfgPath, []string{"revoke", "--all"}); err == nil {
+		t.Fatal("lease revoke --all must fail non-zero when agent dir is widened")
 	}
 }
