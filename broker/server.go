@@ -43,7 +43,9 @@ type ServerConfig struct {
 	// Version 是构建时注入的 release tag（vYYYY.MM.DD[-n]），/v1/version 报给 CLI 做更新提示。
 	Version       string
 	// VaultFile 是 vault 同步密文的持久化文件；空则只驻留内存。
-	VaultFile     string
+	VaultFile string
+	// TrustProxyHeader 可选反代 IP 头（如 X-Forwarded-For / CF-Connecting-IP），用于记录 join 来源 IP。
+	TrustProxyHeader string
 }
 
 type Server struct {
@@ -57,8 +59,10 @@ type Server struct {
 	notifyTimeout time.Duration
 	deviceFile    string
 	fcm           *FCMClient
-	maxPending    int
-	version       string
+	maxPending       int
+	version          string
+	trustProxyHeader string
+	join             *joinState
 
 	mu        sync.Mutex
 	pending   map[string]*pendingRequest
@@ -215,9 +219,11 @@ func NewServer(config ServerConfig) (*Server, error) {
 		notifyTimeout: config.NotifyTimeout,
 		deviceFile:    strings.TrimSpace(config.DeviceFile),
 		vaultFile:     strings.TrimSpace(config.VaultFile),
-		fcm:           config.FCM,
-		version:       config.Version,
-		maxPending:    defaultMaxPending,
+		fcm:              config.FCM,
+		version:          config.Version,
+		trustProxyHeader: strings.TrimSpace(config.TrustProxyHeader),
+		join:             newJoinState(),
+		maxPending:       defaultMaxPending,
 		pending:       make(map[string]*pendingRequest),
 		pendingByKey:  make(map[string]*pendingRequest),
 		pairCodes:     make(map[string]pairCode),
@@ -280,6 +286,16 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handlePairOffer(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/pair/offer/"):
 		s.handlePairOfferPoll(w, r)
+	case r.URL.Path == "/v1/device/join-link":
+		s.handleDeviceJoinLink(w, r)
+	case r.URL.Path == "/v1/pair/join":
+		s.handlePairJoin(w, r)
+	case strings.HasPrefix(r.URL.Path, "/v1/pair/join/"):
+		s.handlePairJoinPoll(w, r)
+	case r.URL.Path == "/v1/device/join-requests":
+		s.handleDeviceJoinRequests(w, r)
+	case strings.HasPrefix(r.URL.Path, "/v1/device/join-requests/"):
+		s.handleDeviceJoinDecision(w, r)
 	case r.URL.Path == "/v1/device/devices":
 		s.handleDeviceList(w, r)
 	case r.URL.Path == "/v1/device/revoke":

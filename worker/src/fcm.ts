@@ -77,21 +77,56 @@ async function accessToken(sa: ServiceAccount): Promise<string> {
   return cached.token;
 }
 
-/** 推送「有一条待批准」。凭据没配或设备没注册 token 时静默跳过（跟 Go 版一致）。 */
+export interface FcmPayloadOptions {
+  kind?: "request" | "join";
+  requestId?: string;
+  joinRequestId?: string;
+  gateway: string;
+}
+
+export function buildFcmMessage(deviceToken: string, opts: FcmPayloadOptions) {
+  const kind = opts.kind ?? "request";
+  const data: Record<string, string> = { kind };
+  let body = "有一条待批准的请求";
+  if (kind === "join") {
+    data.join_request_id = opts.joinRequestId ?? "";
+    body = "有新设备申请加入";
+  } else {
+    data.request_id = opts.requestId ?? "";
+  }
+  if (opts.gateway.trim() !== "") data.gateway = opts.gateway.trim().replace(/\/+$/, "");
+  return {
+    message: {
+      token: deviceToken,
+      notification: { title: "easy-unlocker", body },
+      data,
+      android: {
+        priority: "HIGH",
+        notification: { channel_id: "unlock_v2" },
+      },
+    },
+  };
+}
+
+/** 推送待批准通知或新设备加入通知。凭据没配或设备没注册 token 时静默跳过（跟 Go 版一致）。 */
 export async function sendFcm(
   credentialsJson: string | undefined,
   deviceToken: string,
   requestId: string,
   gateway: string,
+  opts?: { kind?: "request" | "join"; joinRequestId?: string },
 ): Promise<void> {
   if (!credentialsJson?.trim() || !deviceToken.trim()) return;
   const sa = JSON.parse(credentialsJson) as ServiceAccount;
   if (!sa.project_id || !sa.client_email || !sa.private_key) {
     throw new Error("FCM credentials missing fields");
   }
-  // 载荷里只有 request_id 与网关标识：不写条目名、路径、用途（详情进 App 再看）
-  const data: Record<string, string> = { request_id: requestId };
-  if (gateway.trim() !== "") data.gateway = gateway.trim().replace(/\/+$/, "");
+  const messageBody = buildFcmMessage(deviceToken, {
+    kind: opts?.kind ?? "request",
+    requestId,
+    joinRequestId: opts?.joinRequestId,
+    gateway,
+  });
   const token = await accessToken(sa);
   const response = await fetch(
     `https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`,
@@ -101,17 +136,7 @@ export async function sendFcm(
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({
-        message: {
-          token: deviceToken,
-          notification: { title: "easy-unlocker", body: "有一条待批准的请求" },
-          data,
-          android: {
-            priority: "HIGH",
-            notification: { channel_id: "unlock_v2" },
-          },
-        },
-      }),
+      body: JSON.stringify(messageBody),
     },
   );
   if (response.body) await response.body.cancel();

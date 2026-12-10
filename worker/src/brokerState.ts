@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
+import { JoinCore } from "./joinCore";
 import type { BundleItem } from "./protocol";
 import { allowsDirectSigApproval, buildPendingView } from "./protocol";
 import { timingSafeEqual } from "./sign";
@@ -197,6 +198,35 @@ export class BrokerState extends DurableObject<Env> {
         return json(200, await this.vaultGet(body));
       case "/vault-put":
         return json(200, await this.vaultPut(body));
+      case "/join-link-create":
+        return json(200, await this.joinCore().createOrRotateLink(String(body.tenant ?? DEFAULT_TENANT), body.rotate === true));
+      case "/join-link-delete":
+        return json(200, await this.joinCore().deleteLink(String(body.tenant ?? DEFAULT_TENANT)));
+      case "/join-submit":
+        return json(
+          200,
+          await this.joinCore().submitJoin({
+            joinId: String(body.joinId ?? ""),
+            session: String(body.session ?? ""),
+            pub: String(body.pub ?? ""),
+            name: String(body.name ?? ""),
+            remoteIp: String(body.remoteIp ?? ""),
+          }),
+        );
+      case "/join-poll":
+        return json(200, await this.joinCore().pollJoin(String(body.session ?? "")));
+      case "/join-list":
+        return json(200, await this.joinCore().listJoinRequests(String(body.tenant ?? DEFAULT_TENANT)));
+      case "/join-decide":
+        return json(
+          200,
+          await this.joinCore().decideJoin(
+            String(body.tenant ?? DEFAULT_TENANT),
+            String(body.id ?? ""),
+            String(body.decision ?? ""),
+            String(body.pub ?? ""),
+          ),
+        );
       case "/forget-device":
         return json(200, await this.forgetDevice(body));
       case "/device-authorized": {
@@ -707,6 +737,26 @@ export class BrokerState extends DurableObject<Env> {
       updatedAt: Date.now(),
     } satisfies VaultBlob);
     return { ok: true };
+  }
+
+  private joinCore(): JoinCore {
+    return new JoinCore(this.ctx.storage, {
+      seal: sealToPublic,
+      createRequesterDevice: async (tenant, name) => {
+        const token = randomToken();
+        const device = this.newDevice(name, "requester");
+        device.tenant = tenant;
+        await this.ctx.storage.put(DEV_PREFIX + token, device);
+        return { token, name: device.name };
+      },
+      approverPushTokens: async (tenant) => {
+        const devices = await this.ctx.storage.list<DeviceRecord>({ prefix: DEV_PREFIX });
+        return [...devices.values()]
+          .filter((device) => roleOf(device) === "approver" && tenantOf(device) === tenant)
+          .map((device) => (device.pushToken ?? "").trim())
+          .filter((token) => token !== "");
+      },
+    });
   }
 
   private wake(record: PendingRecord): void {
