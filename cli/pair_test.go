@@ -20,14 +20,14 @@ func TestWriteConfigPreservesUnknownKeysCommentsAndOrder(t *testing.T) {
 		"# keep future lease and unknown keys",
 		"lease=2h",
 		"pairing_token=old-token-1",
-		"custom_unknown_key=preserve-me",
+		"custom_unknown_key=preserve-me=extra",
 		"",
 	}, "\n")
 	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := WriteConfig(path, "https://new.example.com/", "new-token-2"); err != nil {
+	if err := WriteConfig(path, "https://new.example.com/", "new-token-2=="); err != nil {
 		t.Fatalf("WriteConfig failed: %v", err)
 	}
 
@@ -41,16 +41,23 @@ func TestWriteConfigPreservesUnknownKeysCommentsAndOrder(t *testing.T) {
 		"broker_url=https://new.example.com",
 		"# keep future lease and unknown keys",
 		"lease=2h",
-		"pairing_token=new-token-2",
-		"custom_unknown_key=preserve-me",
+		"pairing_token=new-token-2==",
+		"custom_unknown_key=preserve-me=extra",
 		"",
 	}, "\n")
 	if string(gotBytes) != want {
 		t.Fatalf("config mismatch:\ngot:\n%s\nwant:\n%s", string(gotBytes), want)
 	}
 
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkConfigPrivate(path, info); err != nil {
+		t.Fatalf("checkConfigPrivate failed: %v", err)
+	}
 	if runtime.GOOS != "windows" {
-		if mode := fileMode(t, path).Perm(); mode != 0o600 {
+		if mode := info.Mode().Perm(); mode != 0o600 {
 			t.Fatalf("config mode = %o, want 0600", mode)
 		}
 	}
@@ -62,7 +69,7 @@ func TestWriteConfigPreservesUnknownKeysCommentsAndOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSettings failed: %v", err)
 	}
-	if settings.BrokerURL != "https://new.example.com" || settings.PairingToken != "new-token-2" || settings.Requester != "dev@example-host" {
+	if settings.BrokerURL != "https://new.example.com" || settings.PairingToken != "new-token-2==" || settings.Requester != "dev@example-host" {
 		t.Fatalf("loaded settings mismatch: %+v", settings)
 	}
 }
@@ -154,6 +161,12 @@ func TestWriteConfigRejectsInvalidInputs(t *testing.T) {
 	}
 	if err := WriteConfig(path, "https://broker.example.com", "tok\nlease=8h"); err == nil {
 		t.Fatal("expected error for newline in token")
+	}
+	if err := WriteConfig(path, "https://broker.example.com\rrequester=evil", "tok"); err == nil {
+		t.Fatal("expected error for CR in broker URL")
+	}
+	if err := WriteConfig(path, "https://broker.example.com", "tok\rlease=8h"); err == nil {
+		t.Fatal("expected error for CR in token")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("invalid inputs should not create config file: %v", err)
