@@ -72,7 +72,7 @@ func (a *App) adoptVaultCache(next vaultCache) (locked bool) {
 	locked = a.refreshPlainLocked()
 	a.mu.Unlock()
 	if locked {
-		a.clearClipHash()
+		a.clearTrackedClipboard()
 		a.resetImportState()
 	}
 	return locked

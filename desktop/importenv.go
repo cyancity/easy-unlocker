@@ -140,6 +140,9 @@ func (a *App) resetImportState() {
 
 // ImportEnvLocations 只读发现常见本地 .env 位置，绝不遍历整个 HOME，也不修改或删除任何 .env。
 func (a *App) ImportEnvLocations() (importLocationsResult, error) {
+	if !a.isVaultUnlocked() {
+		return importLocationsResult{}, errVaultLocked
+	}
 	roots := importCandidateRootsFn()
 	locs := make([]importLocationOption, 0, len(roots))
 	repoRoots := make([]string, 0, len(roots))
@@ -162,6 +165,9 @@ func (a *App) ImportEnvLocations() (importLocationsResult, error) {
 
 // ImportEnvPickFolder 让用户手工添加一个本地目录，只读检查其中的 .env 文件。
 func (a *App) ImportEnvPickFolder() (*importLocationOption, error) {
+	if !a.isVaultUnlocked() {
+		return nil, errVaultLocked
+	}
 	pick := a.openDirDialog
 	if pick == nil {
 		pick = wailsRuntime.OpenDirectoryDialog

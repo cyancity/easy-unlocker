@@ -328,6 +328,22 @@ func (a *App) clearClipHash() {
 	a.clipMu.Unlock()
 }
 
+// clearTrackedClipboard 在锁库、解绑或换密钥自动锁库时同步清空本应用写入的剪贴板明文并归零哈希。
+// 必须在释放 a.mu 之后调用，避免持 a.mu 触碰外部剪贴板或破坏锁序。
+func (a *App) clearTrackedClipboard() {
+	a.clipMu.Lock()
+	has := a.hasClipHash
+	a.clipMu.Unlock()
+	if !has {
+		a.clearClipHash()
+		return
+	}
+	if a.clipboardSet != nil || a.ctx != nil {
+		_ = a.ClearClipboard()
+	}
+	a.clearClipHash()
+}
+
 // ClearClipboard 清空由 Easy Unlocker 写入的剪贴板内容。
 // 若已无待清记录且能读取剪贴板，或内容已换成用户自己的其他文本，则不误清。
 func (a *App) ClearClipboard() error {

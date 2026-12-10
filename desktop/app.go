@@ -232,7 +232,7 @@ func (a *App) Unpair() error {
 	a.cached = vaultCache{}
 	a.pendingRestore = nil
 	a.mu.Unlock()
-	a.clearClipHash()
+	a.clearTrackedClipboard()
 	a.resetImportState()
 	return wipeConfig()
 }
@@ -247,7 +247,7 @@ func (a *App) Lock() {
 	}
 	a.vault = nil
 	a.mu.Unlock()
-	a.clearClipHash()
+	a.clearTrackedClipboard()
 	a.resetImportState()
 }
 

@@ -99,6 +99,20 @@ func TestImportEnvLockBoundaryFailClosed(t *testing.T) {
 	}
 	app.Lock()
 
+	if _, err := app.ImportEnvLocations(); err == nil {
+		t.Fatal("locked vault must refuse ImportEnvLocations")
+	}
+	dialogCalled := false
+	app.openDirDialog = func(_ context.Context, _ wailsRuntime.OpenDialogOptions) (string, error) {
+		dialogCalled = true
+		return dir, nil
+	}
+	if _, err := app.ImportEnvPickFolder(); err == nil {
+		t.Fatal("locked vault must refuse ImportEnvPickFolder")
+	}
+	if dialogCalled {
+		t.Fatal("locked vault must not open folder dialog")
+	}
 	if _, err := app.ImportEnvScan([]string{dir}, nil); err == nil {
 		t.Fatal("locked vault must refuse ImportEnvScan")
 	}
@@ -292,5 +306,85 @@ func TestDefaultImportCandidateRootsRejectsHomeRootAndHardcodedVDrive(t *testing
 	}
 	if strings.Contains(string(src), `V:\workspace`) || strings.Contains(string(src), `V:/workspace`) {
 		t.Fatal("hardcoded V:\\workspace must be removed from importenv_scan.go")
+	}
+}
+
+func TestLockAndRekeyAutoLockClearTrackedClipboard(t *testing.T) {
+	isolateConfig(t)
+	fb := newFakeBroker(t)
+	blob := sealTestBlob(t, testVaultKey, `{"vault_id":"v-clip-lock","items":[{"id":"1","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-secret-value-9999","note":""}]}`)
+	fb.setVault(blob, "wrap-fixture")
+
+	reunlock := func(app *App) {
+		plain, err := decryptVault(blob, testVaultKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.mu.Lock()
+		app.cached = vaultCache{Blob: blob, Wrap: "wrap-fixture", UpdatedAt: "2026-12-10T00:00:00Z"}
+		app.vault = &vault{key: append([]byte(nil), testVaultKey...), plain: plain, blob: blob}
+		app.mu.Unlock()
+	}
+
+	app := unlockedTestApp(t, fb.URL(), blob)
+	clip := ""
+	app.clipboardSet = func(_ context.Context, v string) error { clip = v; return nil }
+	app.clipboardGet = func(_ context.Context) (string, error) { return clip, nil }
+
+	// 1) Win+L / manual Lock() clears copied secret immediately; subsequent ClearClipboard from vault:locked is a safe no-op.
+	if err := app.CopyItem("OPENAI_API_KEY", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if clip != "sk-secret-value-9999" {
+		t.Fatalf("clip = %q, want copied secret", clip)
+	}
+	app.Lock()
+	if clip != "" {
+		t.Fatalf("Lock() left plaintext secret in clipboard: %q", clip)
+	}
+	clip = "user-copied-after-lock"
+	if err := app.ClearClipboard(); err != nil {
+		t.Fatal(err)
+	}
+	if clip != "user-copied-after-lock" {
+		t.Fatalf("post-lock ClearClipboard overwrote user clipboard: %q", clip)
+	}
+
+	// 2) Lock() preserves user's unrelated clipboard if user already overwrote it before lock.
+	reunlock(app)
+	if err := app.CopyItem("OPENAI_API_KEY", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	clip = "user-overwrote-before-lock"
+	app.Lock()
+	if clip != "user-overwrote-before-lock" {
+		t.Fatalf("Lock() overwrote unrelated user clipboard: %q", clip)
+	}
+
+	// 3) Remote rekey auto-lock via adoptVaultCache clears copied secret immediately.
+	reunlock(app)
+	if err := app.CopyItem("OPENAI_API_KEY", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	otherKey := []byte("fedcba9876543210fedcba9876543210")
+	rotatedBlob := sealTestBlob(t, otherKey, `{"vault_id":"v-clip-lock","items":[]}`)
+	if locked := app.adoptVaultCache(vaultCache{Blob: rotatedBlob, Wrap: "wrap-other", UpdatedAt: "2026-12-11T00:00:00Z"}); !locked {
+		t.Fatal("expected adoptVaultCache with rotated key to lock vault")
+	}
+	if clip != "" {
+		t.Fatalf("adoptVaultCache auto-lock left plaintext secret in clipboard: %q", clip)
+	}
+
+	// 4) Remote rekey auto-lock preserves unrelated user clipboard.
+	reunlock(app)
+	if err := app.CopyItem("OPENAI_API_KEY", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	clip = "user-overwrote-before-rekey"
+	if locked := app.adoptVaultCache(vaultCache{Blob: rotatedBlob, Wrap: "wrap-other", UpdatedAt: "2026-12-11T00:01:00Z"}); !locked {
+		t.Fatal("expected adoptVaultCache with rotated key to lock vault")
+	}
+	if clip != "user-overwrote-before-rekey" {
+		t.Fatalf("adoptVaultCache auto-lock overwrote unrelated user clipboard: %q", clip)
 	}
 }

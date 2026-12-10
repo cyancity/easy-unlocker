@@ -103,7 +103,7 @@ func (a *App) switchPairing(cfg config) error {
 	a.cfg = cfg
 	a.requester = cfg.requesterClient()
 	a.mu.Unlock()
-	a.clearClipHash()
+	a.clearTrackedClipboard()
 	a.resetImportState()
 	return nil
 }
