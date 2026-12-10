@@ -10,6 +10,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const maxAgentSocketPathBytes = 103
+
 func verifyAgentPeer(conn net.Conn) error {
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok {

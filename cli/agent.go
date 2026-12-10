@@ -51,8 +51,8 @@ type LeaseAgentConfig struct {
 }
 
 func StartLeaseAgent(cfg LeaseAgentConfig) (*LeaseAgent, error) {
-	if strings.TrimSpace(cfg.SocketPath) == "" {
-		return nil, errors.New("agent socket path is required")
+	if err := validateAgentSocketPathLength(cfg.SocketPath); err != nil {
+		return nil, err
 	}
 	dir := filepath.Dir(cfg.SocketPath)
 	checkDir := cfg.CheckDirFn

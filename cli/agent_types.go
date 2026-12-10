@@ -2,10 +2,21 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+func validateAgentSocketPathLength(sockPath string) error {
+	if strings.TrimSpace(sockPath) == "" {
+		return errors.New("agent socket path is required")
+	}
+	if len(sockPath) > maxAgentSocketPathBytes {
+		return fmt.Errorf("agent socket 路径过长（%d 字节，上限 %d 字节），跳过本机租约", len(sockPath), maxAgentSocketPathBytes)
+	}
+	return nil
+}
 
 // AgentSocketPath returns the AF_UNIX socket path alongside the config file.
 func AgentSocketPath(configPath string) string {
