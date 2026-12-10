@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import io.github.cyancity.easyunlocker.Screen
 import io.github.cyancity.easyunlocker.data.JoinRequest
 import io.github.cyancity.easyunlocker.data.PairedDevice
+import io.github.cyancity.easyunlocker.data.VaultAuthFlow
 import io.github.cyancity.easyunlocker.UiState
 import kotlinx.coroutines.delay
 
@@ -49,6 +50,9 @@ fun AppScreen(
     state: UiState,
     skipUnlockVisual: Boolean,
     onCreate: () -> Unit,
+    onEnableBiometricSeal: () -> Unit,
+    onCompleteOnboardingPassword: (String, String) -> Unit,
+    onSkipOnboardingPassword: () -> Unit,
     onCopyRecovery: (String) -> Unit,
     onExportRecovery: () -> Unit,
     onOpenLegacyRecovery: () -> Unit,
@@ -173,6 +177,18 @@ fun AppScreen(
                     onManage = onOpenLegacyRecovery,
                 )
             }
+            val isUnlockedScreen = state.screen != Screen.Setup && state.screen != Screen.Unlock
+            if (VaultAuthFlow.shouldShowBiometricSealBanner(
+                    isUnlocked = isUnlockedScreen,
+                    isOnboarding = state.screen == Screen.SetupSecurity,
+                    canFingerprint = state.canFingerprint,
+                ) && (state.screen == Screen.Vault || state.screen == Screen.Settings)
+            ) {
+                BiometricSealBanner(
+                    error = state.biometricSealError,
+                    onEnable = onEnableBiometricSeal,
+                )
+            }
             when (state.screen) {
                 Screen.Setup -> SetupPane(
                     code = state.recoveryPreview,
@@ -180,6 +196,13 @@ fun AppScreen(
                     onExportRecovery = onExportRecovery,
                     onCreate = onCreate,
                     onImport = onImportVault,
+                )
+                Screen.SetupSecurity -> SetupSecurityPane(
+                    state = state,
+                    onEnableBiometric = onEnableBiometricSeal,
+                    onCompletePassword = onCompleteOnboardingPassword,
+                    onSkipPassword = onSkipOnboardingPassword,
+                    onClearError = onClearFormError,
                 )
                 Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
                 Screen.Vault -> VaultPane(state, vaultScroll, onOpenItem) { onStartEdit(null) }
@@ -261,6 +284,7 @@ fun AppScreen(
                     onHaptics = onHaptics,
                     onSound = onSound,
                     onAutoClose = { sheet = Sheet.AutoClose },
+                    onEnableBiometricSeal = onEnableBiometricSeal,
                     onPassword = { sheet = Sheet.Password },
                 )
                 Screen.Import -> ImportPane(

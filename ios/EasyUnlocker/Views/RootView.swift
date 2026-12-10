@@ -29,10 +29,20 @@ struct RootView: View {
                     .padding(.bottom, 6)
                     .background(Tokens.surface)
                 }
+                if VaultAuthFlow.shouldShowBiometricSealBanner(
+                    isUnlocked: state.vaultExists && state.unlocked,
+                    isOnboarding: state.needsSecurityOnboarding,
+                    canFingerprint: state.canFingerprint,
+                    uiTesting: AppState.uiTesting
+                ) {
+                    BiometricSealBanner()
+                }
                 if !state.vaultExists {
                     SetupView()
                 } else if !state.unlocked {
                     UnlockView()
+                } else if state.needsSecurityOnboarding {
+                    SetupSecurityView()
                 } else {
                     MainTabView()
                 }

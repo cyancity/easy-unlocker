@@ -8,7 +8,7 @@ final class EasyUnlockerUITests: XCTestCase {
 
     static let broker = "http://127.0.0.1:8787" // 模拟器走宿主机回环；真机验收改成跑 Broker 那台机器的 LAN IP
     static let pairToken = "e2e-pair-token" // pairing token 既配对也能发请求
-    static let unlockPw = "happy" // 真机库当前密码；改了要同步这里
+    static let unlockPw = "happy123" // 真机库当前密码（>= 6 位）；改了要同步这里
     static let sealKey = "O_NBb8UJowePx5TyCKFinsv9CGxmbf3BLZLsk7_peY4" // X25519 raw-url b64
     static var tag = "ui-req" // 每个用例覆盖成唯一值，pending 卡只认它
     /// 请求方设备 token——经「生成配对码→pair-claim」拿到，和 app 同租户。
@@ -175,7 +175,7 @@ final class EasyUnlockerUITests: XCTestCase {
         }
     }
 
-    /// 三种初始态：未建库（建库+FaceID信号兜底）/ 已锁（恢复码或密码）/ 已解锁。
+    /// 三种初始态：未建库（建库→安全引导→跳过密码）/ 已锁（恢复码或密码）/ 已解锁。
     func ensureVault() {
         captureRecoveryCode()
         if app.buttons["创建保险库"].waitForExistence(timeout: 4) {
@@ -184,8 +184,12 @@ final class EasyUnlockerUITests: XCTestCase {
                 confirm.tap()
             }
             app.buttons["创建保险库"].tap()
+            let skipPw = app.buttons["onboarding.skipPassword"]
+            if skipPw.waitForExistence(timeout: 8) {
+                skipPw.tap()
+            }
         }
-        // 已锁：输入框藏在「用解锁密码/用恢复码」后面，先展开再输
+        // 已锁：主入口按可用状态直接展开（密码或恢复码），否则先点次级入口展开
         let pwField = app.secureTextFields["unlock.pw"]
         let recField = app.textFields["unlock.recovery"]
         if !pwField.waitForExistence(timeout: 2) && app.buttons["用解锁密码"].exists {
@@ -194,7 +198,8 @@ final class EasyUnlockerUITests: XCTestCase {
         if pwField.waitForExistence(timeout: 2) {
             pwField.tap()
             pwField.typeText(Self.unlockPw)
-            app.buttons["确认"].tap()
+            let submit = app.buttons["unlock.pw.submit"]
+            if submit.exists { submit.tap() } else { app.buttons["确认"].tap() }
         } else {
             if !recField.waitForExistence(timeout: 2) && app.buttons["用恢复码"].exists {
                 app.buttons["用恢复码"].tap()
@@ -202,8 +207,13 @@ final class EasyUnlockerUITests: XCTestCase {
             if let code = Self.recoveryCode, recField.waitForExistence(timeout: 2) {
                 recField.tap()
                 recField.typeText(code)
-                app.buttons["解锁"].tap()
+                let submit = app.buttons["unlock.recovery.submit"]
+                if submit.exists { submit.tap() } else { app.buttons["解锁"].tap() }
             }
+        }
+        let skipPwAfterUnlock = app.buttons["onboarding.skipPassword"]
+        if skipPwAfterUnlock.waitForExistence(timeout: 2) {
+            skipPwAfterUnlock.tap()
         }
         if !exists("条目", timeout: 45) {
             let shot = XCTAttachment(screenshot: app.screenshot())

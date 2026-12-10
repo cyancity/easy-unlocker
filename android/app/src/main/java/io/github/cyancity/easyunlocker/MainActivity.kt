@@ -37,6 +37,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
@@ -51,6 +52,7 @@ import java.io.File
 class MainActivity : FragmentActivity() {
     private val vm: AppViewModel by viewModels()
     private var authenticating = false
+    private var lockAfterAuth = false
 
     /** 文件选择/保存会让 Activity 走一次 onStop，期间不能锁库，否则拿回结果时库已上锁。 */
     private var picking = false
@@ -114,7 +116,11 @@ class MainActivity : FragmentActivity() {
             }
             override fun onStop(owner: LifecycleOwner) {
                 vm.stopWatching()
-                if (!authenticating && !picking) vm.lock()
+                if (authenticating) {
+                    lockAfterAuth = true
+                } else if (!picking) {
+                    vm.lock()
+                }
             }
         })
         handleDeepLink(intent)
@@ -141,10 +147,45 @@ class MainActivity : FragmentActivity() {
                 LaunchedEffect(state.incoming) {
                     if (state.incoming) buzzIncoming()
                 }
+                LaunchedEffect(state.biometricSealRequestId) {
+                    val reqId = state.biometricSealRequestId
+                    if (reqId > 0) {
+                        vm.consumeBiometricSealRequest(reqId)
+                        requestBiometricSeal(auto = true)
+                    }
+                }
                 AppScreen(
                     state = state,
                     skipUnlockVisual = skipUnlockVisual && state.fromNotification && state.canFingerprint,
-                    onCreate = { confirmBiometric("创建保险库") { _ -> vm.createVault() } },
+                    onCreate = {
+                        confirmBiometric(
+                            title = "启用指纹封存并创建保险库",
+                            subtitle = "认证只在本机完成，完成后将继续设置解锁密码",
+                            prepareWrapKey = true,
+                            onOk = { _ -> vm.createVault(authSucceeded = true) },
+                            onError = { err ->
+                                vm.toast(
+                                    if (err.isBlank()) "已取消指纹确认，保险库尚未创建"
+                                    else "未完成指纹确认（$err），保险库尚未创建",
+                                )
+                            },
+                            onUnavailable = {
+                                vm.createVault(
+                                    authSucceeded = false,
+                                    biometricUnavailableReason = "当前设备未录入指纹或未开启锁屏，暂未启用指纹封存",
+                                )
+                            },
+                        )
+                    },
+                    onEnableBiometricSeal = {
+                        if (vm.state.value.canFingerprint) {
+                            vm.toast("指纹封存已启用")
+                        } else {
+                            requestBiometricSeal(auto = false)
+                        }
+                    },
+                    onCompleteOnboardingPassword = vm::completeOnboardingWithPassword,
+                    onSkipOnboardingPassword = vm::skipOnboardingPassword,
                     onCopyRecovery = { code -> copyRecoveryCode(code) },
                     onExportRecovery = {
                         picking = true
@@ -171,7 +212,14 @@ class MainActivity : FragmentActivity() {
                         pickVault.launch(arrayOf("*/*"))
                     },
                     onUnlock = { code -> vm.unlock(code) },
-                    onFingerprint = { confirmBiometric("指纹解锁") { _ -> vm.unlockWithFingerprint() } },
+                    onFingerprint = {
+                        confirmBiometric(
+                            title = "指纹解锁",
+                            onUnavailable = {
+                                vm.toast("当前设备未录入指纹或未开启锁屏，请改用解锁密码或恢复码解锁")
+                            },
+                        ) { _ -> vm.unlockWithFingerprint() }
+                    },
                     onUnlockPassword = { pw -> vm.unlockWithPassword(pw) },
                     onGo = vm::go,
                     onOpenItem = vm::openItem,
@@ -407,12 +455,29 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun requestBiometricSeal(auto: Boolean) {
+        confirmBiometric(
+            title = "启用指纹封存",
+            subtitle = if (auto) "验证一次后，下次打开可直接指纹解锁" else "认证只在本机完成，将使用系统密钥库封存钥匙",
+            prepareWrapKey = true,
+            onOk = { _ -> vm.sealBiometricAfterAuth() },
+            onError = { err -> vm.onBiometricSealCancelled(err) },
+            onUnavailable = {
+                vm.onBiometricSealUnavailable("当前设备未录入指纹或未开启锁屏，暂无法启用指纹封存")
+            },
+        )
+    }
+
     private fun confirmBiometric(
         title: String,
         subtitle: String = "认证只在本机完成",
         requireBiometric: Boolean = false,
+        prepareWrapKey: Boolean = false,
+        onError: ((String) -> Unit)? = null,
+        onUnavailable: (() -> Unit)? = null,
         onOk: (String) -> Unit,
     ) {
+        if (authenticating) return
         val manager = BiometricManager.from(this)
         val authenticators = if (requireBiometric) {
             BiometricManager.Authenticators.BIOMETRIC_STRONG
@@ -427,12 +492,22 @@ class MainActivity : FragmentActivity() {
         val can = manager.canAuthenticate(authenticators)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {
             if (requireBiometric) {
-                vm.toast("落盘请求必须通过指纹确认，请先在系统设置中录入指纹")
+                val msg = "落盘请求必须通过指纹确认，请先在系统设置中录入指纹"
+                vm.toast(msg)
+                onError?.invoke(msg)
+                return
+            }
+            if (onUnavailable != null) {
+                onUnavailable()
                 return
             }
             onOk(ApprovalPolicy.VIA_NONE)
             return
         }
+        if (prepareWrapKey) {
+            vm.prepareBiometricKey()
+        }
+        lockAfterAuth = false
         authenticating = true
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
@@ -443,12 +518,24 @@ class MainActivity : FragmentActivity() {
                     typeDeviceCredential = BiometricPrompt.AUTHENTICATION_RESULT_TYPE_DEVICE_CREDENTIAL,
                     requireBiometric = requireBiometric,
                 )
-                onOk(authVia)
+                val shouldLock = lockAfterAuth || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                if (!shouldLock) {
+                    onOk(authVia)
+                }
                 authenticating = false
+                if (shouldLock || lockAfterAuth || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    lockAfterAuth = false
+                    vm.lock()
+                }
             }
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                 authenticating = false
                 skipUnlockVisual = false
+                onError?.invoke(errString.toString())
+                if (lockAfterAuth || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    lockAfterAuth = false
+                    vm.lock()
+                }
             }
         })
         val infoBuilder = BiometricPrompt.PromptInfo.Builder()

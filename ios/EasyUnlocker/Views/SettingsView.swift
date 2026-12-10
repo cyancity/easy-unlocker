@@ -32,6 +32,17 @@ struct SettingsView: View {
                     SettingRow(title: "设备", value: "", chevron: true)
                 }
                 RowSeparator()
+                Button {
+                    state.enableBiometricSeal(auto: false)
+                } label: {
+                    SettingRow(
+                        title: "\(state.biometryName) 封存",
+                        value: state.canFingerprint ? "已启用" : "未启用 · 立即启用",
+                        chevron: !state.canFingerprint
+                    )
+                }
+                .buttonStyle(.plain)
+                RowSeparator()
                 NavigationLink {
                     PasswordView().toolbar(.hidden, for: .tabBar)
                 } label: {

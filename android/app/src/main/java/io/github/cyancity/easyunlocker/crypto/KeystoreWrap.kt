@@ -2,6 +2,7 @@ package io.github.cyancity.easyunlocker.crypto
 
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import org.json.JSONObject
 import java.io.File
@@ -15,23 +16,49 @@ interface VaultKeyWrap {
     fun hasWrap(): Boolean
     fun wrap(vaultKey: ByteArray)
     fun unwrap(): ByteArray
+    fun clear() {}
+    fun prepareKey() {}
 }
 
 class KeystoreWrap(private val wrapFile: File) : VaultKeyWrap {
     override fun hasWrap(): Boolean = wrapFile.exists()
 
+    override fun clear() {
+        wrapFile.delete()
+    }
+
+    override fun prepareKey() {
+        secretKey()
+    }
+
     override fun wrap(vaultKey: ByteArray) {
-        val key = secretKey()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        val ct = cipher.doFinal(vaultKey)
+        val (iv, ct) = try {
+            encryptWithKey(secretKey(), vaultKey)
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            deleteKeyAlias()
+            encryptWithKey(secretKey(), vaultKey)
+        }
         wrapFile.writeText(
             JSONObject()
                 .put("iv", VaultCrypto.b64(iv))
                 .put("ct", VaultCrypto.b64(ct))
                 .toString()
         )
+    }
+
+    private fun encryptWithKey(key: SecretKey, vaultKey: ByteArray): Pair<ByteArray, ByteArray> {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        val ct = cipher.doFinal(vaultKey)
+        return iv to ct
+    }
+
+    private fun deleteKeyAlias() {
+        runCatching {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (ks.containsAlias(ALIAS)) ks.deleteEntry(ALIAS)
+        }
     }
 
     override fun unwrap(): ByteArray {

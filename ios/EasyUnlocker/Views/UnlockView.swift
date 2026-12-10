@@ -54,7 +54,7 @@ struct SetupView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
                     FootNote(text: "保险库只能用恢复码解开，创建后不再显示，也不会自动写入外部文件。请先抄下、复制或自行导出到安全位置。", alignLeft: true)
-                    FootNote(text: "批准请求时用 \(state.biometryName) 确认本人；也可以在「设置 → 解锁密码」设一个密码兜底（落盘请求仍需 \(state.biometryName)）。", alignLeft: true)
+                    FootNote(text: "下一步将引导启用 \(state.biometryName) 封存并设置解锁密码，完成后日常打开与批准无需反复输入恢复码（落盘请求仍需 \(state.biometryName)）。", alignLeft: true)
                     IGroup {
                         Toggle(isOn: $savedConfirmed) {
                             Text("我已抄写或导出这份恢复码")
@@ -184,15 +184,24 @@ struct LegacyRecoveryMigrationSheet: View {
     }
 }
 
-/// 解锁：中间是 app 无背景 logo；底部主按钮走生物识别（自动弹出），
-/// 「解锁密码 / 恢复码」降级入口同一行，点谁才展开谁的输入框。
+/// 解锁：按实际可用状态动态呈现首屏主入口（生物识别 → 密码 → 恢复码）；
+/// 未启用生物识别封存时不展示误导性生物识别主按钮，仅给弱提示说明登录后可自动启用。
 struct UnlockView: View {
     @EnvironmentObject var state: AppState
-    @State private var input = ""
-    @State private var mode: Mode? = nil
+    @State private var passwordInput = ""
+    @State private var recoveryInput = ""
+    @State private var expandedSecondary: SecondaryMode? = nil
     @State private var attempted = false
 
-    enum Mode { case password, recovery }
+    enum SecondaryMode { case password, recovery }
+
+    private var plan: UnlockScreenPlan {
+        VaultAuthFlow.resolveUnlockScreen(
+            canFingerprint: state.canFingerprint,
+            hasPassword: state.hasPassword,
+            biometryName: state.biometryName
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -204,59 +213,31 @@ struct UnlockView: View {
 
             Spacer()
 
-            Image("logo-mark")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 128, height: 128)
+            VStack(spacing: 12) {
+                Image("logo-mark")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 112, height: 112)
+
+                if !plan.biometricUnavailableHint.isEmpty {
+                    Text(plan.biometricUnavailableHint)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Tokens.muted)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                }
+            }
 
             Spacer()
 
             VStack(spacing: 10) {
-                // 降级输入框：点了「用解锁密码/恢复码」才出现
-                if mode == .password {
-                    HStack(spacing: 8) {
-                        SecureField("解锁密码", text: $input)
-                            .accessibilityIdentifier("unlock.pw")
-                            .textContentType(.password)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
-                            .background(Tokens.bg)
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                        Button("确认") { state.unlockWithPassword(input); input = "" }
-                            .buttonStyle(QuietButtonStyle())
-                            .frame(width: 86)
-                            .background(Tokens.bg)
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                if plan.showBiometricPrimary {
+                    if expandedSecondary == .password {
+                        passwordRow(isPrimary: false)
+                    } else if expandedSecondary == .recovery {
+                        recoveryRow(isPrimary: false)
                     }
-                    .padding(.horizontal, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else if mode == .recovery {
-                    HStack(spacing: 8) {
-                        TextField("xxxx-xxxx-xxxx-…", text: $input)
-                            .accessibilityIdentifier("unlock.recovery")
-                            .font(.mono(15))
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
-                            .background(Tokens.bg)
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                        Button("解锁") { state.unlock(recoveryCode: input); input = "" }
-                            .buttonStyle(QuietButtonStyle())
-                            .frame(width: 86)
-                            .background(Tokens.bg)
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-                    .padding(.horizontal, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
 
-                // 主解锁按钮：生物识别优先，80% 宽居中
-                if state.canFingerprint {
                     Button {
                         attempted = true
                         state.unlockWithFingerprint()
@@ -265,30 +246,46 @@ struct UnlockView: View {
                     }
                     .buttonStyle(PillButtonStyle())
                     .containerRelativeFrame(.horizontal) { length, _ in length * 0.8 }
-                }
 
-                // 降级入口同一行：与主按钮同宽（80%），小字矮钮
-                HStack(spacing: 10) {
-                    if state.hasPassword {
-                        Button(mode == .password ? "收起密码" : "用解锁密码") {
+                    HStack(spacing: 10) {
+                        if plan.showPasswordOption {
+                            Button(expandedSecondary == .password ? "收起密码" : "用解锁密码") {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    expandedSecondary = expandedSecondary == .password ? nil : .password
+                                    passwordInput = ""
+                                }
+                            }
+                            .buttonStyle(TintedButtonStyle(size: 13, minHeight: 38))
+                            .frame(maxWidth: .infinity)
+                        }
+                        Button(expandedSecondary == .recovery ? "收起恢复码" : "用恢复码") {
                             withAnimation(.easeOut(duration: 0.18)) {
-                                mode = mode == .password ? nil : .password
-                                input = ""
+                                expandedSecondary = expandedSecondary == .recovery ? nil : .recovery
+                                recoveryInput = ""
                             }
                         }
                         .buttonStyle(TintedButtonStyle(size: 13, minHeight: 38))
                         .frame(maxWidth: .infinity)
                     }
-                    Button(mode == .recovery ? "收起恢复码" : "用恢复码") {
+                    .containerRelativeFrame(.horizontal) { length, _ in length * 0.8 }
+                } else if plan.passwordIsPrimary {
+                    passwordRow(isPrimary: true)
+
+                    if expandedSecondary == .recovery {
+                        recoveryRow(isPrimary: false)
+                    }
+
+                    Button(expandedSecondary == .recovery ? "收起恢复码" : "用恢复码") {
                         withAnimation(.easeOut(duration: 0.18)) {
-                            mode = mode == .recovery ? nil : .recovery
-                            input = ""
+                            expandedSecondary = expandedSecondary == .recovery ? nil : .recovery
+                            recoveryInput = ""
                         }
                     }
                     .buttonStyle(TintedButtonStyle(size: 13, minHeight: 38))
-                    .frame(maxWidth: .infinity)
+                    .containerRelativeFrame(.horizontal) { length, _ in length * 0.8 }
+                } else {
+                    recoveryRow(isPrimary: true)
                 }
-                .containerRelativeFrame(.horizontal) { length, _ in length * 0.8 }
             }
             .padding(.bottom, 14)
 
@@ -301,6 +298,108 @@ struct UnlockView: View {
                 attempted = true
                 state.unlockWithFingerprint()
             }
+        }
+    }
+
+    @ViewBuilder
+    private func passwordRow(isPrimary: Bool) -> some View {
+        if isPrimary {
+            VStack(spacing: 10) {
+                SecureField("解锁密码", text: $passwordInput)
+                    .accessibilityIdentifier("unlock.pw")
+                    .textContentType(.password)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 46)
+                    .background(Tokens.bg)
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                Button("密码解锁") {
+                    let pw = passwordInput
+                    passwordInput = ""
+                    state.unlockWithPassword(pw)
+                }
+                .accessibilityIdentifier("unlock.pw.submit")
+                .buttonStyle(PillButtonStyle(disabled: passwordInput.isEmpty))
+                .disabled(passwordInput.isEmpty)
+            }
+            .padding(.horizontal, 16)
+        } else {
+            HStack(spacing: 8) {
+                SecureField("解锁密码", text: $passwordInput)
+                    .accessibilityIdentifier("unlock.pw")
+                    .textContentType(.password)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .background(Tokens.bg)
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                Button("确认") {
+                    let pw = passwordInput
+                    passwordInput = ""
+                    state.unlockWithPassword(pw)
+                }
+                .accessibilityIdentifier("unlock.pw.submit")
+                .buttonStyle(QuietButtonStyle())
+                .frame(width: 86)
+                .background(Tokens.bg)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .padding(.horizontal, 16)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    @ViewBuilder
+    private func recoveryRow(isPrimary: Bool) -> some View {
+        if isPrimary {
+            VStack(spacing: 10) {
+                TextField("xxxx-xxxx-xxxx-…", text: $recoveryInput)
+                    .accessibilityIdentifier("unlock.recovery")
+                    .font(.mono(15))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 46)
+                    .background(Tokens.bg)
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                Button("用恢复码解锁") {
+                    let code = recoveryInput
+                    recoveryInput = ""
+                    state.unlock(recoveryCode: code)
+                }
+                .accessibilityIdentifier("unlock.recovery.submit")
+                .buttonStyle(PillButtonStyle(disabled: recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                .disabled(recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 16)
+        } else {
+            HStack(spacing: 8) {
+                TextField("xxxx-xxxx-xxxx-…", text: $recoveryInput)
+                    .accessibilityIdentifier("unlock.recovery")
+                    .font(.mono(15))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .background(Tokens.bg)
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                Button("解锁") {
+                    let code = recoveryInput
+                    recoveryInput = ""
+                    state.unlock(recoveryCode: code)
+                }
+                .accessibilityIdentifier("unlock.recovery.submit")
+                .buttonStyle(QuietButtonStyle())
+                .frame(width: 86)
+                .background(Tokens.bg)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Tokens.border))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .padding(.horizontal, 16)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 }
