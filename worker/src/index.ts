@@ -5,6 +5,7 @@ import { sendFcm } from "./fcm";
 import { routeJoinRequest } from "./joinHttp";
 import { isBundleItemName, normalizeBundleItems, validateRequest } from "./protocol";
 import { bearer, bearerToken, decisionSignature } from "./sign";
+import { handleVault } from "./vault";
 
 export { BrokerState };
 
@@ -12,8 +13,6 @@ export { BrokerState };
 // 目标：App 与 CLI 一行不改，只换 base URL。
 
 const MAX_BODY = 64 * 1024;
-// vault 同步体比请求体大得多：整库密文 + wrap，上限 2MB（对齐 Go maxVaultBody）。
-const MAX_VAULT_BODY = 2 * 1024 * 1024;
 const DEFAULT_MAX_TTL = 3600;
 const DEFAULT_MAX_WAIT_MS = 300_000;
 const DO_NAME = "default";
@@ -480,50 +479,6 @@ async function handlePushToken(request: Request, env: Env): Promise<Response> {
   return json(200, { status: "ok" });
 }
 
-/** 租户级 vault 同步：approver 存取整库密文（+可选密码包裹），broker 只保管不解读。 */
-async function handleVault(request: Request, env: Env): Promise<Response> {
-  const deviceToken = bearerToken(request.headers.get("authorization"));
-  const authz = await callDo<{ ok: boolean; tenant?: string }>(env, "/approver-authorized", {
-    deviceToken,
-  });
-  if (!authz.ok) {
-    return json(401, { status: "unauthorized", message: "approver device required" });
-  }
-  const tenant = authz.tenant ?? "default";
-  if (request.method === "GET") {
-    const result = await callDo<{
-      found: boolean;
-      blob?: string;
-      wrap?: string;
-      updatedAt?: number;
-    }>(env, "/vault-get", { tenant });
-    if (!result.found) {
-      return json(404, { status: "failed", message: "no vault synced" });
-    }
-    return json(200, {
-      blob: result.blob,
-      wrap: result.wrap ?? "",
-      updated_at: new Date(result.updatedAt ?? 0).toISOString(),
-    });
-  }
-  if (request.method === "POST") {
-    const body = await readJsonLimit(request, ["blob", "wrap"], MAX_VAULT_BODY);
-    if (body === null || str(body.blob).trim() === "") {
-      return json(400, { status: "invalid_request", message: "blob required" });
-    }
-    const put = await callDo<{ ok: boolean }>(env, "/vault-put", {
-      tenant,
-      blob: body.blob,
-      wrap: str(body.wrap),
-    });
-    if (!put.ok) {
-      return json(400, { status: "invalid_request", message: "blob required" });
-    }
-    return json(200, { status: "ok" });
-  }
-  return methodNotAllowed();
-}
-
 async function requireApproverTenant(request: Request, env: Env): Promise<string | null> {
   const deviceToken = bearerToken(request.headers.get("authorization"));
   const authz = await callDo<{ ok: boolean; tenant?: string }>(env, "/approver-authorized", {
@@ -570,7 +525,13 @@ export default {
       if (path === "/v1/device/renew") return await handleRenew(request, env);
       if (path === "/v1/pair/claim") return await handleClaim(request, env);
       if (path === "/v1/device/push-token") return await handlePushToken(request, env);
-      if (path === "/v1/vault") return await handleVault(request, env);
+      if (path === "/v1/vault") {
+        return await handleVault(request, {
+          requireApproverTenant: (req) => requireApproverTenant(req, env),
+          callDo: <T>(doPath: string, body: unknown) => callDo<T>(env, doPath, body),
+          readJsonLimit,
+        });
+      }
       if (path.startsWith("/v1/decision/")) {
         return await handleDecision(request, env, path.slice("/v1/decision/".length));
       }

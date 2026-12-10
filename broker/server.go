@@ -95,14 +95,6 @@ type pairCode struct {
 	role    string
 }
 
-// vaultBlob 是租户级 vault 同步载体：blob 是 vault.eu1 密文原文（opaque JSON），
-// wrap 是可选的 password.wrap（密码包裹的 vault key），broker 只存不解读。
-type vaultBlob struct {
-	Blob      string    `json:"blob"`
-	Wrap      string    `json:"wrap,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
 const (
 	deviceTTL   = 180 * 24 * time.Hour
 	pairCodeTTL = 10 * time.Minute
@@ -1216,89 +1208,6 @@ func (s *Server) handleDevicePushToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-// ---------- vault 同步：租户级密文保管所，broker 只存不解读 ----------
-
-func (s *Server) handleVault(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	caller, callerOK := s.authorizedDeviceLocked(r.Header.Get("Authorization"))
-	if !callerOK || caller.role() != deviceRoleApprover {
-		s.mu.Unlock()
-		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "approver device required"})
-		return
-	}
-	tenant := caller.tenant()
-	switch r.Method {
-	case http.MethodGet:
-		blob, found := s.vaults[tenant]
-		s.mu.Unlock()
-		if !found {
-			writeJSON(w, http.StatusNotFound, protocol.Response{Status: protocol.StatusFailed, Message: "no vault synced"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"blob":       blob.Blob,
-			"wrap":       blob.Wrap,
-			"updated_at": blob.UpdatedAt.Format(time.RFC3339),
-		})
-	case http.MethodPost:
-		s.mu.Unlock()
-		var body struct {
-			Blob string `json:"blob"`
-			Wrap string `json:"wrap"`
-		}
-		if err := decodeJSONLimit(r, &body, maxVaultBody); err != nil || strings.TrimSpace(body.Blob) == "" {
-			writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "blob required"})
-			return
-		}
-		s.mu.Lock()
-		s.vaults[tenant] = vaultBlob{Blob: body.Blob, Wrap: body.Wrap, UpdatedAt: time.Now().UTC()}
-		err := s.saveVaultsLocked()
-		s.mu.Unlock()
-		if err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot persist vault"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	default:
-		s.mu.Unlock()
-		writeJSON(w, http.StatusMethodNotAllowed, protocol.Response{Status: protocol.StatusFailed, Message: "method not allowed"})
-	}
-}
-
-func (s *Server) loadVaults() {
-	if s.vaultFile == "" {
-		return
-	}
-	raw, err := os.ReadFile(s.vaultFile)
-	if err != nil {
-		return
-	}
-	var dump map[string]vaultBlob
-	if json.Unmarshal(raw, &dump) == nil && dump != nil {
-		s.vaults = dump
-	}
-}
-
-func (s *Server) saveVaultsLocked() error {
-	if s.vaultFile == "" {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(s.vaultFile), 0o700); err != nil && !os.IsExist(err) {
-		if filepath.Dir(s.vaultFile) != "." {
-			return err
-		}
-	}
-	raw, err := json.Marshal(s.vaults)
-	if err != nil {
-		return err
-	}
-	tmp := s.vaultFile + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.vaultFile)
 }
 
 func (s *Server) push(ctx context.Context, tenant string, notification Notification) error {

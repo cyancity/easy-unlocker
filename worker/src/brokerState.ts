@@ -5,6 +5,7 @@ import type { BundleItem } from "./protocol";
 import { allowsDirectSigApproval, buildPendingView } from "./protocol";
 import { timingSafeEqual } from "./sign";
 import { sealToPublic } from "./box";
+import { vaultGet, vaultPut } from "./vault";
 
 // 单个 DO 实例（名字固定 "default"）里保存全部状态，等价于 Go 版那把 sync.Mutex 保护的两个 map，
 // 换来的是强一致：/v1/device/pending 一读就能看到刚创建的请求，不会像 KV 那样读到 60s 前的旧值。
@@ -93,16 +94,6 @@ interface PairCodeRecord {
   tenant: string;
   role?: "requester" | "approver";
 }
-
-/** 租户级 vault 同步载体：blob 是 vault.eu1 密文原文，wrap 是可选的密码包裹。
- * broker 只保管不解读——解开它要恢复码或解锁密码，都在端上。 */
-interface VaultBlob {
-  blob: string;
-  wrap?: string;
-  updatedAt: number;
-}
-
-const VAULT_PREFIX = "vault:";
 
 /** 扫码配对暂存单：envelope 是用桌面公钥密封的设备令牌，一次性、5 分钟。
  * 谁拿到 session 都能 GET，但没有桌面私钥解不开（对齐 Go pairOffer）。 */
@@ -195,9 +186,9 @@ export class BrokerState extends DurableObject<Env> {
       case "/push-token":
         return json(200, await this.setPushToken(body));
       case "/vault-get":
-        return json(200, await this.vaultGet(body));
+        return json(200, await vaultGet(this.ctx.storage, body.tenant));
       case "/vault-put":
-        return json(200, await this.vaultPut(body));
+        return json(200, await vaultPut(this.ctx.storage, body.tenant, body.blob, body.wrap, body.expectedRev));
       case "/join-link-create":
         return json(200, await this.joinCore().createOrRotateLink(String(body.tenant ?? DEFAULT_TENANT), body.rotate === true));
       case "/join-link-delete":
@@ -715,32 +706,6 @@ export class BrokerState extends DurableObject<Env> {
   private async isApproverInTenant(token: string, tenant: string): Promise<boolean> {
     const record = await this.deviceByToken(token);
     return record !== null && roleOf(record) === "approver" && tenantOf(record) === tenant;
-  }
-
-  /** vault 密文读取：按租户取最新一份；没有就 found=false（对齐 Go 的 404）。 */
-  private async vaultGet(body: any): Promise<{
-    found: boolean;
-    blob?: string;
-    wrap?: string;
-    updatedAt?: number;
-  }> {
-    const tenant = String(body.tenant ?? "") || DEFAULT_TENANT;
-    const record = await this.ctx.storage.get<VaultBlob>(VAULT_PREFIX + tenant);
-    if (!record) return { found: false };
-    return { found: true, blob: record.blob, wrap: record.wrap ?? "", updatedAt: record.updatedAt };
-  }
-
-  /** vault 密文写入：整份覆盖、last-write-wins；broker 不解读内容。 */
-  private async vaultPut(body: any): Promise<{ ok: boolean }> {
-    const tenant = String(body.tenant ?? "") || DEFAULT_TENANT;
-    const blob = typeof body.blob === "string" ? body.blob : "";
-    if (blob === "") return { ok: false };
-    await this.ctx.storage.put(VAULT_PREFIX + tenant, {
-      blob,
-      wrap: typeof body.wrap === "string" ? body.wrap : "",
-      updatedAt: Date.now(),
-    } satisfies VaultBlob);
-    return { ok: true };
   }
 
   private joinCore(): JoinCore {
