@@ -23,6 +23,10 @@ final class BrokerClient {
 
     func pending() async throws -> [PendingRequest] {
         let data = try await requestRaw("GET", "/v1/device/pending", nil, bearer: deviceToken)
+        return Self.parsePendingData(data)
+    }
+
+    static func parsePendingData(_ data: Data) -> [PendingRequest] {
         let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
         return arr.map { o in
             var r = PendingRequest()

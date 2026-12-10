@@ -1,10 +1,65 @@
 import CryptoKit
 import Foundation
 
+struct LegacyRecoveryStatus {
+    let paths: [String]
+    var hasLegacyFiles: Bool { !paths.isEmpty }
+}
+
+struct LegacyRecoveryCleanupResult {
+    let removedAny: Bool
+    let failedPaths: [String]
+}
+
+enum LegacyRecoveryAccess: Equatable {
+    case allowDirect
+    case requireVaultUnlock
+    case requireLocalAuth
+}
+
+enum LegacyMigrationDecision: Equatable {
+    case allow(noLockscreenNote: Bool)
+    case reject(String)
+}
+
+enum LegacyRecoveryGate {
+    static let authLocal = "local_auth"
+    static let authNone = ""
+
+    static func evaluateAccess(isUnlocked: Bool, hasPassword: Bool, canFingerprint: Bool) -> LegacyRecoveryAccess {
+        if isUnlocked { return .allowDirect }
+        if hasPassword || canFingerprint { return .requireVaultUnlock }
+        return .requireLocalAuth
+    }
+
+    static func resolveDecision(
+        isUnlocked: Bool,
+        hasPassword: Bool,
+        canFingerprint: Bool,
+        authVia: String
+    ) -> LegacyMigrationDecision {
+        if isUnlocked {
+            return .allow(noLockscreenNote: false)
+        }
+        if hasPassword || canFingerprint {
+            return .reject("请先用解锁密码或生物识别解锁保险库，解锁后再从横幅查看或清理旧恢复码")
+        }
+        switch authVia {
+        case authLocal:
+            return .allow(noLockscreenNote: false)
+        case authNone:
+            return .allow(noLockscreenNote: true)
+        default:
+            return .reject("本机认证未通过，无法查看旧恢复码")
+        }
+    }
+}
+
 /// 保险库：vault.eu1（argon2id + AES-256-GCM）+ Keychain Face ID 封存 + 解锁密码包裹。
 /// 文件形状与安卓 VaultRepository 一致，备份文件理论上跨平台通用。
 final class VaultRepository {
     private let dir: URL
+    private let publicDocsDir: URL
     private let file: URL
     private let wrap = KeychainWrap()
     private let passwordWrapFile: URL
@@ -14,26 +69,89 @@ final class VaultRepository {
     private var key: Data?
     private var cache: VaultPlaintext?
 
-    init() {
+    convenience init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("easy-unlocker", isDirectory: true)
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        self.init(baseDir: dir, publicDocsDir: docs)
+    }
+
+    init(baseDir: URL, publicDocsDir: URL) {
+        var dir = baseDir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
         self.dir = dir
+        self.publicDocsDir = publicDocsDir
         file = dir.appendingPathComponent("vault.eu1")
         passwordWrapFile = dir.appendingPathComponent("password.wrap")
         recoveryInternal = dir.appendingPathComponent("recovery.txt")
     }
 
-    /// Documents 下的恢复码文件，用户在「文件」App 里能看到。
+    /// 旧版外部 Documents 下的明文恢复码文件；不再写入，仅用于两阶段迁移检测与用户确认后删除。
     private func publicRecoveryFile() -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return docs.appendingPathComponent("easy-unlocker-recovery.txt")
+        publicDocsDir.appendingPathComponent("easy-unlocker-recovery.txt")
     }
 
-    func recoveryFilePath() -> String { "Documents/\(publicRecoveryFile().lastPathComponent)" }
     func exists() -> Bool { FileManager.default.fileExists(atPath: file.path) }
     func canFingerprint() -> Bool { wrap.hasWrap() }
     func isUnlocked() -> Bool { key != nil }
+
+    /// 仅检测旧版本遗留的外部 Documents 与内部明文恢复码文件，绝不在启动时自动删除。
+    func inspectLegacyRecoveryFiles() -> LegacyRecoveryStatus {
+        let fm = FileManager.default
+        var found: [String] = []
+        var seen = Set<String>()
+        for url in [publicRecoveryFile(), recoveryInternal] {
+            let path = url.standardizedFileURL.path
+            guard seen.insert(path).inserted, fm.fileExists(atPath: path) else { continue }
+            found.append(path)
+        }
+        return LegacyRecoveryStatus(paths: found)
+    }
+
+    /// 仅在用户解锁或本机认证后打开迁移面板时读取旧明文恢复码，供查看/复制/导出。
+    func readLegacyRecoveryCode() -> String? {
+        for path in inspectLegacyRecoveryFiles().paths {
+            let url = URL(fileURLWithPath: path)
+            if let text = try? String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+
+    /// 用户显式确认已留存恢复码后，原地写零覆写并删除旧版明文恢复码文件。
+    func deleteLegacyRecoveryFiles() -> LegacyRecoveryCleanupResult {
+        var removedAny = false
+        var failedPaths: [String] = []
+        let fm = FileManager.default
+        for path in inspectLegacyRecoveryFiles().paths {
+            let url = URL(fileURLWithPath: path)
+            if let attrs = try? fm.attributesOfItem(atPath: path),
+               let size = (attrs[.size] as? NSNumber)?.intValue,
+               let handle = try? FileHandle(forWritingTo: url) {
+                let wipeLen = min(max(size, 64), 1024 * 1024)
+                try? handle.seek(toOffset: 0)
+                try? handle.write(contentsOf: Data(count: wipeLen))
+                try? handle.synchronize()
+                try? handle.close()
+            }
+            do {
+                try fm.removeItem(at: url)
+                removedAny = true
+            } catch {
+                if fm.fileExists(atPath: path) {
+                    failedPaths.append(path)
+                } else {
+                    removedAny = true
+                }
+            }
+        }
+        return LegacyRecoveryCleanupResult(removedAny: removedAny, failedPaths: failedPaths)
+    }
 
     func lock() {
         if let count = key?.count {
@@ -53,7 +171,6 @@ final class VaultRepository {
         try persist(derived: derived, salt: salt, ops: 3, memKiB: 64 * 1024, vault: fresh)
         key = derived
         cache = fresh
-        saveRecovery(recoveryCode)
         clearPassword()
         wrap.wrap(derived)
     }
@@ -61,7 +178,6 @@ final class VaultRepository {
     func unlock(recoveryCode: String) throws {
         let derived = try unlockFromRecovery(recoveryCode)
         try openWithDerived(derived)
-        saveRecovery(recoveryCode)
         wrap.wrap(key!)
     }
 
@@ -71,10 +187,7 @@ final class VaultRepository {
             try openWithDerived(derived)
             return
         }
-        guard let stored = readStoredRecovery() else {
-            throw EuError.badInput("还没有 Face ID 封存，请用恢复码解锁一次")
-        }
-        try unlock(recoveryCode: stored)
+        throw EuError.badInput("还没有生物识别封存，请用恢复码或解锁密码解锁一次")
     }
 
     // MARK: - 解锁密码（批准兜底认证）
@@ -151,23 +264,6 @@ final class VaultRepository {
             tag: ct.suffix(16)
         )
         return try AES.GCM.open(box, using: SymmetricKey(data: derived), authenticating: passwordAAD)
-    }
-
-    // MARK: - 恢复码文件
-
-    private func saveRecovery(_ code: String) {
-        try? code.write(to: recoveryInternal, atomically: true, encoding: .utf8)
-        try? (code + "\n").write(to: publicRecoveryFile(), atomically: true, encoding: .utf8)
-    }
-
-    private func readStoredRecovery() -> String? {
-        for f in [recoveryInternal, publicRecoveryFile()] {
-            if let text = try? String(contentsOf: f, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-               !text.isEmpty {
-                return text
-            }
-        }
-        return nil
     }
 
     // MARK: - 条目 CRUD

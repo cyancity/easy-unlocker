@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import io.github.cyancity.easyunlocker.UiState
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
 import io.github.cyancity.easyunlocker.crypto.SshCert
+import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BundleRowState
 import io.github.cyancity.easyunlocker.data.BundleWire
 import io.github.cyancity.easyunlocker.data.Delivery
@@ -175,7 +176,7 @@ fun PendingPane(
                             signRequest -> SignBody(state, req, now, onPick, onAddNew)
                             else -> Column {
                                 PendingBody(state, req, now, onPick, onAddNew, onSelectField, onRemember)
-                                val singleLeases = BundleWire.leaseOptionsFor(req.lease_ttl)
+                                val singleLeases = ApprovalPolicy.leaseOptionsFor(req)
                                 if (singleLeases.isNotEmpty()) {
                                     LeaseSelectorBlock(
                                         choices = singleLeases,
@@ -190,19 +191,22 @@ fun PendingPane(
             }
         }
         if (!state.loading && req != null && bundleRequest) {
+            val batchAllowed = ApprovalPolicy.isBatchAllowed(req)
             val checkedRows = req.bundleRows.filter { it.checked }
-            val ready = checkedRows.isNotEmpty() && checkedRows.all { row ->
+            val ready = batchAllowed && checkedRows.isNotEmpty() && checkedRows.all { row ->
                 val item = state.items.firstOrNull { it.id == row.selectedItemId }
                 item != null && if (row.selectedField == VaultField.NOTE) item.note.isNotBlank() else item.secret.isNotBlank()
             }
             val leaseSuffix = if (req.selectedLeaseTtl > 0) "，${BundleWire.formatLeaseDuration(req.selectedLeaseTtl)}内免批" else ""
             ActionsColumn {
                 PrimaryButton(
-                    "放行 ${checkedRows.size} 项$leaseSuffix",
+                    if (batchAllowed) "放行 ${checkedRows.size} 项$leaseSuffix" else "落盘请求禁止批量放行",
                     enabled = ready,
                     onClick = { onApprove(req.request_id) },
                 )
-                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                if (batchAllowed) {
+                    PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                }
                 DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
@@ -238,13 +242,24 @@ fun PendingPane(
             }
             val ready = chosen != null &&
                 if (field == VaultField.NOTE) chosen.note.isNotBlank() else chosen.secret.isNotBlank()
+            val diskWrite = ApprovalPolicy.isDiskWrite(req)
             ActionsColumn {
                 PrimaryButton(
-                    if (req.delivery == Delivery.EPHEMERAL) "放出（不落盘）" else "确认写入磁盘",
+                    if (diskWrite) "指纹确认写入磁盘" else "放出（不落盘）",
                     enabled = ready,
                     onClick = { onApprove(req.request_id) },
                 )
-                PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                if (!diskWrite) {
+                    PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                } else if (state.hasPassword) {
+                    Text(
+                        "落盘请求每次都必须走指纹确认，不能使用密码或租约绕过",
+                        color = Tokens.muted,
+                        fontSize = 11.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    )
+                }
                 DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
@@ -467,8 +482,10 @@ private fun PendingBody(
         if (req.purpose.isNotBlank()) {
             Text(req.purpose, color = Tokens.fg, fontSize = 17.sp, lineHeight = 25.sp, modifier = Modifier.padding(top = 22.dp))
         }
-        if (req.target.isNotBlank()) {
-            Text("写入 ${req.target}", color = Tokens.muted, fontFamily = FontFamily.Monospace, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+        if (ApprovalPolicy.isDiskWrite(req)) {
+            DiskWriteWarningCard(req.target)
+        } else if (req.target.isNotBlank()) {
+            Text("目标 ${req.target}", color = Tokens.muted, fontFamily = FontFamily.Monospace, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
         }
         CommandSection(req.commandLine)
         Spacer(Modifier.height(28.dp))
@@ -538,7 +555,9 @@ private fun PendingBody(
             }
             SecretPreview(if (field == VaultField.NOTE) chosen.note else chosen.secret)
         }
-        DeliveryNotice(req.delivery, req.target)
+        if (!ApprovalPolicy.isDiskWrite(req)) {
+            DeliveryNotice(req.delivery, req.target)
+        }
         if (state.items.isEmpty()) {
             Text("库里还没有条目，点上面的「新建」就地加一条。", color = Tokens.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 16.dp))
         }
@@ -930,8 +949,47 @@ private fun SecretPreview(value: String) {
 }
 
 @Composable
+private fun DiskWriteWarningCard(target: String) {
+    val shape = RoundedCornerShape(14.dp)
+    val where = ApprovalPolicy.diskTargetLabel(target)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 14.dp)
+            .clip(shape)
+            .background(Tokens.warnQuiet)
+            .border(1.5.dp, Tokens.warn, shape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(UnlockerIcons.Warn, contentDescription = null, tint = Tokens.warnText, modifier = Modifier.size(16.dp))
+            Text("会写到磁盘", color = Tokens.warnText, fontSize = 14.sp, fontWeight = W650)
+        }
+        Text(
+            "目标路径：$where",
+            color = Tokens.fg,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            lineHeight = 19.sp,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+        Text(
+            "每次落盘都必须指纹确认，不支持租约免认证或批量批准。",
+            color = Tokens.warnText,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+    }
+}
+
+@Composable
 private fun DeliveryNotice(delivery: String, target: String) {
-    val toFile = delivery != Delivery.EPHEMERAL
+    val toFile = delivery.trim().lowercase() != Delivery.EPHEMERAL
     val shape = RoundedCornerShape(12.dp)
     val bg = if (toFile) Tokens.warnQuiet else Tokens.accentQuiet
     val fg = if (toFile) Tokens.warnText else Tokens.accentText
@@ -941,13 +999,14 @@ private fun DeliveryNotice(delivery: String, target: String) {
             .padding(top = 12.dp)
             .clip(shape)
             .background(bg)
+            .then(if (toFile) Modifier.border(1.dp, Tokens.warn, shape) else Modifier)
             .padding(horizontal = 14.dp, vertical = 12.dp),
     ) {
-        Text(if (toFile) "会落盘" else "不落盘，用完即焚", color = fg, fontSize = 12.sp, fontWeight = W650)
+        Text(if (toFile) "会写到磁盘" else "不落盘，用完即焚", color = fg, fontSize = 12.sp, fontWeight = W650)
         Text(
             if (toFile) {
-                val where = target.ifBlank { "请求方给的路径" }
-                "$where 会被写入文件，内容留在那台机器上，直到你手动删掉。"
+                val where = ApprovalPolicy.diskTargetLabel(target)
+                "$where 会被写入文件并留在那台机器上，直到手动删除；每次落盘都需指纹确认，不计入免认证租约。"
             } else {
                 "值只交给请求方进程（环境变量 / 匿名 fd），不写文件；进程退出即消失。"
             },

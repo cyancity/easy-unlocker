@@ -1,0 +1,71 @@
+name: iOS CI
+
+on:
+  pull_request:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Unit Test (iOS Simulator)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Inspect Xcode environment
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available iPhone
+
+      - name: Build Debug & Release for iOS Simulator
+        run: |
+          xcodebuild -project ios/EasyUnlocker.xcodeproj \
+            -scheme EasyUnlocker \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          xcodebuild -project ios/EasyUnlocker.xcodeproj \
+            -scheme EasyUnlocker \
+            -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Run EasyUnlockerTests unit tests (when target exists)
+        run: |
+          if ! grep -q "EasyUnlockerTests" ios/EasyUnlocker.xcodeproj/project.pbxproj; then
+            echo "EasyUnlockerTests target not present on this branch; skipping unit test step."
+            exit 0
+          fi
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devs in sorted(data.get("devices", {}).items(), reverse=True):
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Using iPhone Simulator UDID: $SIM_ID"
+          xcodebuild test \
+            -project ios/EasyUnlocker.xcodeproj \
+            -scheme EasyUnlocker \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -only-testing:EasyUnlockerTests \
+            CODE_SIGNING_ALLOWED=NO

@@ -7,12 +7,42 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            if !state.vaultExists {
-                SetupView()
-            } else if !state.unlocked {
-                UnlockView()
-            } else {
-                MainTabView()
+            VStack(spacing: 0) {
+                if state.vaultExists && (!state.legacyRecoveryFiles.isEmpty || !state.legacyRecoveryDeleteFailedPaths.isEmpty) {
+                    let failed = !state.legacyRecoveryDeleteFailedPaths.isEmpty
+                    let shownPaths = failed ? state.legacyRecoveryDeleteFailedPaths : state.legacyRecoveryFiles
+                    VStack(alignment: .leading, spacing: 8) {
+                        Notice(
+                            tone: .warn,
+                            title: failed ? "旧明文恢复码删除失败，请手动删除" : "检测到旧版明文恢复码文件",
+                            bodyText: failed
+                                ? "以下明文文件未能自动删除，请手动删除：\n\(shownPaths.joined(separator: "\n"))"
+                                : "已停用自动读取旧明文文件，且不会在未确认前自动删除。请先查看、复制或导出备份后再手动删除（如曾开启 iCloud 备份请一并清理）：\n\(shownPaths.joined(separator: "\n"))"
+                        )
+                        Button(failed ? "查看并重试删除" : "查看 / 导出并清理") {
+                            state.openLegacyRecoveryMigration()
+                        }
+                        .buttonStyle(TintedButtonStyle(size: 13, minHeight: 36))
+                        .padding(.horizontal, 16)
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                    .background(Tokens.surface)
+                }
+                if !state.vaultExists {
+                    SetupView()
+                } else if !state.unlocked {
+                    UnlockView()
+                } else {
+                    MainTabView()
+                }
+            }
+            .sheet(isPresented: $state.legacyRecoverySheetPresented, onDismiss: {
+                state.closeLegacyRecoveryMigration()
+            }) {
+                LegacyRecoveryMigrationSheet()
+                    .onAppear { state.holdVaultForSheet() }
+                    .onDisappear { state.releaseVaultForSheet() }
             }
 
             // toast（.toast：深色胶囊，底部浮层）

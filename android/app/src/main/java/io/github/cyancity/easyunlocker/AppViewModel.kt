@@ -8,6 +8,8 @@ import io.github.cyancity.easyunlocker.crypto.BoxPayload
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
 import io.github.cyancity.easyunlocker.crypto.SshCert
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
+import io.github.cyancity.easyunlocker.data.ApprovalPolicy
+import io.github.cyancity.easyunlocker.data.ApprovalValidation
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.BundleApprovedItem
@@ -20,11 +22,13 @@ import io.github.cyancity.easyunlocker.data.ImportMergeResult
 import io.github.cyancity.easyunlocker.data.ImportOption
 import io.github.cyancity.easyunlocker.data.ItemListWire
 import io.github.cyancity.easyunlocker.data.JoinRequest
+import io.github.cyancity.easyunlocker.data.LegacyMigrationDecision
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.Pairing
 import io.github.cyancity.easyunlocker.data.PairingStore
 import io.github.cyancity.easyunlocker.data.PendingRequest
 import io.github.cyancity.easyunlocker.data.PendingSelection
+import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
@@ -68,7 +72,11 @@ data class UiState(
     val activePairingId: String = "",
     val canFingerprint: Boolean = false,
     val hasPassword: Boolean = false,
-    val recoveryPath: String = "",
+    val legacyRecoveryFiles: List<String> = emptyList(),
+    val legacyRecoveryDeleteFailedPaths: List<String> = emptyList(),
+    val legacyRecoverySheetOpen: Boolean = false,
+    val legacyRecoveryCodeRevealed: String = "",
+    val legacyRecoveryNoLockscreenNote: Boolean = false,
     val incoming: Boolean = false,
     val fromNotification: Boolean = false,
     val loading: Boolean = false,
@@ -233,6 +241,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun initial(): UiState {
+        val legacy = repo.inspectLegacyRecoveryFiles()
         val screen = when {
             !repo.exists() -> Screen.Setup
             else -> Screen.Unlock
@@ -244,7 +253,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             activePairingId = prefs.activePairingId,
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
-            recoveryPath = repo.recoveryFilePath(),
+            legacyRecoveryFiles = legacy.displayPaths,
             haptics = prefs.haptics,
             sound = prefs.sound,
             lastExportAt = prefs.lastExportAt,
@@ -252,6 +261,71 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             history = historyStore.load(),
             lastImportAt = prefs.lastImportAt,
         )
+    }
+
+    fun openLegacyRecoveryMigration(authVia: String) {
+        val decision = RecoveryStorage.resolveLegacyMigrationDecision(
+            isUnlocked = repo.isUnlocked(),
+            hasPassword = repo.hasPassword(),
+            canFingerprint = repo.canFingerprint(),
+            authVia = authVia,
+        )
+        val noLockscreenNote = when (decision) {
+            is LegacyMigrationDecision.Reject -> {
+                _state.value = _state.value.copy(toast = decision.reason)
+                return
+            }
+            is LegacyMigrationDecision.Allow -> decision.noLockscreenNote
+        }
+        val legacy = repo.inspectLegacyRecoveryFiles()
+        if (!legacy.hasLegacyFiles) {
+            _state.value = _state.value.copy(
+                legacyRecoveryFiles = emptyList(),
+                legacyRecoveryDeleteFailedPaths = emptyList(),
+                legacyRecoverySheetOpen = false,
+                legacyRecoveryCodeRevealed = "",
+                legacyRecoveryNoLockscreenNote = false,
+                toast = "未发现旧版明文恢复码文件",
+            )
+            return
+        }
+        val code = repo.readLegacyRecoveryForMigration().orEmpty()
+        _state.value = _state.value.copy(
+            legacyRecoveryFiles = legacy.displayPaths,
+            legacyRecoveryCodeRevealed = code,
+            legacyRecoveryNoLockscreenNote = noLockscreenNote,
+            legacyRecoverySheetOpen = true,
+        )
+    }
+
+    fun closeLegacyRecoveryMigration() {
+        _state.value = _state.value.copy(
+            legacyRecoverySheetOpen = false,
+            legacyRecoveryCodeRevealed = "",
+            legacyRecoveryNoLockscreenNote = false,
+        )
+    }
+
+    fun confirmDeleteLegacyRecoveryFiles() {
+        val result = repo.deleteLegacyRecoveryFiles()
+        val remaining = repo.inspectLegacyRecoveryFiles()
+        val failed = (result.failedPaths + remaining.displayPaths).distinct()
+        if (failed.isEmpty()) {
+            _state.value = _state.value.copy(
+                legacyRecoveryFiles = emptyList(),
+                legacyRecoveryDeleteFailedPaths = emptyList(),
+                legacyRecoverySheetOpen = false,
+                legacyRecoveryCodeRevealed = "",
+                legacyRecoveryNoLockscreenNote = false,
+                toast = "旧版明文恢复码文件已清零删除",
+            )
+        } else {
+            _state.value = _state.value.copy(
+                legacyRecoveryFiles = remaining.displayPaths,
+                legacyRecoveryDeleteFailedPaths = failed,
+                toast = "部分旧恢复码文件删除失败，请按提示路径手动删除",
+            )
+        }
     }
 
     /**
@@ -291,7 +365,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message = if (_state.value.pending.isNotEmpty() || _state.value.fromNotification) "有请求待批准" else "",
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
-            recoveryPath = repo.recoveryFilePath(),
+            legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().displayPaths,
+            legacyRecoverySheetOpen = false,
+            legacyRecoveryCodeRevealed = "",
+            legacyRecoveryNoLockscreenNote = false,
+            recoveryPreview = if (!repo.exists()) _state.value.recoveryPreview.ifBlank { VaultCrypto.newRecoveryCode() } else "",
         )
     }
 
@@ -342,10 +420,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun approveRequestWithPassword(expectedRequestId: String, password: String) {
+        when (
+            val check = ApprovalPolicy.validateApproval(
+                _state.value.pending,
+                _state.value.selectedPending?.request_id,
+                expectedRequestId,
+                ApprovalPolicy.VIA_PASSWORD,
+            )
+        ) {
+            is ApprovalValidation.TargetChanged -> {
+                _state.value = _state.value.copy(toast = check.reason)
+                return
+            }
+            is ApprovalValidation.Rejected -> {
+                _state.value = _state.value.copy(toast = check.reason)
+                return
+            }
+            is ApprovalValidation.Allowed -> {}
+        }
         bg {
             val ok = repo.verifyPassword(password)
             main.post {
-                if (ok) approveRequest(expectedRequestId, via = "password") else _state.value = _state.value.copy(toast = "密码不对")
+                if (ok) approveRequest(expectedRequestId, via = ApprovalPolicy.VIA_PASSWORD) else _state.value = _state.value.copy(toast = "密码不对")
             }
         }
     }
@@ -376,7 +472,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             fromNotification = false,
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
-            recoveryPath = repo.recoveryFilePath(),
+            legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().displayPaths,
+            recoveryPreview = "",
         )
         if (screen == Screen.Pending) silentRefresh(forceOpen = true, showLoading = _state.value.pending.isEmpty())
         else if (_state.value.pending.isEmpty() && _state.value.activePairing != null) {
@@ -1101,8 +1198,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     emptyList()
                 }
-                val maxLease = BundleWire.clampLeaseTtl(req.lease_ttl)
-                val leaseChoice = (kept?.selectedLeaseTtl ?: maxLease).coerceIn(0, maxLease)
+                val maxLease = ApprovalPolicy.effectiveMaxLeaseTtl(req)
+                val leaseChoice = ApprovalPolicy.resolveApprovedLeaseTtl(req, kept?.selectedLeaseTtl ?: maxLease)
                 req.copy(
                     lease_ttl = maxLease,
                     selectedItemId = itemId,
@@ -1254,8 +1351,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectLeaseTtl(requestId: String, ttl: Int) {
         updatePending(requestId) { req ->
-            val maxLease = BundleWire.clampLeaseTtl(req.lease_ttl)
-            req.copy(selectedLeaseTtl = ttl.coerceIn(0, maxLease))
+            req.copy(selectedLeaseTtl = ApprovalPolicy.resolveApprovedLeaseTtl(req, ttl))
         }
     }
 
@@ -1461,32 +1557,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         dropStaleNotifications()
     }
 
-    /** via 只用于本地批准记录展示（biometric / password）。 */
-    fun approveSelected(via: String = "biometric") {
+    /** via 只用于本地批准记录展示与落盘门禁校验；禁止默认值伪装成生物识别。 */
+    fun approveSelected(via: String) {
         val id = _state.value.selectedPending?.request_id ?: return
         approveRequest(id, via)
     }
 
-    /** 按显式 request_id 放行：若操作期间屏幕上的请求已变化，重置勾选并拒绝放行，要求重新确认。 */
-    fun approveRequest(expectedRequestId: String, via: String = "biometric") {
-        val pending = PendingSelection.verifyApprovalTarget(
-            _state.value.pending,
-            _state.value.selectedPending?.request_id,
-            expectedRequestId,
-        )
-        if (pending == null) {
-            val cur = _state.value.selectedPending
-            val reset = cur?.let { PendingSelection.resetBundleChecks(it) }
-            _state.value = _state.value.copy(
-                selectedPending = reset,
-                pending = if (reset != null) {
-                    _state.value.pending.map { if (it.request_id == reset.request_id) reset else it }
-                } else {
-                    _state.value.pending
-                },
-                toast = "待批准请求已变化，已重置勾选，请重新核对后再批准",
+    /** 按显式 request_id 与真实认证方式放行：若操作期间屏幕上的请求已变化，重置勾选并拒绝放行。 */
+    fun approveRequest(expectedRequestId: String, via: String) {
+        val pending = when (
+            val validation = ApprovalPolicy.validateApproval(
+                _state.value.pending,
+                _state.value.selectedPending?.request_id,
+                expectedRequestId,
+                via,
             )
-            return
+        ) {
+            is ApprovalValidation.TargetChanged -> {
+                val cur = _state.value.selectedPending
+                val reset = cur?.let { PendingSelection.resetBundleChecks(it) }
+                _state.value = _state.value.copy(
+                    selectedPending = reset,
+                    pending = if (reset != null) {
+                        _state.value.pending.map { if (it.request_id == reset.request_id) reset else it }
+                    } else {
+                        _state.value.pending
+                    },
+                    toast = validation.reason,
+                )
+                return
+            }
+            is ApprovalValidation.Rejected -> {
+                _state.value = _state.value.copy(toast = validation.reason)
+                return
+            }
+            is ApprovalValidation.Allowed -> validation.request
         }
         if (ReservedItem.isListRequest(pending.item)) {
             approveListRequest(pending, via)
@@ -1529,8 +1634,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 require(pending.seal_public_key.isNotBlank()) {
                     "这次请求没有传输公钥。用当前仓库重新编译的 ask 再发一次。"
                 }
-                val maxLease = BundleWire.clampLeaseTtl(pending.lease_ttl)
-                val approvedLease = pending.selectedLeaseTtl.coerceIn(0, maxLease)
+                val maxLease = ApprovalPolicy.effectiveMaxLeaseTtl(pending)
+                val approvedLease = ApprovalPolicy.resolveApprovedLeaseTtl(pending, pending.selectedLeaseTtl)
                 val payloadBytes = if (maxLease > 0) {
                     BundleWire.encode(
                         listOf(
@@ -1591,6 +1696,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 与 CLI 的 `easyGet list --refresh` 配对，见 `cli/items.go` 与 `data/ItemList.kt`。
      */
     private fun approveBundleRequest(pending: PendingRequest, via: String) {
+        if (!ApprovalPolicy.isBatchAllowed(pending)) {
+            _state.value = _state.value.copy(toast = "包含落盘标记的请求不允许批量批准，请拒绝或改用单条指纹确认")
+            return
+        }
         if (!repo.isUnlocked()) {
             _state.value = _state.value.copy(toast = "库已锁上，请先解锁再批准")
             return
@@ -1618,8 +1727,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             approvedEntries.add(BundleApprovedItem(env = row.env, item = item.name, field = row.selectedField, value = v))
         }
-        val maxLease = BundleWire.clampLeaseTtl(pending.lease_ttl)
-        val approvedLease = pending.selectedLeaseTtl.coerceIn(0, maxLease)
+        val approvedLease = ApprovalPolicy.resolveApprovedLeaseTtl(pending, pending.selectedLeaseTtl)
         holdVault()
         bg {
             try {

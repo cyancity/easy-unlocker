@@ -13,6 +13,7 @@ import uuid
 ROOT = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.join(ROOT, "EasyUnlocker")
 TEST_DIR = os.path.join(ROOT, "EasyUnlockerUITests")
+UNIT_TEST_DIR = os.path.join(ROOT, "EasyUnlockerTests")
 
 NS = "F00DC0DE"
 def uid(name: str) -> str:
@@ -44,6 +45,12 @@ if os.path.isdir(TEST_DIR):
     for f in sorted(os.listdir(TEST_DIR)):
         if f.endswith(".swift") and not f.startswith("."):
             test_srcs.append(f)
+
+unit_test_srcs = []
+if os.path.isdir(UNIT_TEST_DIR):
+    for f in sorted(os.listdir(UNIT_TEST_DIR)):
+        if f.endswith(".swift") and not f.startswith("."):
+            unit_test_srcs.append(f)
 
 SRC_EXT = (".swift", ".c")
 def is_source(name): return name.endswith(SRC_EXT)
@@ -131,6 +138,7 @@ for cat in ASSET_CATALOGS:
 # product
 PRODUCT_REF = uid("product/app")
 TEST_PRODUCT_REF = uid("product/uitests")
+UNIT_TEST_PRODUCT_REF = uid("product/unittests")
 obj(PRODUCT_REF,
     f"{PRODUCT_REF} /* EasyUnlocker.app */ = {{isa = PBXFileReference; "
     "explicitFileType = wrapper.application; includeInIndex = 0; "
@@ -139,6 +147,11 @@ obj(TEST_PRODUCT_REF,
     f"{TEST_PRODUCT_REF} /* EasyUnlockerUITests.xctest */ = {{isa = PBXFileReference; "
     "explicitFileType = wrapper.cfbundle; includeInIndex = 0; "
     "path = EasyUnlockerUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };")
+if unit_test_srcs:
+    obj(UNIT_TEST_PRODUCT_REF,
+        f"{UNIT_TEST_PRODUCT_REF} /* EasyUnlockerTests.xctest */ = {{isa = PBXFileReference; "
+        "explicitFileType = wrapper.cfbundle; includeInIndex = 0; "
+        "path = EasyUnlockerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };")
 
 # test group + file refs
 TEST_GROUP = uid("group/uitests")
@@ -155,17 +168,34 @@ for f in test_srcs:
         f"{build_file_id('uitest/' + f)} /* {f} in Sources */ = "
         f"{{isa = PBXBuildFile; fileRef = {file_ref_id('uitest/' + f)} /* {f} */; }};")
 
+UNIT_TEST_GROUP = uid("group/unittests")
+if unit_test_srcs:
+    unit_kids = "".join(f"\n\t\t\t\t{file_ref_id('unittest/' + f)} /* {f} */,"
+                        for f in unit_test_srcs)
+    obj(UNIT_TEST_GROUP,
+        f"{UNIT_TEST_GROUP} /* EasyUnlockerTests */ = {{isa = PBXGroup; children = ({unit_kids}\n"
+        f"\t\t\t);\n\t\t\tpath = EasyUnlockerTests;\n\t\t\tsourceTree = \"<group>\";\n\t\t}};")
+    for f in unit_test_srcs:
+        obj(file_ref_id("unittest/" + f),
+            f"{file_ref_id('unittest/' + f)} /* {f} */ = {{isa = PBXFileReference; "
+            f"lastKnownFileType = sourcecode.swift; path = {f}; sourceTree = \"<group>\"; }};")
+        obj(build_file_id("unittest/" + f),
+            f"{build_file_id('unittest/' + f)} /* {f} in Sources */ = "
+            f"{{isa = PBXBuildFile; fileRef = {file_ref_id('unittest/' + f)} /* {f} */; }};")
+
 # groups: main / products / app
 MAIN_GROUP = uid("group/main")
 PRODUCTS_GROUP = uid("group/products")
+unit_prod_entry = f"\n\t\t\t\t{UNIT_TEST_PRODUCT_REF} /* EasyUnlockerTests.xctest */," if unit_test_srcs else ""
+unit_group_entry = f"\n\t\t\t\t{UNIT_TEST_GROUP} /* EasyUnlockerTests */," if unit_test_srcs else ""
 obj(PRODUCTS_GROUP,
     f"{PRODUCTS_GROUP} /* Products */ = {{isa = PBXGroup; children = (\n"
     f"\t\t\t\t{PRODUCT_REF} /* EasyUnlocker.app */,\n"
-    f"\t\t\t\t{TEST_PRODUCT_REF} /* EasyUnlockerUITests.xctest */,\n\t\t\t);\n"
+    f"\t\t\t\t{TEST_PRODUCT_REF} /* EasyUnlockerUITests.xctest */,{unit_prod_entry}\n\t\t\t);\n"
     f"\t\t\tname = Products;\n\t\t\tsourceTree = \"<group>\";\n\t\t}};")
 obj(MAIN_GROUP,
     f"{MAIN_GROUP} = {{isa = PBXGroup; children = (\n"
-    f"\t\t\t\t{group_id('')} /* EasyUnlocker */,\n"
+    f"\t\t\t\t{group_id('')} /* EasyUnlocker */,{unit_group_entry}\n"
     f"\t\t\t\t{TEST_GROUP} /* EasyUnlockerUITests */,\n"
     f"\t\t\t\t{PRODUCTS_GROUP} /* Products */,\n\t\t\t);\n"
     f"\t\t\tsourceTree = \"<group>\";\n\t\t}};")
@@ -210,6 +240,26 @@ obj(TEST_FW_PHASE,
     f"{TEST_FW_PHASE} /* Frameworks */ = {{isa = PBXFrameworksBuildPhase; "
     "buildActionMask = 2147483647; files = (\n\t\t\t);\n"
     "\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t};")
+
+UNIT_SOURCES_PHASE = uid("phase/unittest-sources")
+UNIT_RES_PHASE = uid("phase/unittest-resources")
+UNIT_FW_PHASE = uid("phase/unittest-frameworks")
+if unit_test_srcs:
+    unit_src_list = "".join(
+        f"\n\t\t\t\t{build_file_id('unittest/' + p)} /* {p} in Sources */,"
+        for p in unit_test_srcs)
+    obj(UNIT_SOURCES_PHASE,
+        f"{UNIT_SOURCES_PHASE} /* Sources */ = {{isa = PBXSourcesBuildPhase; "
+        f"buildActionMask = 2147483647; files = ({unit_src_list}\n\t\t\t);\n"
+        f"\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t}};")
+    obj(UNIT_RES_PHASE,
+        f"{UNIT_RES_PHASE} /* Resources */ = {{isa = PBXResourcesBuildPhase; "
+        "buildActionMask = 2147483647; files = (\n\t\t\t);\n"
+        "\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t};")
+    obj(UNIT_FW_PHASE,
+        f"{UNIT_FW_PHASE} /* Frameworks */ = {{isa = PBXFrameworksBuildPhase; "
+        "buildActionMask = 2147483647; files = (\n\t\t\t);\n"
+        "\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t};")
 
 # configurations
 def cfg(name, target: bool):
@@ -336,16 +386,45 @@ def test_cfg(name):
         f"\t\t\t}};\n\t\t\tname = {name};\n\t\t}};")
     return cid
 
+def unit_test_cfg(name):
+    cid = uid("cfg/unittest/" + name)
+    obj(cid,
+        f"{cid} /* {name} */ = {{isa = XCBuildConfiguration; buildSettings = {{\n"
+        f"\t\t\t\tBUNDLE_LOADER = \"$(TEST_HOST)\";\n"
+        f"\t\t\t\tCODE_SIGN_STYLE = Automatic;\n"
+        f"\t\t\t\tCURRENT_PROJECT_VERSION = 1;\n"
+        f"\t\t\t\tDEVELOPMENT_TEAM = \"\";\n"
+        f"\t\t\t\tGENERATE_INFOPLIST_FILE = YES;\n"
+        f"\t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = 17.0;\n"
+        f"\t\t\t\tLD_RUNPATH_SEARCH_PATHS = (\n"
+        f"\t\t\t\t\t\"$(inherited)\",\n"
+        f"\t\t\t\t\t\"@executable_path/Frameworks\",\n"
+        f"\t\t\t\t\t\"@loader_path/Frameworks\",\n"
+        f"\t\t\t\t);\n"
+        f"\t\t\t\tMARKETING_VERSION = 1.0;\n"
+        f"\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = io.github.cyancity.easyunlocker.Tests;\n"
+        f"\t\t\t\tPRODUCT_NAME = \"$(TARGET_NAME)\";\n"
+        f"\t\t\t\tSWIFT_EMIT_LOC_STRINGS = NO;\n"
+        f"\t\t\t\tSWIFT_VERSION = 5.0;\n"
+        f"\t\t\t\tTARGETED_DEVICE_FAMILY = 1;\n"
+        f"\t\t\t\tTEST_HOST = \"$(BUILT_PRODUCTS_DIR)/EasyUnlocker.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/EasyUnlocker\";\n"
+        f"\t\t\t}};\n\t\t\tname = {name};\n\t\t}};")
+    return cid
+
 PROJ_CFG_LIST = uid("cfglist/project")
 TGT_CFG_LIST = uid("cfglist/target")
 TEST_CFG_LIST = uid("cfglist/uitest")
+UNIT_TEST_CFG_LIST = uid("cfglist/unittest")
 TARGET_ID = uid("target/app")
 TEST_TARGET_ID = uid("target/uitests")
+UNIT_TEST_TARGET_ID = uid("target/unittests")
 PROJECT_ID = uid("project")
 
 dbg_p, rel_p = cfg("Debug", False), cfg("Release", False)
 dbg_t, rel_t = cfg("Debug", True), cfg("Release", True)
 dbg_u, rel_u = test_cfg("Debug"), test_cfg("Release")
+if unit_test_srcs:
+    dbg_ut, rel_ut = unit_test_cfg("Debug"), unit_test_cfg("Release")
 
 obj(PROJ_CFG_LIST,
     f"{PROJ_CFG_LIST} /* Build configuration list for PBXProject \"EasyUnlocker\" */ = {{\n"
@@ -365,6 +444,13 @@ obj(TEST_CFG_LIST,
     f"\t\t\t\t{dbg_u} /* Debug */,\n\t\t\t\t{rel_u} /* Release */,\n\t\t\t);\n"
     f"\t\t\tdefaultConfigurationIsVisible = 0;\n"
     f"\t\t\tdefaultConfigurationName = Release;\n\t\t}};")
+if unit_test_srcs:
+    obj(UNIT_TEST_CFG_LIST,
+        f"{UNIT_TEST_CFG_LIST} /* Build configuration list for PBXNativeTarget \"EasyUnlockerTests\" */ = {{\n"
+        f"\t\t\tisa = XCConfigurationList;\n\t\t\tbuildConfigurations = (\n"
+        f"\t\t\t\t{dbg_ut} /* Debug */,\n\t\t\t\t{rel_ut} /* Release */,\n\t\t\t);\n"
+        f"\t\t\tdefaultConfigurationIsVisible = 0;\n"
+        f"\t\t\tdefaultConfigurationName = Release;\n\t\t}};")
 
 # test target depends on app target
 TEST_PROXY_ID = uid("proxy/uitest")
@@ -410,6 +496,42 @@ obj(TEST_TARGET_ID,
     f"\t\t\tproductReference = {TEST_PRODUCT_REF} /* EasyUnlockerUITests.xctest */;\n"
     f"\t\t\tproductType = \"com.apple.product-type.bundle.ui-testing\";\n\t\t}};")
 
+UNIT_PROXY_ID = uid("proxy/unittest")
+UNIT_DEP_ID = uid("dep/unittest")
+if unit_test_srcs:
+    obj(UNIT_PROXY_ID,
+        f"{UNIT_PROXY_ID} /* PBXContainerItemProxy */ = {{isa = PBXContainerItemProxy;\n"
+        f"\t\t\tcontainerPortal = {PROJECT_ID} /* Project object */;\n"
+        f"\t\t\tproxyType = 1;\n"
+        f"\t\t\tremoteGlobalIDString = {TARGET_ID};\n"
+        f"\t\t\tremoteInfo = EasyUnlocker;\n\t\t}};")
+    obj(UNIT_DEP_ID,
+        f"{UNIT_DEP_ID} /* PBXTargetDependency */ = {{isa = PBXTargetDependency;\n"
+        f"\t\t\ttarget = {TARGET_ID} /* EasyUnlocker */;\n"
+        f"\t\t\ttargetProxy = {UNIT_PROXY_ID} /* PBXContainerItemProxy */;\n\t\t}};")
+    obj(UNIT_TEST_TARGET_ID,
+        f"{UNIT_TEST_TARGET_ID} /* EasyUnlockerTests */ = {{isa = PBXNativeTarget;\n"
+        f"\t\t\tbuildConfigurationList = {UNIT_TEST_CFG_LIST} /* Build configuration list for PBXNativeTarget \"EasyUnlockerTests\" */;\n"
+        f"\t\t\tbuildPhases = (\n"
+        f"\t\t\t\t{UNIT_SOURCES_PHASE} /* Sources */,\n"
+        f"\t\t\t\t{UNIT_FW_PHASE} /* Frameworks */,\n"
+        f"\t\t\t\t{UNIT_RES_PHASE} /* Resources */,\n"
+        f"\t\t\t);\n"
+        f"\t\t\tbuildRules = (\n\t\t\t);\n"
+        f"\t\t\tdependencies = (\n\t\t\t\t{UNIT_DEP_ID} /* PBXTargetDependency */,\n\t\t\t);\n"
+        f"\t\t\tname = EasyUnlockerTests;\n"
+        f"\t\t\tproductName = EasyUnlockerTests;\n"
+        f"\t\t\tproductReference = {UNIT_TEST_PRODUCT_REF} /* EasyUnlockerTests.xctest */;\n"
+        f"\t\t\tproductType = \"com.apple.product-type.bundle.unit-test\";\n\t\t}};")
+
+unit_target_attr = (
+    f"\n\t\t\t\t\t{UNIT_TEST_TARGET_ID} = {{\n"
+    f"\t\t\t\t\t\tCreatedOnToolsVersion = 26.0;\n"
+    f"\t\t\t\t\t\tTestTargetID = {TARGET_ID};\n"
+    f"\t\t\t\t\t}};"
+) if unit_test_srcs else ""
+unit_target_entry = f"\n\t\t\t\t{UNIT_TEST_TARGET_ID} /* EasyUnlockerTests */," if unit_test_srcs else ""
+
 obj(PROJECT_ID,
     f"{PROJECT_ID} /* Project object */ = {{isa = PBXProject;\n"
     f"\t\t\tattributes = {{\n"
@@ -423,7 +545,7 @@ obj(PROJECT_ID,
     f"\t\t\t\t\t{TEST_TARGET_ID} = {{\n"
     f"\t\t\t\t\t\tCreatedOnToolsVersion = 26.0;\n"
     f"\t\t\t\t\t\tTestTargetID = {TARGET_ID};\n"
-    f"\t\t\t\t\t}};\n"
+    f"\t\t\t\t\t}};{unit_target_attr}\n"
     f"\t\t\t\t}};\n"
     f"\t\t\t}};\n"
     f"\t\t\tbuildConfigurationList = {PROJ_CFG_LIST} /* Build configuration list for PBXProject \"EasyUnlocker\" */;\n"
@@ -435,7 +557,7 @@ obj(PROJECT_ID,
     f"\t\t\tproductRefGroup = {PRODUCTS_GROUP} /* Products */;\n"
     f"\t\t\tprojectDirPath = \"\";\n"
     f"\t\t\tprojectRoot = \"\";\n"
-    f"\t\t\ttargets = (\n\t\t\t\t{TARGET_ID} /* EasyUnlocker */,\n"
+    f"\t\t\ttargets = (\n\t\t\t\t{TARGET_ID} /* EasyUnlocker */,{unit_target_entry}\n"
     f"\t\t\t\t{TEST_TARGET_ID} /* EasyUnlockerUITests */,\n\t\t\t);\n\t\t}};")
 
 # ---- assemble --------------------------------------------------------------
@@ -481,6 +603,34 @@ out = os.path.join(proj_dir, "project.pbxproj")
 with open(out, "w") as fh:
     fh.write("\n".join(lines) + "\n")
 
+unit_build_entry = f"""         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "{UNIT_TEST_TARGET_ID}"
+               BuildableName = "EasyUnlockerTests.xctest"
+               BlueprintName = "EasyUnlockerTests"
+               ReferencedContainer = "container:EasyUnlocker.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+""" if unit_test_srcs else ""
+
+unit_testable_entry = f"""         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "{UNIT_TEST_TARGET_ID}"
+               BuildableName = "EasyUnlockerTests.xctest"
+               BlueprintName = "EasyUnlockerTests"
+               ReferencedContainer = "container:EasyUnlocker.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+""" if unit_test_srcs else ""
+
 # shared scheme
 scheme_dir = os.path.join(proj_dir, "xcshareddata", "xcschemes")
 os.makedirs(scheme_dir, exist_ok=True)
@@ -507,7 +657,7 @@ scheme = f"""<?xml version="1.0" encoding="UTF-8"?>
                ReferencedContainer = "container:EasyUnlocker.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
-         <BuildActionEntry
+{unit_build_entry}         <BuildActionEntry
             buildForTesting = "YES"
             buildForRunning = "NO"
             buildForProfiling = "NO"
@@ -530,7 +680,7 @@ scheme = f"""<?xml version="1.0" encoding="UTF-8"?>
       shouldUseLaunchSchemeArgsEnv = "YES"
       shouldAutocreateTestPlan = "YES">
       <Testables>
-         <TestableReference
+{unit_testable_entry}         <TestableReference
             skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"

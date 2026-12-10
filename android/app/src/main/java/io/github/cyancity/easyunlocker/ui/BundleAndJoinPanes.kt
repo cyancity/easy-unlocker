@@ -26,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.cyancity.easyunlocker.UiState
+import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BundleRowState
 import io.github.cyancity.easyunlocker.data.BundleWire
 import io.github.cyancity.easyunlocker.data.JoinRequest
@@ -45,6 +46,7 @@ fun BundleBody(
     onSelectLease: (String, Int) -> Unit,
 ) {
     val remain = req.remainingSeconds(now)
+    val batchAllowed = ApprovalPolicy.isBatchAllowed(req)
     Column(Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
         Text(
             "${req.requester.ifBlank { "请求方" }} 要 ${req.bundleRows.size} 个条目",
@@ -54,12 +56,33 @@ fun BundleBody(
             lineHeight = 28.sp,
         )
         Text(
-            "剩余 ${remain}s · 批量放行（不落盘）",
-            color = Tokens.muted,
+            if (batchAllowed) "剩余 ${remain}s · 批量放行（不落盘）" else "剩余 ${remain}s · 含落盘标记（禁止批量放行）",
+            color = if (batchAllowed) Tokens.muted else Tokens.warnText,
             fontFamily = FontFamily.Monospace,
             fontSize = 12.sp,
             modifier = Modifier.padding(top = 6.dp),
         )
+        if (!batchAllowed) {
+            val warnShape = RoundedCornerShape(14.dp)
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+                    .clip(warnShape)
+                    .background(Tokens.warnQuiet)
+                    .border(1.5.dp, Tokens.warn, warnShape)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                Text("会写到磁盘 · 禁止批量批准", color = Tokens.warnText, fontSize = 13.sp, fontWeight = W650)
+                Text(
+                    "目标路径：${ApprovalPolicy.diskTargetLabel(req.target)}\n带落盘标记的请求不能走批量放行，请拒绝后改用单条指纹确认。",
+                    color = Tokens.warnText,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
         if (req.purpose.isNotBlank()) {
             Text(
                 req.purpose,
@@ -86,7 +109,7 @@ fun BundleBody(
             Spacer(Modifier.height(10.dp))
         }
 
-        val leaseChoices = BundleWire.leaseOptionsFor(req.lease_ttl)
+        val leaseChoices = ApprovalPolicy.leaseOptionsFor(req)
         if (leaseChoices.isNotEmpty()) {
             LeaseSelectorBlock(
                 choices = leaseChoices,

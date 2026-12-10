@@ -41,7 +41,7 @@ struct PendingView: View {
         state.pending.filter { $0.remainingSeconds(now: now) > 0 }
     }
     private var req: PendingRequest? {
-        live.first ?? state.selectedPending.flatMap { $0.remainingSeconds(now: now) > 0 ? $0 : nil }
+        ApprovalPolicy.resolveDisplayedPending(live, selectedId: state.selectedPending?.requestId)
     }
 
     var body: some View {
@@ -242,6 +242,10 @@ struct PendingView: View {
         } else if signReq {
             signBody(req)
         } else {
+            if req.writesToDisk {
+                Notice(tone: .warn, title: "会写到磁盘",
+                       bodyText: "目标路径：\(req.target.isEmpty ? "请求方未指定路径" : req.target)\n每次落盘都必须通过 \(state.biometryName) 确认，不支持租约免认证或批量批准。")
+            }
             valueBody(req)
         }
     }
@@ -351,7 +355,9 @@ struct PendingView: View {
         if state.items.isEmpty {
             FootNote(text: "库里还没有条目——点上面的「新建」就地加一条。", alignLeft: true)
         }
-        DeliveryNotice(delivery: req.delivery, target: req.target)
+        if !req.writesToDisk {
+            DeliveryNotice(delivery: req.delivery, target: req.target)
+        }
     }
 
     // MARK: #items 名单请求
@@ -426,17 +432,30 @@ struct PendingView: View {
             return field == .note ? !chosen.note.isEmpty : !chosen.secret.isEmpty
         }()
 
+        let reqId = req.requestId
         VStack(spacing: 10) {
             if !bundleReq {
                 Button {
-                    if bioAvailable() {
+                    let bioKey = state.biometryKey
+                    if req.writesToDisk {
+                        if bioAvailable() && !bioKey.isEmpty {
+                            withAnimation(.easeOut(duration: 0.22)) { bioBusy = true }
+                            let targetLabel = req.target.isEmpty ? "目标文件" : req.target
+                            runBio(reason: "确认写入磁盘：\(targetLabel)") {
+                                bioBusy = false
+                                if $0 { state.approveRequest(expectedRequestId: reqId, via: bioKey) }
+                            }
+                        } else {
+                            state.showToast("落盘请求必须通过 \(state.biometryName) 确认，请先在系统设置中开启生物识别")
+                        }
+                    } else if bioAvailable() && !bioKey.isEmpty {
                         withAnimation(.easeOut(duration: 0.22)) { bioBusy = true }
                         runBio {
                             bioBusy = false
-                            if $0 { state.approveSelected(via: state.biometryKey) }
+                            if $0 { state.approveRequest(expectedRequestId: reqId, via: bioKey) }
                         }
                     } else {
-                        state.approveSelected(via: state.biometryKey)
+                        state.approveRequest(expectedRequestId: reqId, via: "")
                     }
                 } label: {
                     Label(approveLabel(req), systemImage: state.biometryIcon)
@@ -445,7 +464,7 @@ struct PendingView: View {
                 .disabled(!ready)
                 .accessibilityIdentifier("pending.approve.\(req.id)")
 
-                if passwordMode {
+                if passwordMode && !req.writesToDisk {
                     HStack(spacing: 8) {
                         SecureField("输入解锁密码", text: $password)
                             .focused($pwFocused)
@@ -458,7 +477,7 @@ struct PendingView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                         Button("确认批准") {
                             dismissKeyboard()
-                            state.approveWithPassword(password)
+                            state.approveRequestWithPassword(expectedRequestId: reqId, password: password)
                             password = ""
                         }
                         .font(.system(size: 15, weight: .medium))
@@ -473,7 +492,7 @@ struct PendingView: View {
             }
 
             HStack(spacing: 10) {
-                if !bundleReq && state.hasPassword && !passwordMode {
+                if !bundleReq && !req.writesToDisk && state.hasPassword && !passwordMode {
                     Button {
                         passwordMode = true
                     } label: {
@@ -482,7 +501,7 @@ struct PendingView: View {
                     .buttonStyle(TintedButtonStyle(disabled: !ready))
                     .disabled(!ready)
                 }
-                Button("拒绝") { state.denySelected() }
+                Button("拒绝") { state.denyRequest(expectedRequestId: reqId) }
                     .buttonStyle(TintedButtonStyle(danger: true))
                     .accessibilityIdentifier("pending.deny.\(req.id)")
             }
@@ -496,7 +515,7 @@ struct PendingView: View {
     private func approveLabel(_ req: PendingRequest) -> String {
         if ReservedItem.isListRequest(req.item) { return "允许列出（\(state.items.count) 条）" }
         if req.mode == "sign" { return "签发证书（\(fmtTtl(req.certTtl))）" }
-        return req.delivery == Delivery.ephemeral.rawValue ? "放出（不落盘）" : "确认写入磁盘"
+        return req.writesToDisk ? "确认写入磁盘" : "放出（不落盘）"
     }
 
     private func bioAvailable() -> Bool {
@@ -504,9 +523,9 @@ struct PendingView: View {
         return LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)
     }
 
-    private func runBio(_ done: @escaping (Bool) -> Void) {
+    private func runBio(reason: String = "批准这次请求", _ done: @escaping (Bool) -> Void) {
         LAContext().evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
-                                   localizedReason: "批准这次请求") { ok, _ in
+                                   localizedReason: reason) { ok, _ in
             Task { @MainActor in done(ok) }
         }
     }
@@ -528,17 +547,17 @@ struct PendingView: View {
     }
 }
 
-/// .delivery-notice — 不落盘 / 会落盘提示。
+/// .delivery-notice — 不落盘 / 会写到磁盘提示。
 struct DeliveryNotice: View {
     let delivery: String
     let target: String
     var body: some View {
-        if delivery == Delivery.ephemeral.rawValue {
+        if delivery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == Delivery.ephemeral.rawValue {
             Notice(tone: .info, title: "不落盘，用完即焚",
                    bodyText: "值只交给请求方进程（环境变量 / 匿名 fd），不写文件；进程退出即消失。")
         } else {
-            Notice(tone: .warn, title: "会落盘",
-                   bodyText: "\(target.isEmpty ? "请求方给的路径" : target) 会被写入文件，内容留在那台机器上，直到你手动删掉。")
+            Notice(tone: .warn, title: "会写到磁盘",
+                   bodyText: "目标路径：\(target.isEmpty ? "请求方未指定路径" : target)\n内容会写入文件并留在该机器上，直到手动删除；每次落盘都需生物识别确认，不计入免认证租约。")
         }
     }
 }

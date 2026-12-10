@@ -41,6 +41,7 @@
 		DCA38E439CC75A0ABC890A3C /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBCA472B6E0A5B9E844C85EA /* RootView.swift */; };
 		E0BDED042DFF5C2AB76CAEBE /* BrokerClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2D03BA79955E5991F3781D /* BrokerClient.swift */; };
 		EADDBB3835235D099091120E /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F95826BA8C35476B47ABF38 /* AppState.swift */; };
+		F05DC0AE6E4752C19CE05543 /* EasyUnlockerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A61F0198E8245DBA8D8BBDCF /* EasyUnlockerTests.swift */; };
 		F30EB38604155137BF5C0817 /* VaultRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FA45FBD71FD5890A1FBE9C4 /* VaultRepository.swift */; };
 		F4DC0820446F5F91B431641D /* KeychainWrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = C27B339B95595772B71D7EFE /* KeychainWrap.swift */; };
 		FF52AAC7687D54E88FF70534 /* PairingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 242DACA7862F57369E4CDEF6 /* PairingStore.swift */; };
@@ -49,6 +50,7 @@
 /* Begin PBXFileReference section */
 		03F510BE0D12553B8043648E /* EasyUnlockerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyUnlockerApp.swift; sourceTree = "<group>"; };
 		0DDF2755A68B50E892547E95 /* thread.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = thread.c; sourceTree = "<group>"; };
+		0FFE535C64E85503A48D2241 /* EasyUnlockerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = EasyUnlockerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		1A2D03BA79955E5991F3781D /* BrokerClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrokerClient.swift; sourceTree = "<group>"; };
 		217D7EF5A3A75970ACBE1C28 /* encoding.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = encoding.c; sourceTree = "<group>"; };
 		239DC66B3B3F5CB2AFCDE3C7 /* argon2.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = argon2.c; sourceTree = "<group>"; };
@@ -77,6 +79,7 @@
 		90BF294DDB3457C09EEE722C /* UnlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnlockView.swift; sourceTree = "<group>"; };
 		99371B7AAEF05855AD660C30 /* encoding.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = encoding.h; sourceTree = "<group>"; };
 		9FA45FBD71FD5890A1FBE9C4 /* VaultRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultRepository.swift; sourceTree = "<group>"; };
+		A61F0198E8245DBA8D8BBDCF /* EasyUnlockerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyUnlockerTests.swift; sourceTree = "<group>"; };
 		AC8C76AE302450949777A7CD /* VaultCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultCrypto.swift; sourceTree = "<group>"; };
 		BB19799D3542516597A6AA78 /* ref.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ref.c; sourceTree = "<group>"; };
 		BBA9AD5B34DC57B398846192 /* PendingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingView.swift; sourceTree = "<group>"; };
@@ -99,6 +102,12 @@
 /* End PBXFileReference section */
 
 /* Begin PBXContainerItemProxy section */
+		8F5275EA09DF5E6C8788B850 /* PBXContainerItemProxy */ = {isa = PBXContainerItemProxy;
+			containerPortal = 2E7F16DC04895417BF13DD36 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9A890D76DB2D5F0C8F69C0A8;
+			remoteInfo = EasyUnlocker;
+		};
 		C4C9E7A621B75136869D96BB /* PBXContainerItemProxy */ = {isa = PBXContainerItemProxy;
 			containerPortal = 2E7F16DC04895417BF13DD36 /* Project object */;
 			proxyType = 1;
@@ -112,6 +121,10 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		72450A77133F51569F85A9B6 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		B777A4206A2A5D309E115B8C /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -122,6 +135,7 @@
 		0278E70A2BD85ED59657EE46 /* Products */ = {isa = PBXGroup; children = (
 				8A3373C9489A56B8A9C97B63 /* EasyUnlocker.app */,
 				27FFA7067A68540E9DC869F2 /* EasyUnlockerUITests.xctest */,
+				0FFE535C64E85503A48D2241 /* EasyUnlockerTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -132,6 +146,12 @@
 				A2E74E9BA4CD5621B2A9DE0C /* Argon2 */,
 			);
 			path = Vendor;
+			sourceTree = "<group>";
+		};
+		367D6487FA475D25807800AB /* EasyUnlockerTests */ = {isa = PBXGroup; children = (
+				A61F0198E8245DBA8D8BBDCF /* EasyUnlockerTests.swift */,
+			);
+			path = EasyUnlockerTests;
 			sourceTree = "<group>";
 		};
 		3B41DBBB23BE5AD3A11B59E3 /* Crypto */ = {
@@ -235,6 +255,7 @@
 		};
 		D227E37E33035A48B4C397CA = {isa = PBXGroup; children = (
 				C50E4077D89F5CDD9301C85D /* EasyUnlocker */,
+				367D6487FA475D25807800AB /* EasyUnlockerTests */,
 				9D6A946C7D6C5DC29E6168DF /* EasyUnlockerUITests */,
 				0278E70A2BD85ED59657EE46 /* Products */,
 			);
@@ -259,6 +280,23 @@
 			productName = EasyUnlockerUITests;
 			productReference = 27FFA7067A68540E9DC869F2 /* EasyUnlockerUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		8F897ED1A7405950911DFCB2 /* EasyUnlockerTests */ = {isa = PBXNativeTarget;
+			buildConfigurationList = 35F33CF24215571C9B000F94 /* Build configuration list for PBXNativeTarget "EasyUnlockerTests" */;
+			buildPhases = (
+				77B3282D9A8258238B3ED17D /* Sources */,
+				72450A77133F51569F85A9B6 /* Frameworks */,
+				BEBD8FC1E21C5FAB943EC696 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				462F2047C90F520288059472 /* PBXTargetDependency */,
+			);
+			name = EasyUnlockerTests;
+			productName = EasyUnlockerTests;
+			productReference = 0FFE535C64E85503A48D2241 /* EasyUnlockerTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
 		};
 		9A890D76DB2D5F0C8F69C0A8 /* EasyUnlocker */ = {isa = PBXNativeTarget;
 			buildConfigurationList = 6A11596C50EB56B3B3BD7730 /* Build configuration list for PBXNativeTarget "EasyUnlocker" */;
@@ -292,6 +330,10 @@
 						CreatedOnToolsVersion = 26.0;
 						TestTargetID = 9A890D76DB2D5F0C8F69C0A8;
 					};
+					8F897ED1A7405950911DFCB2 = {
+						CreatedOnToolsVersion = 26.0;
+						TestTargetID = 9A890D76DB2D5F0C8F69C0A8;
+					};
 				};
 			};
 			buildConfigurationList = 69B70ED87E0157FC8B10D26B /* Build configuration list for PBXProject "EasyUnlocker" */;
@@ -308,6 +350,7 @@
 			projectRoot = "";
 			targets = (
 				9A890D76DB2D5F0C8F69C0A8 /* EasyUnlocker */,
+				8F897ED1A7405950911DFCB2 /* EasyUnlockerTests */,
 				877A25F74E3C560EA9B428ED /* EasyUnlockerUITests */,
 			);
 		};
@@ -316,6 +359,10 @@
 /* Begin PBXResourcesBuildPhase section */
 		6F8379AD71605758BEADF446 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (
 				D5A5E05591785A78A0C79B26 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BEBD8FC1E21C5FAB943EC696 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -365,6 +412,11 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		77B3282D9A8258238B3ED17D /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (
+				F05DC0AE6E4752C19CE05543 /* EasyUnlockerTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		9BA827803066535E909A4D44 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (
 				AF390623A2F25981962FB2A6 /* EasyUnlockerUITests.swift in Sources */,
 			);
@@ -373,6 +425,10 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		462F2047C90F520288059472 /* PBXTargetDependency */ = {isa = PBXTargetDependency;
+			target = 9A890D76DB2D5F0C8F69C0A8 /* EasyUnlocker */;
+			targetProxy = 8F5275EA09DF5E6C8788B850 /* PBXContainerItemProxy */;
+		};
 		643B301412D556BF985625D5 /* PBXTargetDependency */ = {isa = PBXTargetDependency;
 			target = 9A890D76DB2D5F0C8F69C0A8 /* EasyUnlocker */;
 			targetProxy = C4C9E7A621B75136869D96BB /* PBXContainerItemProxy */;
@@ -380,6 +436,28 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		005245E9FED151EF8C6DC3BB /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.cyancity.easyunlocker.Tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/EasyUnlocker.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/EasyUnlocker";
+			};
+			name = Release;
+		};
 		10C1C5406A785262A6414B3A /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
@@ -445,6 +523,28 @@
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 				TEST_TARGET_NAME = EasyUnlocker;
+			};
+			name = Debug;
+		};
+		8C926B6EFA5F5A15BE14DD6C /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.cyancity.easyunlocker.Tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/EasyUnlocker.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/EasyUnlocker";
 			};
 			name = Debug;
 		};
@@ -602,6 +702,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		35F33CF24215571C9B000F94 /* Build configuration list for PBXNativeTarget "EasyUnlockerTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8C926B6EFA5F5A15BE14DD6C /* Debug */,
+				005245E9FED151EF8C6DC3BB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		455B97B68B5E57C5A7801ED7 /* Build configuration list for PBXNativeTarget "EasyUnlockerUITests" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

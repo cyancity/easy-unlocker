@@ -19,7 +19,11 @@ final class AppState: ObservableObject {
     @Published var recoveryPreview = ""
     @Published var canFingerprint = false
     @Published var hasPassword = false
-    @Published var recoveryPath = ""
+    @Published var legacyRecoveryFiles: [String] = []
+    @Published var legacyRecoveryDeleteFailedPaths: [String] = []
+    @Published var legacyRecoverySheetPresented = false
+    @Published var legacyRecoveryCodeRevealed = ""
+    @Published var legacyRecoveryNoLockscreenNote = false
 
     // MARK: 数据
     @Published var items: [VaultItem] = []
@@ -80,7 +84,7 @@ final class AppState: ObservableObject {
         activePairingId = prefs.activePairingId
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
         hasPassword = repo.hasPassword()
-        recoveryPath = repo.recoveryFilePath()
+        legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().paths
         haptics = prefs.haptics
         sound = prefs.sound
         // UI 测试里禁用结果页自动关闭——3s 后 dismissResult 会把 tab 拉回条目页顶掉断言
@@ -166,12 +170,95 @@ final class AppState: ObservableObject {
         message = pending.isEmpty ? "" : "有请求待批准"
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
         hasPassword = repo.hasPassword()
+        legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().paths
+        legacyRecoverySheetPresented = false
+        legacyRecoveryCodeRevealed = ""
+        legacyRecoveryNoLockscreenNote = false
+    }
+
+    func openLegacyRecoveryMigration() {
+        switch LegacyRecoveryGate.evaluateAccess(isUnlocked: unlocked, hasPassword: hasPassword, canFingerprint: canFingerprint) {
+        case .allowDirect:
+            openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authNone)
+        case .requireVaultUnlock:
+            showToast("请先用解锁密码或\(biometryName)解锁保险库，解锁后再从横幅查看或清理旧恢复码")
+        case .requireLocalAuth:
+            let ctx = LAContext()
+            var err: NSError?
+            guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+                openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authNone)
+                return
+            }
+            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "验证本人以查看旧恢复码") { ok, _ in
+                Task { @MainActor in
+                    if ok {
+                        self.openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authLocal)
+                    } else {
+                        self.showToast("本机认证未通过，无法查看旧恢复码")
+                    }
+                }
+            }
+        }
+    }
+
+    func openLegacyRecoveryMigrationWithAuth(_ authVia: String) {
+        let decision = LegacyRecoveryGate.resolveDecision(
+            isUnlocked: unlocked,
+            hasPassword: hasPassword,
+            canFingerprint: canFingerprint,
+            authVia: authVia
+        )
+        let noLockscreenNote: Bool
+        switch decision {
+        case .reject(let reason):
+            showToast(reason)
+            return
+        case .allow(let note):
+            noLockscreenNote = note
+        }
+        let status = repo.inspectLegacyRecoveryFiles()
+        legacyRecoveryFiles = status.paths
+        guard status.hasLegacyFiles else {
+            legacyRecoveryDeleteFailedPaths = []
+            legacyRecoverySheetPresented = false
+            legacyRecoveryCodeRevealed = ""
+            legacyRecoveryNoLockscreenNote = false
+            showToast("未发现旧版明文恢复码文件")
+            return
+        }
+        legacyRecoveryCodeRevealed = repo.readLegacyRecoveryCode() ?? ""
+        legacyRecoveryNoLockscreenNote = noLockscreenNote
+        legacyRecoverySheetPresented = true
+    }
+
+    func closeLegacyRecoveryMigration() {
+        legacyRecoverySheetPresented = false
+        legacyRecoveryCodeRevealed = ""
+        legacyRecoveryNoLockscreenNote = false
+    }
+
+    func confirmDeleteLegacyRecoveryFiles() {
+        let result = repo.deleteLegacyRecoveryFiles()
+        let remaining = repo.inspectLegacyRecoveryFiles().paths
+        let failed = Array(Set(result.failedPaths + remaining)).sorted()
+        legacyRecoveryFiles = remaining
+        legacyRecoveryDeleteFailedPaths = failed
+        if failed.isEmpty {
+            legacyRecoverySheetPresented = false
+            legacyRecoveryCodeRevealed = ""
+            legacyRecoveryNoLockscreenNote = false
+            showToast("旧版明文恢复码文件已清零删除")
+        } else {
+            showToast("部分旧恢复码文件删除失败，请按提示路径手动删除")
+        }
     }
 
     private func openVault() {
         let bioWasReady = canFingerprint
         vaultExists = true
         unlocked = true
+        recoveryPreview = ""
+        legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().paths
         items = repo.items()
         message = ""
         canFingerprint = !Self.uiTesting && repo.canFingerprint()
@@ -180,7 +267,6 @@ final class AppState: ObservableObject {
             showToast("已启用 \(biometryName) 快速解锁")
         }
         hasPassword = repo.hasPassword()
-        recoveryPath = repo.recoveryFilePath()
         // 有遗留 pending 时跳到待批准；UI 测试里禁止自动跳 tab（会把设置页顶掉）
         if !pending.isEmpty && !Self.uiTesting { selectedTab = 1 }
         startPolling()
@@ -408,27 +494,54 @@ final class AppState: ObservableObject {
         showToast("已超时")
     }
 
-    /// 批准入口：list / sign / 普通三种。via 只用于本地记录展示。
-    func approveSelected(via: String = "faceid") {
-        guard let req = selectedPending else { return }
-        if ReservedItem.isListRequest(req.item) { approveListRequest(req, via: via); return }
-        if ReservedItem.isBundleRequest(req.item) {
-            showToast("批量请求请在 Android 上批准")
+    /// 批准入口：必须显式绑定页面展示的 request_id 与真实认证方式（禁止默认伪造 via）。
+    func approveRequest(expectedRequestId: String, via: String) {
+        guard let req = ApprovalPolicy.verifyApprovalTarget(
+            currentPending: pending,
+            currentSelectedId: selectedPending?.requestId,
+            expectedRequestId: expectedRequestId
+        ) else {
+            showToast("待批准请求已变化，请重新核对后再批准")
             return
         }
+        if let reason = ApprovalPolicy.checkApprovalAllowed(req, via: via) {
+            showToast(reason)
+            return
+        }
+        if ReservedItem.isListRequest(req.item) { approveListRequest(req, via: via); return }
         if req.mode == "sign" { approveSignRequest(req, via: via); return }
         approveValueRequest(req, via: via)
     }
 
-    /// 密码兜底：密码校验过才走正常批准。
-    func approveWithPassword(_ password: String) {
+    /// 密码兜底：绑定 request_id，密码校验过才走正常批准；落盘请求不允许改用密码绕过生物识别。
+    func approveRequestWithPassword(expectedRequestId: String, password: String) {
+        guard let req = ApprovalPolicy.verifyApprovalTarget(
+            currentPending: pending,
+            currentSelectedId: selectedPending?.requestId,
+            expectedRequestId: expectedRequestId
+        ) else {
+            showToast("待批准请求已变化，请重新核对后再批准")
+            return
+        }
+        if let reason = ApprovalPolicy.checkApprovalAllowed(req, via: "password") {
+            showToast(reason)
+            return
+        }
         Task {
             let ok = await Task.detached { self.repo.verifyPassword(password) }.value
-            if ok { approveSelected(via: "password") } else { showToast("密码不对") }
+            if ok {
+                approveRequest(expectedRequestId: expectedRequestId, via: "password")
+            } else {
+                showToast("密码不对")
+            }
         }
     }
 
     private func approveValueRequest(_ req: PendingRequest, via: String) {
+        if let reason = ApprovalPolicy.checkApprovalAllowed(req, via: via) {
+            showToast(reason)
+            return
+        }
         guard let itemId = req.selectedItemId else { showToast("请先选一条凭据"); return }
         guard repo.isUnlocked() else { showToast("库已锁上，请先解锁再批准"); return }
         guard let item = repo.items().first(where: { $0.id == itemId }) else { showToast("找不到这条凭据"); return }
@@ -527,8 +640,16 @@ final class AppState: ObservableObject {
         releaseVault()
     }
 
-    func denySelected() {
-        guard let req = selectedPending, let broker = client() else { return }
+    func denyRequest(expectedRequestId: String) {
+        guard let req = ApprovalPolicy.verifyApprovalTarget(
+            currentPending: pending,
+            currentSelectedId: selectedPending?.requestId,
+            expectedRequestId: expectedRequestId
+        ) else {
+            showToast("当前请求已变化，请重新确认")
+            return
+        }
+        guard let broker = client() else { return }
         Task {
             try? await broker.decide(requestId: req.requestId, decision: "deny", payload: nil)
             rememberDecision(req, decision: "denied")
@@ -553,14 +674,16 @@ final class AppState: ObservableObject {
     func holdVaultForSheet() { holdVault() }
     func releaseVaultForSheet() { releaseVault() }
 
-    /// UI 测试模式：`-ui-testing` 启动参数或 `UI_TESTING=1` 环境变量关闭生物识别闸门与
-    /// Face ID 快捷路径——真机/模拟器上生物信号不可靠，测试要确定性。
-    /// 环境变量是兜底：部分 XCUITest 启动通道不传递 argv。
-    static let uiTesting =
-        ProcessInfo.processInfo.arguments.contains("-ui-testing")
-        || ProcessInfo.processInfo.environment["UI_TESTING"] == "1"
-        || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-        || UserDefaults.standard.bool(forKey: "ui-testing")
+    /// UI 测试模式：仅在 DEBUG 构建下生效；Release 包恒为 false，禁止持久化开关。
+    static let uiTesting: Bool = {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("-ui-testing")
+            || ProcessInfo.processInfo.environment["UI_TESTING"] == "1"
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        #else
+        return false
+        #endif
+    }()
 
     // MARK: - 生物识别展示（Face ID / Touch ID / Optic ID——按硬件动态出文案）
 
@@ -589,13 +712,13 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 记录到批准历史的 via 值。
+    /// 记录到批准历史的 via 值；无生物识别时返回空串，绝不伪造 "biometric"。
     var biometryKey: String {
         switch biometry {
         case .faceID: return "faceid"
         case .touchID: return "touchid"
         case .opticID: return "opticid"
-        default: return "biometric"
+        default: return ""
         }
     }
 

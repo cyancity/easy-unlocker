@@ -88,7 +88,7 @@ struct SettingsView: View {
             }
             .padding(.top, 22)
 
-            FootNote(text: "恢复码 \(state.recoveryPath)", mono: true)
+            FootNote(text: "恢复码只在创建时展示一次，不以明文保存在设备上。")
         }
         .background(Tokens.surface)
         .navigationTitle("设置")

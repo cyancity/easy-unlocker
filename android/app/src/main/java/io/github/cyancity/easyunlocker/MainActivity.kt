@@ -2,6 +2,7 @@ package io.github.cyancity.easyunlocker
 
 import android.Manifest
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -36,7 +38,10 @@ import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
+import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
+import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.ui.AppScreen
 import io.github.cyancity.easyunlocker.ui.UnlockerTheme
@@ -74,6 +79,21 @@ class MainActivity : FragmentActivity() {
         runCatching {
             contentResolver.openOutputStream(uri)?.use { it.write(vm.exportVault()) } ?: error("打不开这个位置")
         }.onFailure { vm.toast(it.message ?: "保存失败") }
+    }
+    private val saveRecovery = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        picking = false
+        if (uri == null) return@registerForActivityResult
+        val code = vm.state.value.recoveryPreview.ifBlank { vm.state.value.legacyRecoveryCodeRevealed }
+        if (code.isBlank()) {
+            vm.toast("当前没有可导出的恢复码")
+            return@registerForActivityResult
+        }
+        runCatching {
+            contentResolver.openOutputStream(uri)?.use {
+                it.write(RecoveryStorage.formatExportContent(code).toByteArray(Charsets.UTF_8))
+            } ?: error("打不开这个位置")
+            vm.toast("恢复码已导出，请妥善保管")
+        }.onFailure { vm.toast(it.message ?: "导出失败") }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -124,13 +144,34 @@ class MainActivity : FragmentActivity() {
                 AppScreen(
                     state = state,
                     skipUnlockVisual = skipUnlockVisual && state.fromNotification && state.canFingerprint,
-                    onCreate = { confirmBiometric("创建保险库") { vm.createVault() } },
+                    onCreate = { confirmBiometric("创建保险库") { _ -> vm.createVault() } },
+                    onCopyRecovery = { code -> copyRecoveryCode(code) },
+                    onExportRecovery = {
+                        picking = true
+                        saveRecovery.launch("easy-unlocker-recovery.txt")
+                    },
+                    onOpenLegacyRecovery = {
+                        val st = vm.state.value
+                        val isUnlocked = st.screen != Screen.Unlock && st.screen != Screen.Setup
+                        when (RecoveryStorage.evaluateLegacyAccess(isUnlocked, st.hasPassword, st.canFingerprint)) {
+                            LegacyRecoveryAccess.ALLOW_DIRECT ->
+                                vm.openLegacyRecoveryMigration(RecoveryStorage.AUTH_NONE)
+                            LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK ->
+                                vm.toast("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")
+                            LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH ->
+                                confirmBiometric("验证本人以查看旧恢复码") { authVia ->
+                                    vm.openLegacyRecoveryMigration(authVia)
+                                }
+                        }
+                    },
+                    onCloseLegacyRecovery = vm::closeLegacyRecoveryMigration,
+                    onConfirmDeleteLegacyRecovery = vm::confirmDeleteLegacyRecoveryFiles,
                     onImportVault = {
                         picking = true
                         pickVault.launch(arrayOf("*/*"))
                     },
                     onUnlock = { code -> vm.unlock(code) },
-                    onFingerprint = { confirmBiometric("指纹解锁") { vm.unlockWithFingerprint() } },
+                    onFingerprint = { confirmBiometric("指纹解锁") { _ -> vm.unlockWithFingerprint() } },
                     onUnlockPassword = { pw -> vm.unlockWithPassword(pw) },
                     onGo = vm::go,
                     onOpenItem = vm::openItem,
@@ -155,7 +196,7 @@ class MainActivity : FragmentActivity() {
                     onSelectLease = vm::selectLeaseTtl,
                     onGenerateJoinLink = vm::generateJoinLink,
                     onDeleteJoinLink = vm::deleteJoinLink,
-                    onApproveJoin = { jr -> confirmBiometric("批准新设备加入") { vm.approveJoinRequest(jr) } },
+                    onApproveJoin = { jr -> confirmBiometric("批准新设备加入") { _ -> vm.approveJoinRequest(jr) } },
                     onDenyJoin = vm::denyJoinRequest,
                     onHoldVault = vm::holdVaultForSheet,
                     onReleaseVault = vm::releaseVaultForSheet,
@@ -169,7 +210,22 @@ class MainActivity : FragmentActivity() {
                     onOpenDevices = vm::openDevices,
                     onOpenHistory = vm::openHistory,
                     onRemember = vm::setRememberAlias,
-                    onApprove = { reqId -> confirmBiometric("批准这次请求") { vm.approveRequest(reqId) } },
+                    onApprove = { reqId ->
+                        val pending = vm.state.value.pending.firstOrNull { it.request_id == reqId }
+                        if (pending == null) {
+                            vm.toast("待批准请求已变化，请刷新后再核对")
+                        } else if (ApprovalPolicy.requiresBiometricConfirmation(pending)) {
+                            confirmBiometric(
+                                title = "指纹确认写入磁盘",
+                                subtitle = "目标：${ApprovalPolicy.diskTargetLabel(pending.target)} · 每次落盘都需指纹确认",
+                                requireBiometric = true,
+                            ) { authVia -> vm.approveRequest(reqId, via = authVia) }
+                        } else {
+                            confirmBiometric("批准这次请求") { authVia ->
+                                vm.approveRequest(reqId, via = authVia)
+                            }
+                        }
+                    },
                     onApprovePassword = { reqId, pw -> vm.approveRequestWithPassword(reqId, pw) },
                     onDeny = { reqId -> vm.denyRequest(reqId) },
                     onRetry = vm::retryPending,
@@ -288,13 +344,32 @@ class MainActivity : FragmentActivity() {
             vm.toast(if (field == VaultField.NOTE) "这条没有备注" else "这条没有密码")
             return
         }
+        copySensitiveText("easy-unlocker", value, "已复制 · 30 秒后清空剪贴板")
+    }
+
+    private fun copyRecoveryCode(code: String) {
+        if (code.isBlank()) return
+        copySensitiveText("easy-unlocker-recovery", code, "已复制恢复码 · 30 秒后清空剪贴板")
+    }
+
+    private fun copySensitiveText(label: String, value: String, toastMessage: String) {
         val clip = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        clip.setPrimaryClip(ClipData.newPlainText("easy-unlocker", value))
+        val data = ClipData.newPlainText(label, value).apply {
+            description.extras = PersistableBundle().apply {
+                val key = if (Build.VERSION.SDK_INT >= 33) {
+                    ClipDescription.EXTRA_IS_SENSITIVE
+                } else {
+                    "android.content.extra.IS_SENSITIVE"
+                }
+                putBoolean(key, true)
+            }
+        }
+        clip.setPrimaryClip(data)
         val gen = ++clipGen
         main.postDelayed({
             if (gen == clipGen) clip.clearPrimaryClip()
         }, 30_000)
-        vm.toast("已复制 · 30 秒后清空剪贴板")
+        vm.toast(toastMessage)
     }
 
     /** 读进内存就直接解析，不落盘、不留临时文件；带大小上限，避免整库导出把内存撑爆。 */
@@ -332,18 +407,43 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun confirmBiometric(title: String, onOk: () -> Unit) {
+    private fun confirmBiometric(
+        title: String,
+        subtitle: String = "认证只在本机完成",
+        requireBiometric: Boolean = false,
+        onOk: (String) -> Unit,
+    ) {
         val manager = BiometricManager.from(this)
-        val can = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+        val authenticators = if (requireBiometric) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG
+        } else {
+            RecoveryStorage.localAuthAuthenticatorsForSdk(
+                sdkInt = Build.VERSION.SDK_INT,
+                biometricStrong = BiometricManager.Authenticators.BIOMETRIC_STRONG,
+                biometricWeak = BiometricManager.Authenticators.BIOMETRIC_WEAK,
+                deviceCredential = BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+            )
+        }
+        val can = manager.canAuthenticate(authenticators)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {
-            onOk()
+            if (requireBiometric) {
+                vm.toast("落盘请求必须通过指纹确认，请先在系统设置中录入指纹")
+                return
+            }
+            onOk(ApprovalPolicy.VIA_NONE)
             return
         }
         authenticating = true
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 skipUnlockVisual = false
-                onOk()
+                val authVia = ApprovalPolicy.resolveBiometricAuthVia(
+                    authenticationType = result.authenticationType,
+                    typeBiometric = BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC,
+                    typeDeviceCredential = BiometricPrompt.AUTHENTICATION_RESULT_TYPE_DEVICE_CREDENTIAL,
+                    requireBiometric = requireBiometric,
+                )
+                onOk(authVia)
                 authenticating = false
             }
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -351,13 +451,14 @@ class MainActivity : FragmentActivity() {
                 skipUnlockVisual = false
             }
         })
-        prompt.authenticate(
-            BiometricPrompt.PromptInfo.Builder()
-                .setTitle(title)
-                .setSubtitle("认证只在本机完成")
-                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-                .build()
-        )
+        val infoBuilder = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(authenticators)
+        if (requireBiometric) {
+            infoBuilder.setNegativeButtonText("取消")
+        }
+        prompt.authenticate(infoBuilder.build())
     }
 
     companion object {

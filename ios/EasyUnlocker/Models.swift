@@ -186,6 +186,12 @@ struct PendingRequest: Codable, Identifiable, Equatable {
         certTtl = try c.decodeIfPresent(Int.self, forKey: .certTtl) ?? 0
     }
 
+    /// 带落盘标记（非 ephemeral 的 write 请求）必须每次生物识别确认，禁止租约或批量绕过。
+    var writesToDisk: Bool {
+        if mode == "sign" || ReservedItem.isListRequest(item) { return false }
+        return delivery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != Delivery.ephemeral.rawValue
+    }
+
     func remainingSeconds(now: Date = Date()) -> Int {
         if !expiresAt.isEmpty {
             let f = ISO8601DateFormatter()
@@ -202,8 +208,45 @@ struct PendingRequest: Codable, Identifiable, Equatable {
         if ReservedItem.isListRequest(item) { return "easyGet list --refresh" }
         if ReservedItem.isBundleRequest(item) { return "easyGet run -- …" }
         if mode == "sign" { return "easyGet ssh \(item)" }
-        if delivery == Delivery.ephemeral.rawValue { return "easyGet env \(item) --exec" }
+        if !writesToDisk { return "easyGet env \(item) --exec" }
         return "easyGet env \(item) --write-to \(target)"
+    }
+}
+
+/// 纯审批安全策略与目标绑定校验（与 Android PendingSelection / ApprovalPolicy 对齐）。
+enum ApprovalPolicy {
+    static let biometricVias: Set<String> = ["faceid", "touchid", "opticid"]
+
+    static func isDiskWrite(_ req: PendingRequest) -> Bool {
+        req.writesToDisk
+    }
+
+    static func resolveDisplayedPending(_ live: [PendingRequest], selectedId: String?) -> PendingRequest? {
+        guard !live.isEmpty else { return nil }
+        if let selectedId, !selectedId.isEmpty,
+           let pinned = live.first(where: { $0.requestId == selectedId }) {
+            return pinned
+        }
+        return live.first
+    }
+
+    static func verifyApprovalTarget(
+        currentPending: [PendingRequest],
+        currentSelectedId: String?,
+        expectedRequestId: String
+    ) -> PendingRequest? {
+        guard !expectedRequestId.isEmpty, currentSelectedId == expectedRequestId else { return nil }
+        return currentPending.first(where: { $0.requestId == expectedRequestId })
+    }
+
+    static func checkApprovalAllowed(_ req: PendingRequest, via: String) -> String? {
+        if ReservedItem.isBundleRequest(req.item) {
+            return "批量请求请在 Android 上批准"
+        }
+        if isDiskWrite(req) && !biometricVias.contains(via) {
+            return "落盘请求每次都必须通过生物识别确认，不能跳过或改用密码批准"
+        }
+        return nil
     }
 }
 
