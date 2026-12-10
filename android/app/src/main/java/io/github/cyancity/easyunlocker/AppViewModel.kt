@@ -34,11 +34,14 @@ import io.github.cyancity.easyunlocker.data.PostAuthDecision
 import io.github.cyancity.easyunlocker.data.PostAuthDestination
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.ReservedItem
+import io.github.cyancity.easyunlocker.data.SyncResult
 import io.github.cyancity.easyunlocker.data.UnlockMethod
 import io.github.cyancity.easyunlocker.data.VaultAuthFlow
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
 import io.github.cyancity.easyunlocker.data.VaultRepository
+import io.github.cyancity.easyunlocker.data.VaultRemote
+import io.github.cyancity.easyunlocker.data.VaultSyncer
 import io.github.cyancity.easyunlocker.data.deviceDate
 import io.github.cyancity.easyunlocker.data.normalizeGatewayUrl
 import org.json.JSONObject
@@ -92,6 +95,8 @@ data class UiState(
     val loading: Boolean = false,
     val offline: Boolean = false,
     val lastSync: String = "",
+    /** 网关密文库的同步状态（给用户看的一句话）；空 = 本次还没同步过。 */
+    val vaultSync: String = "",
     val timedOut: Boolean = false,
     val haptics: Boolean = true,
     val sound: Boolean = true,
@@ -132,6 +137,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = Prefs(app)
     private val historyStore = HistoryStore(app)
     private val pairingStore = PairingStore(app)
+    private val syncer = VaultSyncer(repo)
     private val main = Handler(Looper.getMainLooper())
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
@@ -177,6 +183,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             lastOtherPollAt = 0L
             main.post(watch)
         }
+        if (repo.isUnlocked()) syncVault()
         loadDevicesIfStale()
     }
 
@@ -371,6 +378,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(
             screen = if (repo.exists()) Screen.Unlock else Screen.Setup,
             items = emptyList(),
+            vaultSync = "",
             openItemId = null,
             editingId = null,
             formError = "",
@@ -665,8 +673,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun openVault(preferred: Screen? = null) {
         if (!repo.isUnlocked()) return
-        // 开库即推一次密文上 broker：老库/换机库可能从没同步过，桌面端解锁全靠它。
-        pushVaultQuiet()
+        // 开库即同步一次：先拉网关上的库按条目合并，再把本地有而网关没有的推上去。
+        syncVault()
         val wantPending = preferred == Screen.Pending ||
             _state.value.fromNotification ||
             _state.value.pending.isNotEmpty()
@@ -1241,19 +1249,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * 库落盘后静默同步到当前网关：blob 全程密文，broker 不解读。
-     * 不走 bg{}——同步失败不该弹全局错误、更不该锁库；下次保存会再推。
-     */
-    private fun pushVaultQuiet() {
+    /** 库落盘后静默同步到当前网关：blob 全程密文，broker 不解读。 */
+    private fun pushVaultQuiet() = runVaultSync(VaultSyncer::push)
+
+    /** 手动刷新 / 开库 / 回前台：从网关拉库按条目合并，网络失败保留本地库。 */
+    fun syncVault() = runVaultSync(VaultSyncer::pull)
+
+    /** 不走 bg{}——同步失败不该弹全局错误、更不该锁库。 */
+    private fun runVaultSync(op: VaultSyncer.(String, VaultRemote) -> SyncResult) {
         val pairing = _state.value.activePairing ?: return
         if (pairing.deviceToken.isBlank() || !repo.exists()) return
+        val gen = lockGen.get()
         Thread {
-            runCatching {
-                BrokerClient(pairing.url, pairing.deviceToken).uploadVault(
-                    String(repo.exportBytes(), Charsets.UTF_8),
-                    repo.passwordWrapJson(),
-                )
+            val result = syncer.op(pairing.id + "|" + pairing.url, BrokerClient(pairing.url, pairing.deviceToken))
+            main.post {
+                // 同步期间锁过库：结果（含状态文案）一律丢弃，不把锁前的信息带到锁后界面。
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank()) return@post
+                _state.value = _state.value.copy(vaultSync = result.label(), items = repo.items())
             }
         }.start()
     }

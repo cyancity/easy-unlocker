@@ -9,7 +9,7 @@ import java.net.URL
 class BrokerClient(
     var brokerUrl: String,
     var deviceToken: String,
-) {
+) : VaultRemote {
     fun pair(pairingToken: String, name: String, vaultId: String = ""): String {
         val body = JSONObject().put("name", name).put("vault_id", vaultId).toString()
         val raw = request("POST", "/v1/device/pair", body, pairingToken)
@@ -90,14 +90,24 @@ class BrokerClient(
         request("POST", "/v1/device/rename", JSONObject().put("id", id).put("name", name).toString(), deviceToken)
     }
 
+    /** 拉本租户的整库密文；sinceRev 非空时版本没变的新 Broker 回 304。 */
+    override fun fetch(sinceRev: Long?): VaultPull {
+        val path = if (sinceRev != null) "/v1/vault?since_rev=$sinceRev" else "/v1/vault"
+        val (code, text) = exchange("GET", path, null, deviceToken)
+        return parseVaultPull(code, text)
+    }
+
     /**
      * 把整库密文推到本租户：blob = vault.eu1 原文（已是密文 JSON），
      * wrap = password.wrap（密码包裹的 vault key，可选）。broker 只保管不解读。
+     * expectedRev 只在 Broker 报过 rev 后才带：老 worker 见到不认识的字段会整个拒收。
      */
-    fun uploadVault(blob: String, wrap: String) {
+    override fun upload(blob: String, wrap: String, expectedRev: Long?): VaultPush {
         val body = JSONObject().put("blob", blob)
         if (wrap.isNotBlank()) body.put("wrap", wrap)
-        request("POST", "/v1/vault", body.toString(), deviceToken)
+        if (expectedRev != null) body.put("expected_rev", expectedRev)
+        val (code, text) = exchange("POST", "/v1/vault", body.toString(), deviceToken)
+        return parseVaultPush(code, text)
     }
 
     /** 给当前设备续期 180 天，返回新的过期时间。 */
@@ -150,6 +160,33 @@ class BrokerClient(
     }
 
     companion object {
+        internal fun parseVaultPull(code: Int, text: String): VaultPull = when (code) {
+            304 -> VaultPull.NotModified
+            404 -> VaultPull.Missing
+            in 200..299 -> {
+                val o = JSONObject(text)
+                val blob = optStringStrict(o, "blob")
+                require(blob.isNotBlank()) { "Broker 返回的库为空" }
+                VaultPull.Fetched(blob, optStringStrict(o, "wrap"), parseRev(o))
+            }
+            else -> throw RuntimeException("Broker $code")
+        }
+
+        internal fun parseVaultPush(code: Int, text: String): VaultPush = when (code) {
+            in 200..299 -> VaultPush.Stored(runCatching { parseRev(JSONObject(text)) }.getOrNull())
+            409 -> VaultPush.Conflict(runCatching { parseRev(JSONObject(text)) }.getOrNull())
+            else -> throw RuntimeException("Broker $code")
+        }
+
+        /** rev 是非负整数；老 Broker 不带这个字段，返回 null。 */
+        private fun parseRev(o: JSONObject): Long? = when (val raw = o.opt("rev")) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            is Number -> raw.toDouble().takeIf { it % 1.0 == 0.0 }?.toLong()
+            is String -> raw.toLongOrNull()
+            else -> null
+        }?.takeIf { it >= 0 }
+
         private fun optStringStrict(o: JSONObject, key: String): String =
             (o.opt(key) as? String).orEmpty()
 
@@ -201,6 +238,12 @@ class BrokerClient(
     }
 
     private fun request(method: String, path: String, body: String?, bearer: String): String {
+        val (code, text) = exchange(method, path, body, bearer)
+        if (code !in 200..299) throw RuntimeException("Broker $code $text")
+        return text
+    }
+
+    private fun exchange(method: String, path: String, body: String?, bearer: String): Pair<Int, String> {
         val url = URL(brokerUrl.trimEnd('/') + path)
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -217,8 +260,7 @@ class BrokerClient(
         }
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream.bufferedReader().readText()
-        if (code !in 200..299) throw RuntimeException("Broker $code $text")
-        return text
+        val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        return code to text
     }
 }

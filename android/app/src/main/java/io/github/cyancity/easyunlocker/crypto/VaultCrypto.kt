@@ -60,8 +60,13 @@ object VaultCrypto {
         val cipher = GCMBlockCipher.newInstance(AESEngine.newInstance())
         cipher.init(false, AEADParameters(KeyParameter(key), 128, nonce, "easy-unlocker-vault".toByteArray()))
         val out = ByteArray(cipher.getOutputSize(ciphertext.size))
-        val n = cipher.processBytes(ciphertext, 0, ciphertext.size, out, 0)
-        cipher.doFinal(out, n)
+        try {
+            val n = cipher.processBytes(ciphertext, 0, ciphertext.size, out, 0)
+            cipher.doFinal(out, n)
+        } catch (e: Exception) {
+            out.fill(0)
+            throw e
+        }
         return out
     }
 

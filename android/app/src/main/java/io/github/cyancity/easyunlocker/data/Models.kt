@@ -98,6 +98,10 @@ data class VaultItem(
     val secret: String,
     /** 长文本：SSH 私钥、整段 .env、说明。可空。 */
     val note: String = "",
+    /** 最后修改时刻（epoch 毫秒）；0 = 老库或没盖戳的写入方。条目级合并按它取新。 */
+    val updatedAt: Long = 0,
+    /** 本端不认识的条目字段：键 → 原始 JSON 值文本。原样回写，别端加的字段不会被手机吞掉。 */
+    val extra: Map<String, String> = emptyMap(),
 )
 
 data class VaultPlaintext(
@@ -105,6 +109,10 @@ data class VaultPlaintext(
     /** 租户锚点：库初始化时生成的 UUID。Broker 按它路由请求；导出/导入沿用，
      * 所以换机后新手机落在同一租户、把旧手机踢下线。 */
     val vaultId: String = "",
+    /** 删除墓碑：条目 id → 删除时刻（epoch 毫秒）。没有它，合并时别端的旧副本会把删掉的条目带回来。 */
+    val tombstones: Map<String, Long> = emptyMap(),
+    /** 本端不认识的顶层字段：键 → 原始 JSON 值文本，原样回写。 */
+    val extra: Map<String, String> = emptyMap(),
 )
 
 /** 待导入条目，含明文 secret/note；只允许停留在内存，不进 UiState。 */
