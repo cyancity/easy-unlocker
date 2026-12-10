@@ -499,8 +499,10 @@ struct PasswordView: View {
     }
 
     private func save() {
-        if pw1.isEmpty { error = "密码不能为空"; return }
-        if pw1 != pw2 { error = "两遍输的不一样"; return }
+        if let err = VaultAuthFlow.validatePassword(pw1, confirm: pw2) {
+            error = err
+            return
+        }
         state.setPassword(pw1)
         pw1 = ""; pw2 = ""; error = ""
         dismissKeyboard()

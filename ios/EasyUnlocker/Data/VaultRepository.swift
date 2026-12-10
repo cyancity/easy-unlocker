@@ -65,9 +65,16 @@ final class VaultRepository {
     private let passwordWrapFile: URL
     private let recoveryInternal: URL
 
-    /// 解锁后的派生 key 与明文缓存；只活在内存。
+    /// 解锁后的派生 key 与明文缓存；只活在内存，统一经 stateLock 串行访问。
+    private let stateLock = NSLock()
     private var key: Data?
     private var cache: VaultPlaintext?
+
+    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return try body()
+    }
 
     convenience init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -97,7 +104,7 @@ final class VaultRepository {
 
     func exists() -> Bool { FileManager.default.fileExists(atPath: file.path) }
     func canFingerprint() -> Bool { wrap.hasWrap() }
-    func isUnlocked() -> Bool { key != nil }
+    func isUnlocked() -> Bool { withLock { key != nil } }
 
     /// 仅检测旧版本遗留的外部 Documents 与内部明文恢复码文件，绝不在启动时自动删除。
     func inspectLegacyRecoveryFiles() -> LegacyRecoveryStatus {
@@ -155,15 +162,21 @@ final class VaultRepository {
     }
 
     func lock() {
-        if let count = key?.count {
-            key?.resetBytes(in: 0..<count)
+        withLock {
+            if let count = key?.count {
+                key?.resetBytes(in: 0..<count)
+            }
+            key = nil
+            cache = nil
         }
-        key = nil
-        cache = nil
     }
 
     /// 显式执行生物识别封存并验证结果；绝不静默吞错。
     func sealBiometricWrap() -> BiometricSealOutcome {
+        withLock { sealBiometricWrapLocked() }
+    }
+
+    private func sealBiometricWrapLocked() -> BiometricSealOutcome {
         guard let k = key else {
             return .failed("保险库已上锁，请先解锁")
         }
@@ -183,29 +196,31 @@ final class VaultRepository {
         defer { recovery.resetBytes(in: 0..<recovery.count) }
         var derived = try VaultCrypto.deriveKey(recovery: recovery, salt: salt, ops: 3, memKiB: 64 * 1024)
         let fresh = VaultPlaintext(vaultId: UUID().uuidString)
-        do {
-            try persist(derived: derived, salt: salt, ops: 3, memKiB: 64 * 1024, vault: fresh)
-        } catch {
-            derived.resetBytes(in: 0..<derived.count)
-            throw error
+        return try withLock {
+            do {
+                try persist(derived: derived, salt: salt, ops: 3, memKiB: 64 * 1024, vault: fresh)
+            } catch {
+                derived.resetBytes(in: 0..<derived.count)
+                throw error
+            }
+            if let count = key?.count { key?.resetBytes(in: 0..<count) }
+            key = derived
+            cache = fresh
+            clearPassword()
+            wrap.clear()
+            return sealBiometric ? sealBiometricWrapLocked() : .notAttempted
         }
-        if let count = key?.count { key?.resetBytes(in: 0..<count) }
-        key = derived
-        cache = fresh
-        clearPassword()
-        wrap.clear()
-        return sealBiometric ? sealBiometricWrap() : .notAttempted
     }
 
     func unlock(recoveryCode: String) throws {
-        let derived = try unlockFromRecovery(recoveryCode)
-        try openWithDerived(derived)
+        var derived = try unlockFromRecovery(recoveryCode)
+        try openWithDerived(&derived)
     }
 
     func unlockWithFingerprint() throws {
         if wrap.hasWrap() {
-            let derived = try wrap.unwrap(prompt: "解锁保险库")
-            try openWithDerived(derived)
+            var derived = try wrap.unwrap(prompt: "解锁保险库")
+            try openWithDerived(&derived)
             return
         }
         throw EuError.badInput("还没有生物识别封存，请用恢复码或解锁密码解锁一次")
@@ -217,9 +232,17 @@ final class VaultRepository {
 
     /// 设/改解锁密码：只重包内存里的 vault key，不重加密条目，所以要先解锁。
     func setPassword(_ password: String) throws {
-        guard let k = key else { throw EuError.locked }
         guard !password.isEmpty else { throw EuError.badInput("密码不能为空") }
-        try passwordWrap(vaultKey: k, password: password)
+        guard !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw EuError.badInput("解锁密码不能全是空格")
+        }
+        guard password.count >= VaultAuthFlow.minPasswordLength else {
+            throw EuError.badInput("解锁密码至少 \(VaultAuthFlow.minPasswordLength) 位")
+        }
+        try withLock {
+            guard let k = key else { throw EuError.locked }
+            try passwordWrap(vaultKey: k, password: password)
+        }
     }
 
     func clearPassword() {
@@ -227,21 +250,23 @@ final class VaultRepository {
     }
 
     func unlockWithPassword(_ password: String) throws {
-        let derived: Data
+        var derived: Data
         do {
             derived = try passwordUnwrap(password)
         } catch {
             throw EuError.badInput("密码不对")
         }
-        try openWithDerived(derived)
+        try openWithDerived(&derived)
     }
 
     /// 批准时的密码兜底：解一层 wrap 与内存里的 key 常数时间比对。
     func verifyPassword(_ password: String) -> Bool {
-        guard let k = key, hasPassword() else { return false }
-        guard var unwrapped = try? passwordUnwrap(password) else { return false }
-        defer { unwrapped.resetBytes(in: 0..<unwrapped.count) }
-        return unwrapped == k
+        withLock {
+            guard let k = key, hasPassword() else { return false }
+            guard var unwrapped = try? passwordUnwrap(password) else { return false }
+            defer { unwrapped.resetBytes(in: 0..<unwrapped.count) }
+            return unwrapped == k
+        }
     }
 
     // MARK: - password.wrap 文件（argon2id + AES-GCM，与安卓 PasswordWrap 同形）
@@ -292,10 +317,10 @@ final class VaultRepository {
 
     // MARK: - 条目 CRUD
 
-    func items() -> [VaultItem] { cache?.items ?? [] }
+    func items() -> [VaultItem] { withLock { cache?.items ?? [] } }
 
     /// 租户锚点（库 UUID）；锁着时拿不到，返回空串由 Broker 归 default 租户。
-    func vaultId() -> String { cache?.vaultId ?? "" }
+    func vaultId() -> String { withLock { cache?.vaultId ?? "" } }
 
     /// 保留名（#items）不许被条目占用，否则 CLI 再也请求不到名单。
     private func requireNotReserved(_ name: String) throws {
@@ -305,56 +330,64 @@ final class VaultRepository {
     }
 
     func add(name: String, secret: String, note: String = "", aliases: [String] = []) throws {
-        guard let vault = cache else { throw EuError.locked }
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { throw EuError.badInput("名称不能为空") }
-        try requireNotReserved(trimmed)
-        for a in aliases { try requireNotReserved(a) }
-        guard !secret.isEmpty || !note.isEmpty else { throw EuError.badInput("密码和备注至少填一个") }
-        let names = Set(vault.items.flatMap { [$0.name] + $0.aliases }.map { $0.lowercased() })
-        guard !names.contains(trimmed.lowercased()) else { throw EuError.badInput("名称或别名重复") }
-        for a in aliases where names.contains(a.lowercased()) { throw EuError.badInput("名称或别名重复") }
-        var next = vault
-        next.items.append(VaultItem(
-            id: UUID().uuidString, name: trimmed,
-            aliases: aliases.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty },
-            secret: secret, note: note
-        ))
-        try save(next)
+        try withLock {
+            guard let vault = cache else { throw EuError.locked }
+            let trimmed = name.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { throw EuError.badInput("名称不能为空") }
+            try requireNotReserved(trimmed)
+            for a in aliases { try requireNotReserved(a) }
+            guard !secret.isEmpty || !note.isEmpty else { throw EuError.badInput("密码和备注至少填一个") }
+            let names = Set(vault.items.flatMap { [$0.name] + $0.aliases }.map { $0.lowercased() })
+            guard !names.contains(trimmed.lowercased()) else { throw EuError.badInput("名称或别名重复") }
+            for a in aliases where names.contains(a.lowercased()) { throw EuError.badInput("名称或别名重复") }
+            var next = vault
+            next.items.append(VaultItem(
+                id: UUID().uuidString, name: trimmed,
+                aliases: aliases.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty },
+                secret: secret, note: note
+            ))
+            try saveLocked(next)
+        }
     }
 
     func update(id: String, name: String, secret: String, note: String = "") throws {
-        guard let vault = cache else { throw EuError.locked }
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { throw EuError.badInput("名称不能为空") }
-        try requireNotReserved(trimmed)
-        guard !secret.isEmpty || !note.isEmpty else { throw EuError.badInput("密码和备注至少填一个") }
-        let taken = vault.items.filter { $0.id != id }.flatMap { [$0.name] + $0.aliases }.map { $0.lowercased() }
-        guard !taken.contains(trimmed.lowercased()) else { throw EuError.badInput("名称或别名重复") }
-        var next = vault
-        next.items = vault.items.map { $0.id == id ? VaultItem(id: id, name: trimmed, aliases: $0.aliases, secret: secret, note: note) : $0 }
-        try save(next)
+        try withLock {
+            guard let vault = cache else { throw EuError.locked }
+            let trimmed = name.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { throw EuError.badInput("名称不能为空") }
+            try requireNotReserved(trimmed)
+            guard !secret.isEmpty || !note.isEmpty else { throw EuError.badInput("密码和备注至少填一个") }
+            let taken = vault.items.filter { $0.id != id }.flatMap { [$0.name] + $0.aliases }.map { $0.lowercased() }
+            guard !taken.contains(trimmed.lowercased()) else { throw EuError.badInput("名称或别名重复") }
+            var next = vault
+            next.items = vault.items.map { $0.id == id ? VaultItem(id: id, name: trimmed, aliases: $0.aliases, secret: secret, note: note) : $0 }
+            try saveLocked(next)
+        }
     }
 
     func delete(id: String) throws {
-        guard let vault = cache else { throw EuError.locked }
-        var next = vault
-        next.items.removeAll { $0.id == id }
-        try save(next)
+        try withLock {
+            guard let vault = cache else { throw EuError.locked }
+            var next = vault
+            next.items.removeAll { $0.id == id }
+            try saveLocked(next)
+        }
     }
 
     func addAlias(id: String, alias: String) throws {
-        let trimmed = alias.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty { return }
-        try requireNotReserved(trimmed)
-        guard let vault = cache else { throw EuError.locked }
-        let taken = vault.items.flatMap { [$0.name] + $0.aliases }.map { $0.lowercased() }
-        guard !taken.contains(trimmed.lowercased()) else { throw EuError.badInput("名称或别名重复") }
-        var next = vault
-        next.items = vault.items.map {
-            $0.id == id ? VaultItem(id: id, name: $0.name, aliases: $0.aliases + [trimmed], secret: $0.secret, note: $0.note) : $0
+        try withLock {
+            let trimmed = alias.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { return }
+            try requireNotReserved(trimmed)
+            guard let vault = cache else { throw EuError.locked }
+            let taken = vault.items.flatMap { [$0.name] + $0.aliases }.map { $0.lowercased() }
+            guard !taken.contains(trimmed.lowercased()) else { throw EuError.badInput("名称或别名重复") }
+            var next = vault
+            next.items = vault.items.map {
+                $0.id == id ? VaultItem(id: id, name: $0.name, aliases: $0.aliases + [trimmed], secret: $0.secret, note: $0.note) : $0
+            }
+            try saveLocked(next)
         }
-        try save(next)
     }
 
     func matchOrNull(_ requestName: String) -> VaultItem? {
@@ -367,55 +400,57 @@ final class VaultRepository {
     /// 同一用户名出现在多条候选上时整批不记别名（语义歧义交人工）。
     @discardableResult
     func importEntries(_ entries: [ImportCandidate]) throws -> ImportMergeResult {
-        guard let vault = cache else { throw EuError.locked }
-        var taken = Set(vault.items.flatMap { [$0.name] + $0.aliases }.map { $0.lowercased() })
-        let byName = Dictionary(uniqueKeysWithValues: vault.items.map { ($0.name.lowercased(), $0) })
-        var shared = Set<String>()
-        var seen = Set<String>()
-        for e in entries {
-            for a in e.aliases.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }).filter({ !$0.isEmpty }) {
-                if !seen.insert(a).inserted { shared.insert(a) }
-            }
-        }
-        var next = vault.items
-        var r = ImportMergeResult()
-        for e in entries {
-            let name = e.name.trimmingCharacters(in: .whitespaces)
-            // 保留名与空名整条跳过：导入是批量动作，不该因一条坏名中断整批。
-            if name.isEmpty || ReservedItem.isReserved(name)
-                || (e.secret.trimmingCharacters(in: .whitespaces).isEmpty
-                    && e.note.trimmingCharacters(in: .whitespaces).isEmpty) {
-                r.skippedName += 1
-                continue
-            }
-            if let existing = byName[name.lowercased()] {
-                if existing.note.trimmingCharacters(in: .whitespaces).isEmpty
-                    && !e.note.trimmingCharacters(in: .whitespaces).isEmpty,
-                   let at = next.firstIndex(where: { $0.id == existing.id }) {
-                    next[at] = VaultItem(id: existing.id, name: existing.name,
-                                         aliases: existing.aliases, secret: existing.secret, note: e.note)
-                    r.backfilled += 1
+        try withLock {
+            guard let vault = cache else { throw EuError.locked }
+            var taken = Set(vault.items.flatMap { [$0.name] + $0.aliases }.map { $0.lowercased() })
+            let byName = Dictionary(uniqueKeysWithValues: vault.items.map { ($0.name.lowercased(), $0) })
+            var shared = Set<String>()
+            var seen = Set<String>()
+            for e in entries {
+                for a in e.aliases.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }).filter({ !$0.isEmpty }) {
+                    if !seen.insert(a).inserted { shared.insert(a) }
                 }
-                r.skippedName += 1
-                continue
             }
-            if taken.contains(name.lowercased()) {
-                r.skippedName += 1
-                continue
+            var next = vault.items
+            var r = ImportMergeResult()
+            for e in entries {
+                let name = e.name.trimmingCharacters(in: .whitespaces)
+                // 保留名与空名整条跳过：导入是批量动作，不该因一条坏名中断整批。
+                if name.isEmpty || ReservedItem.isReserved(name)
+                    || (e.secret.trimmingCharacters(in: .whitespaces).isEmpty
+                        && e.note.trimmingCharacters(in: .whitespaces).isEmpty) {
+                    r.skippedName += 1
+                    continue
+                }
+                if let existing = byName[name.lowercased()] {
+                    if existing.note.trimmingCharacters(in: .whitespaces).isEmpty
+                        && !e.note.trimmingCharacters(in: .whitespaces).isEmpty,
+                       let at = next.firstIndex(where: { $0.id == existing.id }) {
+                        next[at] = VaultItem(id: existing.id, name: existing.name,
+                                             aliases: existing.aliases, secret: existing.secret, note: e.note)
+                        r.backfilled += 1
+                    }
+                    r.skippedName += 1
+                    continue
+                }
+                if taken.contains(name.lowercased()) {
+                    r.skippedName += 1
+                    continue
+                }
+                let wanted = e.aliases.map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty && $0.lowercased() != name.lowercased() && !ReservedItem.isReserved($0) }
+                let kept = wanted.filter { !shared.contains($0.lowercased()) && !taken.contains($0.lowercased()) }
+                r.droppedAliases += wanted.count - kept.count
+                next.append(VaultItem(id: UUID().uuidString, name: name, aliases: kept, secret: e.secret, note: e.note))
+                taken.insert(name.lowercased())
+                kept.forEach { taken.insert($0.lowercased()) }
+                r.imported += 1
             }
-            let wanted = e.aliases.map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && $0.lowercased() != name.lowercased() && !ReservedItem.isReserved($0) }
-            let kept = wanted.filter { !shared.contains($0.lowercased()) && !taken.contains($0.lowercased()) }
-            r.droppedAliases += wanted.count - kept.count
-            next.append(VaultItem(id: UUID().uuidString, name: name, aliases: kept, secret: e.secret, note: e.note))
-            taken.insert(name.lowercased())
-            kept.forEach { taken.insert($0.lowercased()) }
-            r.imported += 1
+            if r.imported > 0 || r.backfilled > 0 {
+                try saveLocked(VaultPlaintext(items: next, vaultId: vault.vaultId))
+            }
+            return r
         }
-        if r.imported > 0 || r.backfilled > 0 {
-            try save(VaultPlaintext(items: next, vaultId: vault.vaultId))
-        }
-        return r
     }
 
     func exportBytes() -> Data? { try? Data(contentsOf: file) }
@@ -430,19 +465,18 @@ final class VaultRepository {
         return try VaultCrypto.deriveKey(recovery: recovery, salt: salt, ops: parsed.ops, memKiB: parsed.memKiB)
     }
 
-    private func openWithDerived(_ derived: Data) throws {
-        var derivedCopy = derived
+    private func openWithDerived(_ derived: inout Data) throws {
         let parsed = try readFile()
         guard let nonce = VaultCrypto.unb64(parsed.nonce),
               let ciphertext = VaultCrypto.unb64(parsed.ciphertext) else {
-            derivedCopy.resetBytes(in: 0..<derivedCopy.count)
+            derived.resetBytes(in: 0..<derived.count)
             throw EuError.badInput("保险库文件损坏")
         }
         var plain: Data
         do {
-            plain = try VaultCrypto.decryptVault(key: derivedCopy, nonce: nonce, ciphertext: ciphertext)
+            plain = try VaultCrypto.decryptVault(key: derived, nonce: nonce, ciphertext: ciphertext)
         } catch {
-            derivedCopy.resetBytes(in: 0..<derivedCopy.count)
+            derived.resetBytes(in: 0..<derived.count)
             throw error
         }
         defer { plain.resetBytes(in: 0..<plain.count) }
@@ -450,20 +484,22 @@ final class VaultRepository {
         do {
             decoded = try JSONDecoder().decode(VaultPlaintext.self, from: plain)
         } catch {
-            derivedCopy.resetBytes(in: 0..<derivedCopy.count)
+            derived.resetBytes(in: 0..<derived.count)
             throw error
         }
-        if let count = key?.count { key?.resetBytes(in: 0..<count) }
-        key = derivedCopy
-        cache = decoded
-        // 老库没有 vault_id：解锁时补一个并落盘，之后配对就能声明租户（对齐安卓）。
-        if decoded.vaultId.isEmpty {
-            decoded.vaultId = UUID().uuidString
-            try save(decoded)
+        try withLock {
+            if let count = key?.count { key?.resetBytes(in: 0..<count) }
+            key = derived
+            cache = decoded
+            // 老库没有 vault_id：解锁时补一个并落盘，之后配对就能声明租户（对齐安卓）。
+            if decoded.vaultId.isEmpty {
+                decoded.vaultId = UUID().uuidString
+                try saveLocked(decoded)
+            }
         }
     }
 
-    private func save(_ next: VaultPlaintext) throws {
+    private func saveLocked(_ next: VaultPlaintext) throws {
         guard let k = key else { throw EuError.locked }
         var salt = Data(count: 16)
         var ops = 3, memKiB = 64 * 1024

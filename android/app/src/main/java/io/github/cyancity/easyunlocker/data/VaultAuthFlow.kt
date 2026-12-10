@@ -172,4 +172,13 @@ object VaultAuthFlow {
         isOnboarding: Boolean,
         canFingerprint: Boolean,
     ): Boolean = isUnlocked && !isOnboarding && !canFingerprint
+
+    /**
+     * Guards async main-thread UI callbacks against resurrecting an unlocked screen after lock().
+     */
+    fun shouldApplyUnlockedUiUpdate(
+        isUnlocked: Boolean,
+        startedLockGen: Int,
+        currentLockGen: Int,
+    ): Boolean = isUnlocked && startedLockGen == currentLockGen
 }

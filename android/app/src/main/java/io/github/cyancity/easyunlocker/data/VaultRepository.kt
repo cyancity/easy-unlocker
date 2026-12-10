@@ -358,7 +358,12 @@ class VaultRepository internal constructor(
             plain.fill(0)
         }
         // 解密校验通过后才覆盖原库并作废旧密码包和旧指纹封存，避免输错恢复码毁掉原库。
-        file.writeBytes(raw)
+        try {
+            file.writeBytes(raw)
+        } catch (e: Throwable) {
+            derived.fill(0)
+            throw e
+        }
         passwordWrap.clear()
         wrap.clear()
         key?.fill(0)

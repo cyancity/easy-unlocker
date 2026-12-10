@@ -48,6 +48,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class Screen { Setup, SetupSecurity, Unlock, Vault, Item, Edit, Pair, Pairings, Settings, Pending, Approved, History, HistoryDetail, Import, Devices, Scan }
 
@@ -148,6 +149,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 待导入条目（含明文密码）。只活在内存里，绝不进 UiState / 日志 / 文件。 */
     private var pendingImport: List<ImportCandidate> = emptyList()
     private var sealRequestSeq = 0
+    private val lockGen = AtomicInteger(0)
 
     init {
         // 库每次落盘都把密文推一份到当前网关：broker 只保管 blob，桌面端拿它+恢复码/密码本地解开。
@@ -363,6 +365,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun lock() {
         if (vaultHold > 0) return
+        lockGen.incrementAndGet()
         repo.lock()
         clearImport()
         _state.value = _state.value.copy(
@@ -391,8 +394,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun createVault(authSucceeded: Boolean = true, biometricUnavailableReason: String = "") {
         val code = _state.value.recoveryPreview
+        val gen = lockGen.get()
         bg {
             val sealOutcome = repo.create(code, sealBiometric = authSucceeded)
+            if (lockGen.get() != gen) {
+                repo.lock()
+                return@bg
+            }
             val decision = VaultAuthFlow.decideAfterCreate(
                 sealOutcome = sealOutcome,
                 authSucceeded = authSucceeded,
@@ -403,35 +411,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 decision.biometricSealError
             }
-            main.post { applyPostAuth(decision, preferred = Screen.Vault, toastOverride = toast) }
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                applyPostAuth(decision, preferred = Screen.Vault, toastOverride = toast)
+            }
         }
     }
 
     fun unlock(code: String) {
         val urgent = _state.value.fromNotification || _state.value.pending.isNotEmpty()
+        val gen = lockGen.get()
         bg {
             repo.unlock(code)
+            if (lockGen.get() != gen) {
+                repo.lock()
+                return@bg
+            }
             val decision = VaultAuthFlow.decideAfterUnlock(
                 via = UnlockMethod.RECOVERY,
                 canFingerprint = repo.canFingerprint(),
                 hasPassword = repo.hasPassword(),
                 hasPendingOrNotification = urgent,
             )
-            main.post { applyPostAuth(decision) }
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                applyPostAuth(decision)
+            }
         }
     }
 
     fun unlockWithPassword(password: String) {
         val urgent = _state.value.fromNotification || _state.value.pending.isNotEmpty()
+        val gen = lockGen.get()
         bg {
             repo.unlockWithPassword(password)
+            if (lockGen.get() != gen) {
+                repo.lock()
+                return@bg
+            }
             val decision = VaultAuthFlow.decideAfterUnlock(
                 via = UnlockMethod.PASSWORD,
                 canFingerprint = repo.canFingerprint(),
                 hasPassword = repo.hasPassword(),
                 hasPendingOrNotification = urgent,
             )
-            main.post { applyPostAuth(decision) }
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                applyPostAuth(decision)
+            }
         }
     }
 
@@ -442,10 +469,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun sealBiometricAfterAuth() {
+        val gen = lockGen.get()
         bg {
             val outcome = repo.sealBiometricWrap()
             val ready = repo.canFingerprint()
             main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 when (outcome) {
                     BiometricSealOutcome.Sealed -> _state.value = _state.value.copy(
                         canFingerprint = ready,
@@ -474,6 +503,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onBiometricSealCancelled(reason: String = "") {
+        if (!repo.isUnlocked()) return
         val msg = VaultAuthFlow.formatBiometricCancelMessage(reason)
         _state.value = _state.value.copy(
             canFingerprint = repo.canFingerprint(),
@@ -483,6 +513,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onBiometricSealUnavailable(reason: String) {
+        if (!repo.isUnlocked()) return
         val msg = reason.ifBlank { "当前设备未录入指纹或未开启锁屏，暂无法启用指纹封存" }
         _state.value = _state.value.copy(
             canFingerprint = repo.canFingerprint(),
@@ -497,11 +528,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _state.value = _state.value.copy(formError = "")
+        val gen = lockGen.get()
         bg {
             repo.setPassword(password)
+            if (lockGen.get() != gen) return@bg
             pushVaultQuiet()
             val hasBio = repo.canFingerprint()
             main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 openVault(Screen.Vault)
                 _state.value = _state.value.copy(
                     hasPassword = true,
@@ -513,6 +547,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun skipOnboardingPassword() {
+        if (!repo.isUnlocked()) return
         val hasBio = repo.canFingerprint()
         openVault(Screen.Vault)
         _state.value = _state.value.copy(
@@ -529,6 +564,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         preferred: Screen? = null,
         toastOverride: String? = null,
     ) {
+        if (!repo.isUnlocked()) return
         val nextSealReq = if (decision.shouldAutoPromptBiometricSeal) ++sealRequestSeq else 0
         if (decision.destination == PostAuthDestination.SECURITY_ONBOARDING) {
             pushVaultQuiet()
@@ -550,6 +586,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         openVault(preferred)
+        if (!repo.isUnlocked()) return
         _state.value = _state.value.copy(
             biometricSealError = decision.biometricSealError,
             biometricSealRequestId = nextSealReq,
@@ -559,11 +596,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 解锁密码：批准时的兜底认证。设/改只在已解锁状态下进行。 */
     fun setPassword(password: String) {
+        val gen = lockGen.get()
         bg {
             repo.setPassword(password)
+            if (lockGen.get() != gen) return@bg
             // password.wrap 是 wrap 文件不是 vault 写——persist 不会触发 onSaved，得手推。
             pushVaultQuiet()
             main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 _state.value = _state.value.copy(hasPassword = true, toast = "解锁密码已设置")
             }
         }
@@ -609,13 +649,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun unlockWithFingerprint() {
+        val gen = lockGen.get()
         bg {
             repo.unlockWithFingerprint()
-            main.post { openVault() }
+            if (lockGen.get() != gen) {
+                repo.lock()
+                return@bg
+            }
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                openVault()
+            }
         }
     }
 
     private fun openVault(preferred: Screen? = null) {
+        if (!repo.isUnlocked()) return
         // 开库即推一次密文上 broker：老库/换机库可能从没同步过，桌面端解锁全靠它。
         pushVaultQuiet()
         val wantPending = preferred == Screen.Pending ||
@@ -763,8 +812,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 覆盖式导入：写入备份文件、作废旧密码包与旧指纹封存，再用这份备份的恢复码解锁。 */
     fun confirmVaultImport(code: String) {
         val raw = pendingVaultBytes ?: return
+        val gen = lockGen.get()
         bg {
             repo.importBytes(raw, code)
+            if (lockGen.get() != gen) {
+                repo.lock()
+                return@bg
+            }
             val decision = VaultAuthFlow.decideAfterImport(
                 canFingerprint = repo.canFingerprint(),
                 hasPassword = repo.hasPassword(),
@@ -772,6 +826,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             main.post {
                 pendingVaultBytes = null
                 _state.value = _state.value.copy(vaultImportPrompt = false)
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 applyPostAuth(decision, preferred = Screen.Vault, toastOverride = "备份已导入，请启用指纹并设置解锁密码")
             }
         }

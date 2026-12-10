@@ -268,4 +268,29 @@ class VaultAuthFlowTest {
         assertNotNull(VaultAuthFlow.validatePassword("123456", "123457"))
         assertNull(VaultAuthFlow.validatePassword("123456", "123456"))
     }
+
+    @Test
+    fun lockedVaultBlocksAsyncUiResurrectionAndPostLockOperations() {
+        // Guard rejects UI resurrection if vault was locked or lockGen advanced mid-flight.
+        assertTrue(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = true, startedLockGen = 3, currentLockGen = 3))
+        assertFalse(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = false, startedLockGen = 3, currentLockGen = 3))
+        assertFalse(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = true, startedLockGen = 3, currentLockGen = 4))
+        assertFalse(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = false, startedLockGen = 3, currentLockGen = 4))
+
+        val dir = tmp.newFolder("lock-guard")
+        val wrap = AuthGatedKeyWrap().apply { authenticated = true }
+        val repo = VaultRepository(dir, null, wrap, PasswordWrap(File(dir, "password.wrap")))
+        repo.create(VaultCrypto.newRecoveryCode(), sealBiometric = false)
+        assertTrue(repo.isUnlocked())
+
+        // Simulate backgrounding/lock while async follow-up runs.
+        repo.lock()
+        assertFalse(repo.isUnlocked())
+        assertTrue(repo.sealBiometricWrap() is BiometricSealOutcome.Failed)
+        assertFalse(repo.canFingerprint())
+        assertThrows(IllegalStateException::class.java) {
+            repo.setPassword("secret123")
+        }
+        assertFalse(repo.hasPassword())
+    }
 }

@@ -8,7 +8,7 @@ final class EasyUnlockerUITests: XCTestCase {
 
     static let broker = "http://127.0.0.1:8787" // 模拟器走宿主机回环；真机验收改成跑 Broker 那台机器的 LAN IP
     static let pairToken = "e2e-pair-token" // pairing token 既配对也能发请求
-    static let unlockPw = "happy" // 真机库当前密码；改了要同步这里
+    static let unlockPw = "happy123" // 真机库当前密码（>= 6 位）；改了要同步这里
     static let sealKey = "O_NBb8UJowePx5TyCKFinsv9CGxmbf3BLZLsk7_peY4" // X25519 raw-url b64
     static var tag = "ui-req" // 每个用例覆盖成唯一值，pending 卡只认它
     /// 请求方设备 token——经「生成配对码→pair-claim」拿到，和 app 同租户。

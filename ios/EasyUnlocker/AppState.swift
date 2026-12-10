@@ -66,6 +66,9 @@ final class AppState: ObservableObject {
     private var pollTask: Task<Void, Never>? = nil
     /// 待批准审批期间的引用计数：锁住不让后台切走自动上锁。
     private var vaultHold = 0
+    private var lockPendingAfterHold = false
+    private var biometricSealInFlight = false
+    private var lockGen = 0
     private var pushToken = ""
     private var toastGen = 0
 
@@ -109,12 +112,14 @@ final class AppState: ObservableObject {
 
     func createVault() {
         let code = recoveryPreview
+        let gen = lockGen
         holdVault()
         confirmAuth(
             "启用 \(biometryName) 封存并创建保险库",
             onCancel: { [weak self] reason in
                 guard let self else { return }
                 self.releaseVault()
+                guard self.lockGen == gen else { return }
                 let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
                 let msg = trimmed.isEmpty
                     ? "已取消 \(self.biometryName) 确认，保险库尚未创建"
@@ -130,6 +135,11 @@ final class AppState: ObservableObject {
                             try self.repo.create(recoveryCode: code, sealBiometric: false)
                         }.value
                         self.releaseVault()
+                        if self.lockGen != gen {
+                            self.repo.lock()
+                            return
+                        }
+                        guard self.repo.isUnlocked() else { return }
                         let decision = VaultAuthFlow.decideAfterCreate(
                             sealOutcome: outcome,
                             authSucceeded: false,
@@ -139,7 +149,7 @@ final class AppState: ObservableObject {
                         self.applyPostAuth(decision, toastOverride: decision.biometricSealError)
                     } catch {
                         self.releaseVault()
-                        self.showToast(error.localizedDescription)
+                        if self.lockGen == gen { self.showToast(error.localizedDescription) }
                     }
                 }
             }
@@ -152,6 +162,11 @@ final class AppState: ObservableObject {
                         try self.repo.create(recoveryCode: code, sealBiometric: shouldSeal)
                     }.value
                     self.releaseVault()
+                    if self.lockGen != gen {
+                        self.repo.lock()
+                        return
+                    }
+                    guard self.repo.isUnlocked() else { return }
                     let decision = VaultAuthFlow.decideAfterCreate(
                         sealOutcome: outcome,
                         authSucceeded: true,
@@ -168,7 +183,7 @@ final class AppState: ObservableObject {
                     self.applyPostAuth(decision, toastOverride: toast)
                 } catch {
                     self.releaseVault()
-                    self.showToast(error.localizedDescription)
+                    if self.lockGen == gen { self.showToast(error.localizedDescription) }
                 }
             }
         }
@@ -176,9 +191,15 @@ final class AppState: ObservableObject {
 
     func unlock(recoveryCode: String) {
         let hasPendingNow = !pending.isEmpty
+        let gen = lockGen
         Task {
             do {
                 try await Task.detached { try self.repo.unlock(recoveryCode: recoveryCode) }.value
+                if lockGen != gen {
+                    repo.lock()
+                    return
+                }
+                guard repo.isUnlocked() else { return }
                 let decision = VaultAuthFlow.decideAfterUnlock(
                     via: .recovery,
                     canFingerprint: !Self.uiTesting && repo.canFingerprint(),
@@ -186,24 +207,40 @@ final class AppState: ObservableObject {
                     hasPending: hasPendingNow
                 )
                 applyPostAuth(decision)
-            } catch { showToast(error.localizedDescription) }
+            } catch {
+                if lockGen == gen { showToast(error.localizedDescription) }
+            }
         }
     }
 
     func unlockWithFingerprint() {
+        let gen = lockGen
         Task {
             do {
                 try await Task.detached { try self.repo.unlockWithFingerprint() }.value
+                if lockGen != gen {
+                    repo.lock()
+                    return
+                }
+                guard repo.isUnlocked() else { return }
                 openVault()
-            } catch { showToast(error.localizedDescription) }
+            } catch {
+                if lockGen == gen { showToast(error.localizedDescription) }
+            }
         }
     }
 
     func unlockWithPassword(_ password: String) {
         let hasPendingNow = !pending.isEmpty
+        let gen = lockGen
         Task {
             do {
                 try await Task.detached { try self.repo.unlockWithPassword(password) }.value
+                if lockGen != gen {
+                    repo.lock()
+                    return
+                }
+                guard repo.isUnlocked() else { return }
                 let decision = VaultAuthFlow.decideAfterUnlock(
                     via: .password,
                     canFingerprint: !Self.uiTesting && repo.canFingerprint(),
@@ -211,22 +248,30 @@ final class AppState: ObservableObject {
                     hasPending: hasPendingNow
                 )
                 applyPostAuth(decision)
-            } catch { showToast(error.localizedDescription) }
+            } catch {
+                if lockGen == gen { showToast(error.localizedDescription) }
+            }
         }
     }
 
     func enableBiometricSeal(auto: Bool = false) {
         if Self.uiTesting { return }
+        guard !biometricSealInFlight else { return }
         if canFingerprint {
             if !auto { showToast("\(biometryName) 封存已启用") }
             return
         }
+        guard repo.isUnlocked() else { return }
+        biometricSealInFlight = true
+        let gen = lockGen
         holdVault()
         confirmAuth(
             "启用 \(biometryName) 快速解锁",
             onCancel: { [weak self] reason in
                 guard let self else { return }
+                self.biometricSealInFlight = false
                 self.releaseVault()
+                guard self.repo.isUnlocked(), self.lockGen == gen else { return }
                 let msg = VaultAuthFlow.formatBiometricCancelMessage(reason, biometryName: self.biometryName)
                 self.canFingerprint = !Self.uiTesting && self.repo.canFingerprint()
                 self.biometricSealError = msg
@@ -234,7 +279,9 @@ final class AppState: ObservableObject {
             },
             onUnavailable: { [weak self] in
                 guard let self else { return }
+                self.biometricSealInFlight = false
                 self.releaseVault()
+                guard self.repo.isUnlocked(), self.lockGen == gen else { return }
                 let msg = "当前设备未开启或未录入 \(self.biometryName)，暂无法启用生物识别封存"
                 self.canFingerprint = !Self.uiTesting && self.repo.canFingerprint()
                 self.biometricSealError = msg
@@ -244,7 +291,9 @@ final class AppState: ObservableObject {
             Task { [weak self] in
                 guard let self else { return }
                 let outcome = await Task.detached { self.repo.sealBiometricWrap() }.value
+                self.biometricSealInFlight = false
                 self.releaseVault()
+                guard self.repo.isUnlocked(), self.lockGen == gen else { return }
                 self.applyBiometricSealOutcome(outcome)
             }
         }
@@ -273,16 +322,22 @@ final class AppState: ObservableObject {
         if let err = VaultAuthFlow.validatePassword(password, confirm: confirm) {
             return err
         }
+        guard repo.isUnlocked() else { return "库已锁上，请先解锁" }
+        let gen = lockGen
+        holdVault()
         Task {
             do {
                 try await Task.detached { try self.repo.setPassword(password) }.value
+                releaseVault()
+                guard repo.isUnlocked(), lockGen == gen else { return }
                 hasPassword = true
                 needsSecurityOnboarding = false
                 let bioReady = !Self.uiTesting && repo.canFingerprint()
                 canFingerprint = bioReady
                 showToast(bioReady ? "保险库已就绪：已启用 \(biometryName) 和解锁密码" : "解锁密码已设置（可随时启用 \(biometryName) 封存）")
             } catch {
-                showToast(error.localizedDescription)
+                releaseVault()
+                if lockGen == gen { showToast(error.localizedDescription) }
             }
         }
         return nil
@@ -298,12 +353,16 @@ final class AppState: ObservableObject {
     }
 
     func setPassword(_ password: String) {
+        let gen = lockGen
         Task {
             do {
                 try await Task.detached { try self.repo.setPassword(password) }.value
+                guard repo.isUnlocked(), lockGen == gen else { return }
                 hasPassword = true
                 showToast("解锁密码已设置")
-            } catch { showToast(error.localizedDescription) }
+            } catch {
+                if lockGen == gen { showToast(error.localizedDescription) }
+            }
         }
     }
 
@@ -314,7 +373,12 @@ final class AppState: ObservableObject {
     }
 
     func lock() {
-        if vaultHold > 0 { return }
+        if vaultHold > 0 {
+            lockPendingAfterHold = true
+            return
+        }
+        lockPendingAfterHold = false
+        lockGen += 1
         repo.lock()
         unlocked = false
         items = []
@@ -407,6 +471,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyPostAuth(_ decision: PostAuthDecision, toastOverride: String? = nil) {
+        guard repo.isUnlocked() else { return }
         let showOnboarding = decision.destination == .securityOnboarding
             && (!Self.uiTesting || decision.onboardingSource == .create)
         openVault(
@@ -426,6 +491,7 @@ final class AppState: ObservableObject {
         sealError: String = "",
         toastOverride: String? = nil
     ) {
+        guard repo.isUnlocked() else { return }
         vaultExists = true
         unlocked = true
         recoveryPreview = ""
@@ -840,6 +906,10 @@ final class AppState: ObservableObject {
     private func holdVault() { vaultHold += 1 }
     private func releaseVault() {
         vaultHold = max(0, vaultHold - 1)
+        if vaultHold == 0 && lockPendingAfterHold {
+            lockPendingAfterHold = false
+            lock()
+        }
     }
 
     /// 表单弹层持锁：就地新建期间用户会切去密码管理器复制密钥，不能被「切后台即上锁」打断。

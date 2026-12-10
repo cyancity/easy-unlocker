@@ -37,6 +37,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
@@ -51,6 +52,7 @@ import java.io.File
 class MainActivity : FragmentActivity() {
     private val vm: AppViewModel by viewModels()
     private var authenticating = false
+    private var lockAfterAuth = false
 
     /** 文件选择/保存会让 Activity 走一次 onStop，期间不能锁库，否则拿回结果时库已上锁。 */
     private var picking = false
@@ -114,7 +116,11 @@ class MainActivity : FragmentActivity() {
             }
             override fun onStop(owner: LifecycleOwner) {
                 vm.stopWatching()
-                if (!authenticating && !picking) vm.lock()
+                if (authenticating) {
+                    lockAfterAuth = true
+                } else if (!picking) {
+                    vm.lock()
+                }
             }
         })
         handleDeepLink(intent)
@@ -206,7 +212,14 @@ class MainActivity : FragmentActivity() {
                         pickVault.launch(arrayOf("*/*"))
                     },
                     onUnlock = { code -> vm.unlock(code) },
-                    onFingerprint = { confirmBiometric("指纹解锁") { _ -> vm.unlockWithFingerprint() } },
+                    onFingerprint = {
+                        confirmBiometric(
+                            title = "指纹解锁",
+                            onUnavailable = {
+                                vm.toast("当前设备未录入指纹或未开启锁屏，请改用解锁密码或恢复码解锁")
+                            },
+                        ) { _ -> vm.unlockWithFingerprint() }
+                    },
                     onUnlockPassword = { pw -> vm.unlockWithPassword(pw) },
                     onGo = vm::go,
                     onOpenItem = vm::openItem,
@@ -464,6 +477,7 @@ class MainActivity : FragmentActivity() {
         onUnavailable: (() -> Unit)? = null,
         onOk: (String) -> Unit,
     ) {
+        if (authenticating) return
         val manager = BiometricManager.from(this)
         val authenticators = if (requireBiometric) {
             BiometricManager.Authenticators.BIOMETRIC_STRONG
@@ -493,6 +507,7 @@ class MainActivity : FragmentActivity() {
         if (prepareWrapKey) {
             vm.prepareBiometricKey()
         }
+        lockAfterAuth = false
         authenticating = true
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
@@ -503,13 +518,24 @@ class MainActivity : FragmentActivity() {
                     typeDeviceCredential = BiometricPrompt.AUTHENTICATION_RESULT_TYPE_DEVICE_CREDENTIAL,
                     requireBiometric = requireBiometric,
                 )
-                onOk(authVia)
+                val shouldLock = lockAfterAuth || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                if (!shouldLock) {
+                    onOk(authVia)
+                }
                 authenticating = false
+                if (shouldLock || lockAfterAuth || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    lockAfterAuth = false
+                    vm.lock()
+                }
             }
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                 authenticating = false
                 skipUnlockVisual = false
                 onError?.invoke(errString.toString())
+                if (lockAfterAuth || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    lockAfterAuth = false
+                    vm.lock()
+                }
             }
         })
         val infoBuilder = BiometricPrompt.PromptInfo.Builder()

@@ -457,5 +457,76 @@ final class EasyUnlockerTests: XCTestCase {
         state.skipOnboardingPassword()
         XCTAssertFalse(state.needsSecurityOnboarding)
         XCTAssertTrue(state.toast.contains("设置"))
+
+        // Locked vault rejects onboarding password submission.
+        XCTAssertNotNil(state.completeOnboardingWithPassword("secret123", confirm: "secret123"))
+
+        // Deferred lock during active hold fires immediately when hold is released.
+        let code = VaultCrypto.newRecoveryCode()
+        try repo.create(recoveryCode: code, sealBiometric: false)
+        state.unlocked = true
+        state.needsSecurityOnboarding = true
+        state.holdVaultForSheet()
+        state.lock()
+        XCTAssertTrue(state.unlocked, "lock should defer while vaultHold > 0")
+        XCTAssertTrue(repo.isUnlocked())
+        state.releaseVaultForSheet()
+        XCTAssertFalse(state.unlocked, "deferred lock must fire immediately once vaultHold reaches 0")
+        XCTAssertFalse(state.needsSecurityOnboarding)
+        XCTAssertFalse(repo.isUnlocked())
+    }
+
+    func testVaultRepositorySetPasswordValidationAndConcurrentLockSafety() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let baseDir = root.appendingPathComponent("app-support", isDirectory: true)
+        let docsDir = root.appendingPathComponent("docs", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let wrap = FakeKeyWrap()
+        let repo = VaultRepository(baseDir: baseDir, publicDocsDir: docsDir, wrap: wrap)
+        let code = VaultCrypto.newRecoveryCode()
+        try repo.create(recoveryCode: code, sealBiometric: false)
+
+        // setPassword rejects empty, whitespace-only, and short (< 6) passwords.
+        XCTAssertThrowsError(try repo.setPassword(""))
+        XCTAssertThrowsError(try repo.setPassword("      "))
+        XCTAssertThrowsError(try repo.setPassword("12345"))
+        XCTAssertFalse(repo.hasPassword())
+
+        // Valid >= 6 char password succeeds and unlocks cleanly.
+        XCTAssertNoThrow(try repo.setPassword("secret123"))
+        XCTAssertTrue(repo.hasPassword())
+        XCTAssertTrue(repo.verifyPassword("secret123"))
+        repo.lock()
+        XCTAssertNoThrow(try repo.unlockWithPassword("secret123"))
+        XCTAssertTrue(repo.isUnlocked())
+
+        // Concurrent lock/read/seal stress test must not crash or leave unlocked state after final lock.
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "vault-concurrency-test", attributes: .concurrent)
+        for i in 0..<24 {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                if i % 3 == 0 {
+                    repo.lock()
+                } else if i % 3 == 1 {
+                    _ = repo.isUnlocked()
+                    _ = repo.items()
+                    _ = repo.vaultId()
+                } else {
+                    _ = repo.sealBiometricWrap()
+                }
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        repo.lock()
+        XCTAssertFalse(repo.isUnlocked())
+        if case .failed = repo.sealBiometricWrap() {
+            // expected when locked
+        } else {
+            XCTFail("sealBiometricWrap must fail when locked")
+        }
     }
 }
