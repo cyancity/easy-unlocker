@@ -172,3 +172,92 @@ func TestWriteConfigRejectsInvalidInputs(t *testing.T) {
 		t.Fatalf("invalid inputs should not create config file: %v", err)
 	}
 }
+
+func TestWriteConfigF9PreservesStricterReadOnlyMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX 0400 mode check")
+	}
+	path := filepath.Join(t.TempDir(), "config")
+	initial := "# mine\nrequester=me\nbroker_url=https://old.example.com\npairing_token=old\n"
+	if err := os.WriteFile(path, []byte(initial), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteConfig(path, "https://new.example.com", "newtok"); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Mode().Perm() != before.Mode().Perm() {
+		t.Fatalf("mode changed from %o to %o, want %o preserved", before.Mode().Perm(), after.Mode().Perm(), before.Mode().Perm())
+	}
+}
+
+func TestWriteConfigF10RemovesInvalidLineSoConfigReloads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	initial := "# header\nrequester=dev@example\nbroker_url=https://old.example.com\npairing_token=old\nthis line is broken\nlease=2h\n"
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EASY_UNLOCKER_BROKER_URL", "")
+	t.Setenv("EASY_UNLOCKER_PAIRING_TOKEN", "")
+	t.Setenv("EASY_UNLOCKER_REQUESTER", "")
+
+	if _, err := LoadSettings(path); err == nil {
+		t.Fatal("expected broken config to fail LoadSettings before re-pair")
+	}
+	if err := WriteConfig(path, "https://new.example.com", "newtok"); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	settings, err := LoadSettings(path)
+	if err != nil {
+		t.Fatalf("LoadSettings after WriteConfig failed: %v", err)
+	}
+	if settings.BrokerURL != "https://new.example.com" || settings.PairingToken != "newtok" || settings.Requester != "dev@example" {
+		t.Fatalf("unexpected settings after repair: %+v", settings)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "this line is broken") {
+		t.Fatalf("invalid line was not removed: %s", raw)
+	}
+	if !strings.Contains(string(raw), "lease=2h") || !strings.Contains(string(raw), "# header") {
+		t.Fatalf("valid keys/comments lost during repair: %s", raw)
+	}
+}
+
+func TestWriteConfigF11RejectsQuotesAndControlChars(t *testing.T) {
+	cases := []struct {
+		name   string
+		broker string
+		token  string
+	}{
+		{"double-quoted-token", "https://broker.example.com", `"tok-with-quotes"`},
+		{"single-quoted-token", "https://broker.example.com", `'abc'`},
+		{"quoted-broker", `"https://broker.example.com"`, "tok"},
+		{"nel-control-char", "https://broker.example.com", "tok\u0085"},
+		{"space-in-token", "https://broker.example.com", "tok value"},
+		{"null-byte", "https://broker.example.com", "tok\x00x"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config")
+			if err := WriteConfig(path, tc.broker, tc.token); err == nil {
+				t.Fatalf("expected WriteConfig to reject %s (%q, %q)", tc.name, tc.broker, tc.token)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("rejected input created config file")
+			}
+		})
+	}
+}
