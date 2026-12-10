@@ -163,4 +163,124 @@ final class EasyUnlockerTests: XCTestCase {
         XCTAssertFalse(repo.inspectLegacyRecoveryFiles().hasLegacyFiles)
         XCTAssertTrue(repo.exists())
     }
+
+    @MainActor
+    func testLegacyRecoveryGateRejectsLockedWithPasswordOrBiometryAndAllowsRecoveryOnly() {
+        // Locked with password or biometry: must forbid viewing in locked state.
+        XCTAssertEqual(
+            LegacyRecoveryGate.evaluateAccess(isUnlocked: false, hasPassword: true, canFingerprint: false),
+            .requireVaultUnlock
+        )
+        XCTAssertEqual(
+            LegacyRecoveryGate.evaluateAccess(isUnlocked: false, hasPassword: false, canFingerprint: true),
+            .requireVaultUnlock
+        )
+        if case .reject = LegacyRecoveryGate.resolveDecision(
+            isUnlocked: false,
+            hasPassword: true,
+            canFingerprint: false,
+            authVia: LegacyRecoveryGate.authLocal
+        ) {} else {
+            XCTFail("expected reject when locked with password")
+        }
+        if case .reject = LegacyRecoveryGate.resolveDecision(
+            isUnlocked: false,
+            hasPassword: true,
+            canFingerprint: false,
+            authVia: LegacyRecoveryGate.authNone
+        ) {} else {
+            XCTFail("expected reject when locked with password and empty authVia")
+        }
+        if case .reject = LegacyRecoveryGate.resolveDecision(
+            isUnlocked: false,
+            hasPassword: false,
+            canFingerprint: true,
+            authVia: LegacyRecoveryGate.authLocal
+        ) {} else {
+            XCTFail("expected reject when locked with biometry")
+        }
+
+        // Locked with recovery code as the sole unlock path: allow local auth or no-lockscreen fallback with note.
+        XCTAssertEqual(
+            LegacyRecoveryGate.evaluateAccess(isUnlocked: false, hasPassword: false, canFingerprint: false),
+            .requireLocalAuth
+        )
+        XCTAssertEqual(
+            LegacyRecoveryGate.resolveDecision(
+                isUnlocked: false,
+                hasPassword: false,
+                canFingerprint: false,
+                authVia: LegacyRecoveryGate.authLocal
+            ),
+            .allow(noLockscreenNote: false)
+        )
+        XCTAssertEqual(
+            LegacyRecoveryGate.resolveDecision(
+                isUnlocked: false,
+                hasPassword: false,
+                canFingerprint: false,
+                authVia: LegacyRecoveryGate.authNone
+            ),
+            .allow(noLockscreenNote: true)
+        )
+        if case .reject = LegacyRecoveryGate.resolveDecision(
+            isUnlocked: false,
+            hasPassword: false,
+            canFingerprint: false,
+            authVia: "unexpected"
+        ) {} else {
+            XCTFail("expected reject for unrecognized authVia")
+        }
+
+        // Unlocked vault: allow directly without no-lockscreen warning.
+        XCTAssertEqual(
+            LegacyRecoveryGate.evaluateAccess(isUnlocked: true, hasPassword: true, canFingerprint: true),
+            .allowDirect
+        )
+        XCTAssertEqual(
+            LegacyRecoveryGate.resolveDecision(
+                isUnlocked: true,
+                hasPassword: true,
+                canFingerprint: true,
+                authVia: LegacyRecoveryGate.authNone
+            ),
+            .allow(noLockscreenNote: false)
+        )
+
+        // Orchestration layer check on AppState.
+        let state = AppState()
+        state.unlocked = false
+        state.hasPassword = true
+        state.canFingerprint = false
+        state.openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authLocal)
+        XCTAssertFalse(state.legacyRecoverySheetPresented)
+        XCTAssertEqual(state.legacyRecoveryCodeRevealed, "")
+        XCTAssertTrue(state.toast.contains("解锁"))
+
+        state.toast = ""
+        state.hasPassword = false
+        state.canFingerprint = true
+        state.openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authNone)
+        XCTAssertFalse(state.legacyRecoverySheetPresented)
+        XCTAssertEqual(state.legacyRecoveryCodeRevealed, "")
+        XCTAssertTrue(state.toast.contains("解锁"))
+
+        state.toast = ""
+        state.hasPassword = false
+        state.canFingerprint = false
+        state.openLegacyRecoveryMigrationWithAuth("forged")
+        XCTAssertFalse(state.legacyRecoverySheetPresented)
+        XCTAssertTrue(state.toast.contains("本机认证未通过"))
+
+        // Recovery-only path passes the gate for both authLocal and authNone.
+        state.toast = ""
+        state.openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authLocal)
+        XCTAssertFalse(state.toast.contains("解锁"))
+        XCTAssertFalse(state.toast.contains("本机认证未通过"))
+
+        state.toast = ""
+        state.openLegacyRecoveryMigrationWithAuth(LegacyRecoveryGate.authNone)
+        XCTAssertFalse(state.toast.contains("解锁"))
+        XCTAssertFalse(state.toast.contains("本机认证未通过"))
+    }
 }
