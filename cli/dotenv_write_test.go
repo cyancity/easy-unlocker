@@ -213,6 +213,9 @@ func TestWriteEnvKeyRejectsSymlinkDirectoryAndSymlinkLock(t *testing.T) {
 	if err := WriteEnvKey(linkEnv, "K", []byte("v")); err == nil {
 		t.Fatal("accepted symlink target")
 	}
+	if _, _, err := readDotEnvNoFollow(linkEnv); err == nil {
+		t.Fatal("readDotEnvNoFollow accepted symlink directly")
+	}
 	linfo, err := os.Lstat(linkEnv)
 	if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("symlink was altered: %v %v", linfo, err)

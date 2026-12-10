@@ -37,6 +37,20 @@ func rejectSymlinkOrReparsePoint(path string) error {
 	return nil
 }
 
+func readDotEnvNoFollow(path string) ([]byte, os.FileMode, error) {
+	if err := rejectSymlinkOrReparsePoint(path); err != nil {
+		return nil, 0, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, nil
+		}
+		return nil, 0, errors.New("无法读取现有 .env 文件")
+	}
+	return raw, 0o600, nil
+}
+
 func lockDotEnvPath(targetPath string) (func(), error) {
 	dir := filepath.Dir(targetPath)
 	lockPath := filepath.Join(dir, "."+filepath.Base(targetPath)+".lock")

@@ -4,6 +4,7 @@ package cli
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -25,6 +26,34 @@ func rejectSymlinkOrReparsePoint(path string) error {
 		return errors.New("目标路径不能是目录")
 	}
 	return nil
+}
+
+// readDotEnvNoFollow reads an existing .env file without following symlinks (O_NOFOLLOW),
+// returning (nil, 0, nil) if the file does not exist yet.
+func readDotEnvNoFollow(path string) ([]byte, os.FileMode, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, nil
+		}
+		if errors.Is(err, unix.ELOOP) {
+			return nil, 0, errors.New("目标路径不能是符号链接")
+		}
+		return nil, 0, errors.New("无法读取现有 .env 文件")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, errors.New("无法读取现有 .env 文件")
+	}
+	if info.IsDir() {
+		return nil, 0, errors.New("目标路径不能是目录")
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0, errors.New("无法读取现有 .env 文件")
+	}
+	return raw, info.Mode().Perm(), nil
 }
 
 func lockDotEnvPath(targetPath string) (func(), error) {

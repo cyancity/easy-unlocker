@@ -43,19 +43,18 @@ func WriteEnvKey(path, key string, value []byte) error {
 	}
 	formatted := formatDotEnvValue(value)
 
-	targetPerm := os.FileMode(0o600)
-	if runtime.GOOS != "windows" {
-		if info, statErr := os.Lstat(path); statErr == nil {
-			if narrowed := info.Mode().Perm() & 0o600; narrowed != 0 {
-				targetPerm = narrowed
-			}
-		}
-	}
-	existing, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return errors.New("无法读取现有 .env 文件")
+	existing, existingPerm, err := readDotEnvNoFollow(path)
+	if err != nil {
+		return err
 	}
 	defer ClearBytes(existing)
+
+	targetPerm := os.FileMode(0o600)
+	if runtime.GOOS != "windows" && existingPerm != 0 {
+		if narrowed := existingPerm & 0o600; narrowed != 0 {
+			targetPerm = narrowed
+		}
+	}
 
 	updated := []byte(upsertDotEnvKey(string(existing), key, formatted))
 	defer ClearBytes(updated)
