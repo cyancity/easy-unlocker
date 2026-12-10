@@ -7,8 +7,6 @@ import io.github.cyancity.easyunlocker.crypto.PasswordWrap
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.crypto.VaultFile
 import io.github.cyancity.easyunlocker.crypto.VaultKeyWrap
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
@@ -17,6 +15,7 @@ class VaultRepository internal constructor(
     private val externalDocsDir: File?,
     private val wrap: VaultKeyWrap,
     private val passwordWrap: PasswordWrap,
+    private val now: () -> Long = System::currentTimeMillis,
 ) {
     constructor(context: Context) : this(
         filesDir = context.filesDir,
@@ -180,7 +179,7 @@ class VaultRepository internal constructor(
             throw e
         }
         var decoded = try {
-            decodePlain(String(plain, Charsets.UTF_8))
+            VaultCodec.decodePlain(String(plain, Charsets.UTF_8))
         } catch (e: Throwable) {
             derived.fill(0)
             throw e
@@ -239,7 +238,7 @@ class VaultRepository internal constructor(
                 if (existing.note.isBlank() && entry.note.isNotBlank()) {
                     val at = next.indexOfFirst { it.id == existing.id }
                     if (at >= 0) {
-                        next[at] = existing.copy(note = entry.note)
+                        next[at] = existing.copy(note = entry.note, updatedAt = now())
                         backfilled++
                         return@forEach
                     }
@@ -255,7 +254,7 @@ class VaultRepository internal constructor(
                 .filter { it.isNotEmpty() && it.lowercase() != name.lowercase() && !ReservedItem.isReserved(it) }
             val kept = wanted.filter { it.lowercase() !in shared && it.lowercase() !in taken }
             droppedAliases += wanted.size - kept.size
-            next += VaultItem(UUID.randomUUID().toString(), name, kept, entry.secret, entry.note)
+            next += VaultItem(UUID.randomUUID().toString(), name, kept, entry.secret, entry.note, now())
             taken += name.lowercase()
             kept.forEach { taken += it.lowercase() }
             imported++
@@ -280,7 +279,7 @@ class VaultRepository internal constructor(
         val names = vault.items.flatMap { listOf(it.name) + it.aliases }.map { it.lowercase() }.toMutableSet()
         require(trimmed.lowercase() !in names) { "名称或别名重复" }
         aliases.forEach { require(it.lowercase() !in names) { "名称或别名重复" } }
-        val next = vault.copy(items = vault.items + VaultItem(UUID.randomUUID().toString(), trimmed, aliases.map { it.trim() }.filter { it.isNotEmpty() }, secret, note))
+        val next = vault.copy(items = vault.items + VaultItem(UUID.randomUUID().toString(), trimmed, aliases.map { it.trim() }.filter { it.isNotEmpty() }, secret, note, now()))
         save(next)
     }
 
@@ -294,14 +293,15 @@ class VaultRepository internal constructor(
         val taken = vault.items.filter { it.id != id }.flatMap { listOf(it.name) + it.aliases }.map { it.lowercase() }
         require(trimmed.lowercase() !in taken) { "名称或别名重复" }
         save(vault.copy(items = vault.items.map {
-            if (it.id == id) it.copy(name = trimmed, secret = secret, note = note) else it
+            if (it.id == id) it.copy(name = trimmed, secret = secret, note = note, updatedAt = now()) else it
         }))
     }
 
     @Synchronized
     fun delete(id: String) {
         val vault = cache ?: error("locked")
-        save(vault.copy(items = vault.items.filterNot { it.id == id }))
+        if (vault.items.none { it.id == id }) return
+        save(vault.copy(items = vault.items.filterNot { it.id == id }, tombstones = vault.tombstones + (id to now())))
     }
 
     @Synchronized
@@ -313,7 +313,7 @@ class VaultRepository internal constructor(
         val taken = vault.items.flatMap { listOf(it.name) + it.aliases }.map { it.lowercase() }
         require(trimmed.lowercase() !in taken) { "名称或别名重复" }
         save(vault.copy(items = vault.items.map {
-            if (it.id == id) it.copy(aliases = it.aliases + trimmed) else it
+            if (it.id == id) it.copy(aliases = it.aliases + trimmed, updatedAt = now()) else it
         }))
     }
 
@@ -323,7 +323,44 @@ class VaultRepository internal constructor(
         return hits.singleOrNull()
     }
 
+    @Synchronized
     fun exportBytes(): ByteArray = file.readBytes()
+
+    /**
+     * 把远端密文库按条目合并进本地。全程在 repo 锁内：lock() 会等它做完再清钥匙和缓存，
+     * 锁着时直接拒绝、不写库。远端解不开、库 id 不符一律拒收，本地原样不动。
+     */
+    @Synchronized
+    fun mergeRemote(blob: String): RemoteMerge {
+        val k = key ?: return RemoteMerge.Locked
+        val local = cache ?: return RemoteMerge.Locked
+        val remote = try {
+            decryptBlob(k, blob)
+        } catch (e: Exception) {
+            return RemoteMerge.Rejected
+        }
+        if (remote.vaultId.isNotBlank() && local.vaultId.isNotBlank() && remote.vaultId != local.vaultId) {
+            return RemoteMerge.Rejected
+        }
+        val merged = VaultMerger.merge(local, remote)
+        val localChanged = !VaultMerger.sameContent(merged.result, local)
+        if (localChanged) save(merged.result)
+        return RemoteMerge.Merged(
+            stats = merged.stats,
+            localChanged = localChanged,
+            remoteBehind = !VaultMerger.sameContent(merged.result, remote),
+        )
+    }
+
+    private fun decryptBlob(k: ByteArray, blob: String): VaultPlaintext {
+        val parsed = VaultCodec.parseFile(blob)
+        val plain = VaultCrypto.decryptVault(k, VaultCrypto.unb64(parsed.nonce), VaultCrypto.unb64(parsed.ciphertext))
+        try {
+            return VaultCodec.decodePlain(String(plain, Charsets.UTF_8))
+        } finally {
+            plain.fill(0)
+        }
+    }
 
     /** password.wrap 原文（密文 JSON），桌面端同步解锁用；没设密码时给空串。 */
     fun passwordWrapJson(): String = passwordWrap.wrapJson()
@@ -336,7 +373,7 @@ class VaultRepository internal constructor(
 
     @Synchronized
     fun importBytes(raw: ByteArray, recoveryCode: String) {
-        val parsed = parseVaultFile(String(raw, Charsets.UTF_8))
+        val parsed = VaultCodec.parseFile(String(raw, Charsets.UTF_8))
         val recovery = VaultCrypto.normalizeRecovery(recoveryCode)
         val derived = try {
             VaultCrypto.deriveKey(recovery, VaultCrypto.unb64(parsed.salt), parsed.ops, parsed.memKiB)
@@ -350,7 +387,7 @@ class VaultRepository internal constructor(
             throw e
         }
         val decoded = try {
-            decodePlain(String(plain, Charsets.UTF_8))
+            VaultCodec.decodePlain(String(plain, Charsets.UTF_8))
         } catch (e: Throwable) {
             derived.fill(0)
             throw e
@@ -387,72 +424,15 @@ class VaultRepository internal constructor(
     }
 
     private fun persist(derived: ByteArray, salt: ByteArray, ops: Int, mem: Int, vault: VaultPlaintext) {
-        val (nonce, ct) = VaultCrypto.encryptVault(derived, encodePlain(vault).toByteArray(Charsets.UTF_8))
-        val obj = JSONObject()
-            .put("v", 1)
-            .put("kdf", "argon2id")
-            .put("salt", VaultCrypto.b64(salt))
-            .put("nonce", VaultCrypto.b64(nonce))
-            .put("ciphertext", VaultCrypto.b64(ct))
-            .put("ops", ops)
-            .put("memKiB", mem)
-        file.writeText(obj.toString())
+        val plain = VaultCodec.encodePlain(vault).toByteArray(Charsets.UTF_8)
+        val (nonce, ct) = try {
+            VaultCrypto.encryptVault(derived, plain)
+        } finally {
+            plain.fill(0)
+        }
+        file.writeText(VaultCodec.encodeFile(VaultCrypto.b64(salt), VaultCrypto.b64(nonce), VaultCrypto.b64(ct), ops, mem))
         onSaved?.invoke()
     }
 
-    private fun readFile(): VaultFile = parseVaultFile(file.readText())
-
-    private fun parseVaultFile(raw: String): VaultFile {
-        val obj = JSONObject(raw)
-        return VaultFile(
-            v = obj.optInt("v", 1),
-            kdf = obj.optString("kdf", "argon2id"),
-            salt = obj.getString("salt"),
-            nonce = obj.getString("nonce"),
-            ciphertext = obj.getString("ciphertext"),
-            ops = obj.optInt("ops", 3),
-            memKiB = obj.optInt("memKiB", 64 * 1024),
-        )
-    }
-
-    private fun encodePlain(vault: VaultPlaintext): String {
-        val items = JSONArray()
-        vault.items.forEach { item ->
-            val aliases = JSONArray()
-            item.aliases.forEach { aliases.put(it) }
-            items.put(
-                JSONObject()
-                    .put("id", item.id)
-                    .put("name", item.name)
-                    .put("aliases", aliases)
-                    .put("secret", item.secret)
-                    .put("note", item.note)
-            )
-        }
-        return JSONObject()
-            .put("items", items)
-            .put("vault_id", vault.vaultId)
-            .toString()
-    }
-
-    private fun decodePlain(raw: String): VaultPlaintext {
-        val obj = JSONObject(raw)
-        val arr = obj.optJSONArray("items") ?: JSONArray()
-        val items = buildList {
-            for (i in 0 until arr.length()) {
-                val it = arr.getJSONObject(i)
-                val aliases = it.optJSONArray("aliases") ?: JSONArray()
-                add(
-                    VaultItem(
-                        id = it.getString("id"),
-                        name = it.getString("name"),
-                        aliases = buildList { for (j in 0 until aliases.length()) add(aliases.getString(j)) },
-                        secret = it.getString("secret"),
-                        note = if (it.isNull("note")) "" else it.optString("note", ""),
-                    )
-                )
-            }
-        }
-        return VaultPlaintext(items, vaultId = obj.optString("vault_id", ""))
-    }
+    private fun readFile(): VaultFile = VaultCodec.parseFile(file.readText())
 }

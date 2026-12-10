@@ -44,6 +44,7 @@ fun VaultPane(
     state: UiState,
     scroll: ScrollState,
     onOpen: (String) -> Unit,
+    onSync: () -> Unit,
     onAdd: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
@@ -57,6 +58,7 @@ fun VaultPane(
     }
     Column(Modifier.fillMaxSize()) {
         PageTitle("条目") { AddBtn(onAdd) }
+        if (state.paired) SyncRow(state.vaultSync, onSync)
         if (state.items.isNotEmpty()) {
             Box(Modifier.padding(horizontal = Dimens.page)) {
                 Field(query, { query = it }, "搜索", mono = false, placeholder = "条目名或别名")
@@ -90,6 +92,25 @@ fun VaultPane(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SyncRow(status: String, onSync: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = Dimens.page, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(status.ifBlank { "网关密文库尚未同步" }, color = Tokens.muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+        Text(
+            "同步",
+            color = Tokens.fg,
+            fontSize = 12.sp,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(role = Role.Button, onClick = onSync)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        )
     }
 }
 

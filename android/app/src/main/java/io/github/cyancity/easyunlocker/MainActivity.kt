@@ -235,6 +235,7 @@ class MainActivity : FragmentActivity() {
                     onRenameDevice = vm::renameDevice,
                     onRemoveGateway = vm::removePairing,
                     onRefresh = { vm.go(Screen.Pending) },
+                    onSyncVault = vm::syncVault,
                     onSelectItemFor = vm::selectItemForRequest,
                     onSavePendingAdd = vm::addItemForPending,
                     onToggleBundleRow = vm::toggleBundleRow,

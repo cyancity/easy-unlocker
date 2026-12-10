@@ -74,6 +74,7 @@ fun AppScreen(
     onRenameGateway: (String, String) -> Unit,
     onRemoveGateway: (String) -> Unit,
     onRefresh: () -> Unit,
+    onSyncVault: () -> Unit,
     onSelectItemFor: (String, String) -> Unit,
     onSavePendingAdd: (String, String, String, String) -> Boolean,
     onToggleBundleRow: (String, Int) -> Unit,
@@ -205,7 +206,7 @@ fun AppScreen(
                     onClearError = onClearFormError,
                 )
                 Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
-                Screen.Vault -> VaultPane(state, vaultScroll, onOpenItem) { onStartEdit(null) }
+                Screen.Vault -> VaultPane(state, vaultScroll, onOpenItem, onSyncVault) { onStartEdit(null) }
                 Screen.Item -> {
                     if (openItem != null) {
                         ItemPane(
@@ -215,7 +216,7 @@ fun AppScreen(
                             onCopy = onCopy,
                         )
                     } else {
-                        VaultPane(state, vaultScroll, onOpenItem) { onStartEdit(null) }
+                        VaultPane(state, vaultScroll, onOpenItem, onSyncVault) { onStartEdit(null) }
                     }
                 }
                 Screen.Edit -> EditPane(
