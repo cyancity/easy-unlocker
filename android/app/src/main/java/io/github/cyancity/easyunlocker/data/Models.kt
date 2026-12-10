@@ -41,12 +41,52 @@ object Delivery {
  */
 object ReservedItem {
     const val LIST = "#items"
+    const val BUNDLE = "#bundle"
 
     /** 网关送来的请求名是不是「要名单」。 */
     fun isListRequest(item: String): Boolean = item.trim() == LIST
 
-    /** 保留名不许被条目占用，否则 CLI 再也请求不到名单。 */
-    fun isReserved(name: String): Boolean = name.trim().equals(LIST, ignoreCase = true)
+    /** 网关送来的请求名是不是批量请求。 */
+    fun isBundleRequest(item: String): Boolean = item.trim() == BUNDLE
+
+    /** 保留名不许被条目占用，否则 CLI 再也请求不到名单或批量。 */
+    fun isReserved(name: String): Boolean {
+        val trimmed = name.trim()
+        return trimmed.equals(LIST, ignoreCase = true) || trimmed.equals(BUNDLE, ignoreCase = true)
+    }
+}
+
+data class BundleRequestItem(
+    val env: String,
+    val item: String,
+    val field: String = "",
+)
+
+data class BundleRowState(
+    val env: String,
+    val item: String,
+    val requestedField: String = "",
+    val selectedItemId: String? = null,
+    val selectedField: String = VaultField.PASSWORD,
+    val checked: Boolean = true,
+)
+
+data class JoinRequest(
+    val id: String,
+    val session: String,
+    val pub: String,
+    val name: String,
+    val remoteIp: String,
+    val receivedAt: String,
+    val expiresAt: String,
+) {
+    /** 本地计算 6 位校验码，与 CLI ComputeJoinSAS 逐字节一致。 */
+    fun sasCode(): String = BundleWire.computeJoinSas(session, pub)
+
+    fun remainingSeconds(nowMillis: Long = System.currentTimeMillis()): Int {
+        val exp = runCatching { java.time.Instant.parse(expiresAt) }.getOrNull() ?: return 0
+        return ((exp.toEpochMilli() - nowMillis) / 1000L).toInt().coerceAtLeast(0)
+    }
 }
 
 data class VaultItem(
@@ -122,9 +162,17 @@ data class PendingRequest(
     val ssh_user: String = "",
     /** sign 请求才有：证书有效期（秒）；0 = 用默认 300。 */
     val cert_ttl: Int = 0,
+    /** 批量请求（#bundle）携带的条目映射。 */
+    val items: List<BundleRequestItem> = emptyList(),
+    /** 请求方申请的本机内存租约时长（秒）；0 = 仅这次。 */
+    val lease_ttl: Int = 0,
     val selectedItemId: String? = null,
     /** 本地选择：这次放出密码（password）还是备注（note）。不来自网关。 */
     val selectedField: String? = null,
+    /** 本地状态：批量请求每行的勾选、匹配条目与字段选择。 */
+    val bundleRows: List<BundleRowState> = emptyList(),
+    /** 本地选择：最终批准的租约时长（秒，<= lease_ttl）。 */
+    val selectedLeaseTtl: Int = 0,
     /** 本地记录：这条请求第一次出现在列表里的时刻（epoch 毫秒，算审批耗时用）。 */
     val firstSeenAt: Long = 0,
 ) {
@@ -132,6 +180,7 @@ data class PendingRequest(
     val commandLine: String
         get() = when {
             ReservedItem.isListRequest(item) -> "easyGet list --refresh"
+            ReservedItem.isBundleRequest(item) -> "easyGet run -- … (${items.size} items)"
             mode == "sign" -> "easyGet ssh $item"
             delivery == Delivery.EPHEMERAL -> "easyGet env $item --exec"
             else -> "easyGet env $item --write-to $target"

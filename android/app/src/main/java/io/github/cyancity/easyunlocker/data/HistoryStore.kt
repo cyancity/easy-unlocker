@@ -20,6 +20,8 @@ data class HistoryEntry(
     /** 从请求出现在列表到处理掉的毫秒数。 */
     val tookMs: Long = 0,
     val commandLine: String = "",
+    val kind: String = "",
+    val leaseTtl: Int = 0,
 )
 
 class HistoryStore(context: Context) {
@@ -45,6 +47,8 @@ class HistoryStore(context: Context) {
                             field = o.optString("field"),
                             tookMs = o.optLong("took_ms"),
                             commandLine = o.optString("command_line"),
+                            kind = o.optString("kind"),
+                            leaseTtl = o.optInt("lease_ttl"),
                         )
                     )
                 }
@@ -73,7 +77,9 @@ class HistoryStore(context: Context) {
                     .put("via", e.via)
                     .put("field", e.field)
                     .put("took_ms", e.tookMs)
-                    .put("command_line", e.commandLine),
+                    .put("command_line", e.commandLine)
+                    .put("kind", e.kind)
+                    .put("lease_ttl", e.leaseTtl),
             )
         }
         file.writeText(arr.toString())
