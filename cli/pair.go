@@ -70,6 +70,10 @@ func WriteConfig(configPath, brokerURL, token string) error {
 		discard()
 		return errors.New("无法写入配置文件")
 	}
+	if err := tmp.Sync(); err != nil {
+		discard()
+		return errors.New("无法持久化配置文件")
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(name)
 		return errors.New("无法关闭配置文件")
