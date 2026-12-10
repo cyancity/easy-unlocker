@@ -17,6 +17,7 @@
 | 设备角色（approver/requester） | ✅ | ✅ | |
 | 配对码（pair-code → claim） | ✅ | ✅ | 绑租户+角色；claim 响应回 `role` |
 | vault 密文同步 `GET/POST /v1/vault` | ✅ | ✅ | 租户内 opaque blob，≤2MiB；Go 版落 `data/vaults.json`，worker 落 DO storage |
+| vault `rev` 乐观锁（`expected_rev` → 409）与 `since_rev` 增量检查（→ 304） | ✅ | ✅ | 不带参数的老客户端照旧整份覆盖；老库读出按 `rev=1`；见 PROTOCOL.md「vault 版本号」 |
 | QR 配对 `POST+GET /v1/pair/offer` | ✅ | ✅ | 密封 grant（X25519+HKDF+AES-GCM，session 作 AAD），5min TTL 取一次即焚；worker 侧走 WebCrypto |
 | 设备列表/撤销/续期 | ✅ | ✅ | 租户内；时间字段两端都是 RFC3339（worker 早先透传 epoch 毫秒，已对齐） |
 | 设备改名 `POST /v1/device/rename` | ✅ | ✅ | 租户内，approver |
@@ -48,7 +49,7 @@
 | 设备管理：列表（只读） | ✅ | ✅ | |
 | 配对码角色选择（requester / 桌面批准端） | ✅ | ❌ | Android 设备页两个按钮；`approver` 码不触发换机独占 |
 | 扫码配对桌面（CameraX + ML Kit） | ✅ | ❌ | 设备页「扫码配对桌面」→ 校验 kind/broker → `POST /v1/pair/offer` |
-| vault 密文上传同步 | ✅ | ❌ | 开库/保存/导入后自动推 `POST /v1/vault` |
+| vault 密文上传同步 | ✅ | ❌ | 开库/保存/导入后自动推 `POST /v1/vault`；尚未带 `expected_rev`、也不拉取合并，仍是整份覆盖（见下方已知问题 4） |
 | 设备管理：配对码/撤销/续期 | ✅ | ✅ | |
 | 设备管理：改名 | ✅ | ✅ | /v1/device/rename |
 | 推送：FCM / APNs | ✅ | ❌ | iOS APNs 未接入：个人团队无 Push capability，轮询兜底；待付费账号验真 |
@@ -72,6 +73,7 @@
 | 项目清单批量运行（`.easyget` + `easyGet run`） | ✅ | 向上查找 `.easyget`，合并一次 `#bundle` 请求，直接 `exec` 注入多环境变量（不经 shell） |
 | 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED` 同 uid）；Windows 经 `SIO_AF_UNIX_GETPEERPID` 校验对端进程 Token SID；租约读写失败明确报错并回退正常审批；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
 | 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置 |
+| `.env` 批量导入（`easyGet import-env <file>`） | ✅ | 仅限负责人主力机：需 approver 令牌（`EASY_UNLOCKER_APPROVER_TOKEN`）和库的解锁密码。源文件只读打开、导入后原样保留；`internal/dotenv` 严格解析（引号、注释、`export`、BOM、CRLF，拒绝非法键名/控制符/超过 1MiB）；本地解密合并后重新加密，带 `expected_rev` 上传，409 只提示不覆盖；`--dry-run` 只打印去向账本（键名、6 类分组建议、新增/更新/未变/跳过），任何输出都不含值；冲突策略 `--on-conflict skip\|overwrite\|fail` |
 
 ## Desktop（Wails，Windows/macOS）
 
@@ -96,6 +98,7 @@
 1. ~~可重连长轮询~~ ✅ **已实现**（`feat/reconnectable-request`）：`request_key` 幂等键 + detached 15s 宽限期 + CLI 自动重连；`--no-proxy`/`EASYGET_NO_PROXY` 直连开关
 2. ~~前台多网关不可见~~ ✅ **Android 已实现**（`fix/gateway-device-ux`）：watch 循环每 10s 顺带轮询其它已配网关的 pending 数，网关行显示「N 条待批准」、待批准页给提示卡，点「切过去」会切网关并把请求直接展开。**没有加 `FirebaseMessagingService`**——前台发现由轮询覆盖，后台仍靠系统通知栏 + 点击切网关；iOS 未做，见下方缺口
 3. **一台机器在多个网关上的残留记录**：CLI 只能存一个网关（`~/.config/easy-unlocker/config` 单 broker），换网关后旧网关仍留着这台机器的设备记录；requester 无权列/撤设备，所以 CLI 自己清不掉。当前靠 App 设备页跨网关撤销（Android 已支持）或 180 天自然过期
+4. **手机端还是整份覆盖**：`easyGet import-env` 上传后，Android 下次保存仍不带 `expected_rev` 地整份覆盖，会冲掉电脑端导入的条目。Android 目前也不从 Broker 拉库，所以导入的条目暂时只有桌面端（它会拉取）看得到。要等 Android 改为「拉取 → 按条目合并 → 带 `expected_rev` 上传」后，手机才能收到导入结果、双向同步才不丢条目
 
 ## 当前 iOS 对齐缺口
 

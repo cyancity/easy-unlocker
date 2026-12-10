@@ -54,13 +54,21 @@
 | `POST /v1/device/rename` | approver | `{id, name}` → `{status:"ok",renamed}` |
 | `POST /v1/device/renew` | approver（本机） | `{}` → `{status:"ok",expires_at}`，再延 180 天 |
 | `POST /v1/device/push-token` | approver | `{token}` → `{status:"ok"}`，注册 FCM token |
-| `GET /v1/vault` | approver | 本租户整库密文 → `{blob, wrap?, updated_at}`；未同步过返回 404 |
-| `POST /v1/vault` | approver | `{blob, wrap?}` → `{status:"ok",updated_at}`。opaque 密文，broker 不解码；请求体 ≤2MiB |
+| `GET /v1/vault` | approver | 本租户整库密文 → `{blob, wrap?, rev, updated_at}`；未同步过返回 404。可带 `?since_rev=<n>`：库的 `rev` 仍等于 n 时返回 `304 Not Modified`（无响应体），否则照常 200；n 不是非负整数返回 400 |
+| `POST /v1/vault` | approver | `{blob, wrap?, expected_rev?}` → `{status:"ok", rev}`。opaque 密文，broker 不解码；请求体 ≤2MiB。带 `expected_rev` 时必须等于当前 `rev`（还没有库时为 0），不等返回 `409 {status:"conflict", message, rev}` 且不写入；不带则按老行为整份覆盖 |
 | `POST /v1/pair/offer` | approver | `{session, pub, name, role?}` → `{status:"ok"}`。QR 配对的手机半拍：在**本租户**下建一个设备，把 `{device_token, role, name}` 用 `pub`（桌面 X25519 公钥）密封后挂到 session 上，5 分钟有效、取一次即焚。省略 role = `approver` |
 | `POST /v1/device/join-link` | approver | `{rotate?: bool}` → `{join_id, created_at}`。每租户同时只保留一个有效加入链接；Broker 仅持久化 `SHA-256(join_id)` |
 | `DELETE /v1/device/join-link` | approver | → `{ok:true}`，立即作废当前加入链接 |
 | `GET /v1/device/join-requests` | approver | 本租户待处理的设备加入申请列表 `[{id, session, pub, broker_nonce, name, remote_ip, received_at, expires_at}]` |
 | `POST /v1/device/join-requests/{id}` | approver | `{decision: "approve"\|"deny", pub?}` → `{ok:true}`。批准时 `pub` 必须与申请记录里的公钥一致（防止中间人替换），Broker 签发 `requester` 令牌并用 `pub` 密封挂到 `session` 上（沿用申请的 10 分钟 TTL、取一次即焚） |
+
+### vault 版本号（rev）
+
+- `rev` 是租户级单调递增整数，每次成功 `POST /v1/vault` 加一。没有库时视为 0，第一次写入后为 1；升级前落盘的老库没有 `rev`，读出时按 1 算。
+- 乐观锁：写方先 `GET` 拿到 `rev`，在本地解密、合并、重新加密后带 `expected_rev` 上传。期间若有别的设备写过，Broker 返回 409 和当前 `rev`，写方必须重新拉取合并，不得强行覆盖。
+- 向后兼容：不带 `expected_rev` / `since_rev` 的老客户端（`v2026.12.10` 及更早）行为不变，仍是整份覆盖与整份读取，只是响应多一个 `rev` 字段。
+- 上传时必须原样带回 `wrap`：Broker 会用请求里的 `wrap` 覆盖旧值，漏传会让手机的密码解锁失效。
+- Go 版在同一把锁内比较并写入，落盘失败回滚内存；worker 版在 Durable Object 的 `storage.transaction` 内比较并写入。
 
 ### 设备配对（无凭据入口）
 
