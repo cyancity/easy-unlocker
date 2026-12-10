@@ -14,7 +14,6 @@ import (
 
 	qrcode "github.com/skip2/go-qrcode"
 
-	"github.com/cyancity/easy-unlocker/cli"
 	"github.com/cyancity/easy-unlocker/internal/boxpayload"
 )
 
@@ -110,9 +109,9 @@ func (a *App) PollQRPair() (string, error) {
 	if err := json.Unmarshal(body, &offer); err != nil || offer.Envelope == "" {
 		return "", errors.New("网关返回了无效响应")
 	}
-	grant, err := boxpayload.Open(sess.key, sess.session, offer.Envelope)
+	grant, err := a.openQRGrant(sess, offer.Envelope)
 	if err != nil {
-		return "", errors.New("配对信封解不开——可能被抢读过，重新生成二维码")
+		return "", err
 	}
 	defer func(b []byte) {
 		for i := range b {
@@ -141,19 +140,26 @@ func (a *App) PollQRPair() (string, error) {
 			cfg.DeviceName = host
 		}
 	}
-	sess.key.Clear()
-	a.mu.Lock()
-	a.qrSession = nil
-	a.mu.Unlock()
-	if err := saveConfig(cfg); err != nil {
+	if _, err := a.adoptPairing(cfg); err != nil {
 		return "", err
 	}
-	a.mu.Lock()
-	a.cfg = cfg
-	a.requester = &cli.Client{BrokerURL: cfg.BrokerURL, PairingToken: cfg.Token}
-	a.mu.Unlock()
-	_, _ = a.SyncVault()
 	return "paired", nil
+}
+
+// openQRGrant 持锁解信封并销毁会话密钥：与 CancelQRPair 互斥，会话被取消或换掉就不再用它的私钥。
+func (a *App) openQRGrant(sess *qrPairSession, envelope string) ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.qrSession != sess {
+		return nil, errors.New("扫码配对已取消，请重新生成二维码")
+	}
+	grant, err := boxpayload.Open(sess.key, sess.session, envelope)
+	sess.key.Clear()
+	a.qrSession = nil
+	if err != nil {
+		return nil, errors.New("配对信封解不开——可能被抢读过，重新生成二维码")
+	}
+	return grant, nil
 }
 
 // CancelQRPair 放弃进行中的扫码（前端关页面/切手动配对时调）。
@@ -165,6 +171,3 @@ func (a *App) CancelQRPair() {
 		a.qrSession = nil
 	}
 }
-
-
-
