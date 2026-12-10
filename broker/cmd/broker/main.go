@@ -42,6 +42,9 @@ func run() error {
 	tlsKey := flags.String("tls-key", os.Getenv("EASY_UNLOCKER_TLS_KEY"), "TLS private key path (optional)")
 	deviceFile := flags.String("device-file", envOr("EASY_UNLOCKER_DEVICE_FILE", "data/devices.json"), "paired device token file")
 	vaultFile := flags.String("vault-file", envOr("EASY_UNLOCKER_VAULT_FILE", "data/vaults.json"), "synced vault ciphertext file")
+	joinLinksFile := flags.String("join-links-file", envOr("EASY_UNLOCKER_JOIN_LINKS_FILE", "data/join-links.json"), "persisted join-link hash file")
+	trustProxyHeader := flags.String("trust-proxy-header", os.Getenv("EASY_UNLOCKER_TRUST_PROXY_HEADER"), "optional trusted reverse-proxy client IP header (e.g. CF-Connecting-IP or X-Forwarded-For)")
+	trustProxyCIDRs := flags.String("trust-proxy-cidrs", os.Getenv("EASY_UNLOCKER_TRUST_PROXY_CIDRS"), "comma-separated trusted reverse-proxy CIDRs/IPs (empty trusts no proxy headers)")
 	fcmCreds := flags.String("fcm-credentials", os.Getenv("EASY_UNLOCKER_FCM_CREDENTIALS"), "Firebase service account JSON")
 	publicURL := flags.String("public-url", os.Getenv("EASY_UNLOCKER_PUBLIC_URL"), "本 Broker 的公网地址，写进推送载荷当网关标识（App 用它自动切换）")
 	if err := flags.Parse(os.Args[1:]); err != nil {
@@ -85,16 +88,26 @@ func run() error {
 		return err
 	}
 
+	var parsedProxyCIDRs []string
+	for _, entry := range strings.Split(*trustProxyCIDRs, ",") {
+		if trimmed := strings.TrimSpace(entry); trimmed != "" {
+			parsedProxyCIDRs = append(parsedProxyCIDRs, trimmed)
+		}
+	}
+
 	server, err := broker.NewServer(broker.ServerConfig{
-		PairingToken: *pairingToken,
-		AdminToken:   *adminToken,
-		Store:        store,
-		Audit:        audit,
-		MaxTTL:       *maxTTL,
-		DeviceFile:   *deviceFile,
-		VaultFile:    *vaultFile,
-		FCM:          fcm,
-		Version:      version,
+		PairingToken:     *pairingToken,
+		AdminToken:       *adminToken,
+		Store:            store,
+		Audit:            audit,
+		MaxTTL:           *maxTTL,
+		DeviceFile:       *deviceFile,
+		VaultFile:        *vaultFile,
+		JoinLinksFile:    *joinLinksFile,
+		TrustProxyHeader: *trustProxyHeader,
+		TrustProxyCIDRs:  parsedProxyCIDRs,
+		FCM:              fcm,
+		Version:          version,
 	})
 	if err != nil {
 		return err
