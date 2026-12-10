@@ -71,11 +71,15 @@ func StartLeaseAgent(cfg LeaseAgentConfig) (*LeaseAgent, error) {
 	}
 	if conn, err := net.DialTimeout("unix", cfg.SocketPath, 200*time.Millisecond); err == nil {
 		peerErr := verifyAgentPeer(conn)
-		_ = conn.Close()
 		if peerErr != nil {
+			_ = conn.Close()
 			return nil, fmt.Errorf("agent socket 对端身份校验失败: %w", peerErr)
 		}
-		return nil, errors.New("agent already running")
+		alive := probeExistingAgentAlive(conn)
+		_ = conn.Close()
+		if alive {
+			return nil, errors.New("agent already running")
+		}
 	}
 	if info, err := os.Lstat(cfg.SocketPath); err == nil {
 		if info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
@@ -247,6 +251,23 @@ func writeAgentResp(conn net.Conn, resp agentResponse) {
 	}
 	defer ClearBytes(raw)
 	_, _ = conn.Write(append(raw, '\n'))
+}
+
+func probeExistingAgentAlive(conn net.Conn) bool {
+	_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, err := conn.Write([]byte(`{"op":"ping"}` + "\n")); err != nil {
+		return false
+	}
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 1024), maxAgentLineBytes)
+	if !scanner.Scan() {
+		return false
+	}
+	var resp agentResponse
+	if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
+		return false
+	}
+	return resp.OK
 }
 
 func (a *LeaseAgent) dispatch(req agentRequest) agentResponse {

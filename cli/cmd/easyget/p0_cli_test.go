@@ -21,10 +21,11 @@ import (
 
 func shortCfgDir(t *testing.T) string {
 	t.Helper()
+	base := "/tmp"
 	if runtime.GOOS == "windows" {
-		return t.TempDir()
+		base = ""
 	}
-	dir, err := os.MkdirTemp("/tmp", "eu-cli-*")
+	dir, err := os.MkdirTemp(base, "eu-*")
 	if err != nil {
 		return t.TempDir()
 	}
@@ -606,5 +607,111 @@ func TestRunZeroNetworkIncludingVersionCheckOnFullLeaseHit(t *testing.T) {
 	}
 	if got := totalHTTP.Load(); got != 0 {
 		t.Fatalf("100%% lease hit made %d HTTP requests (including /v1/version), want 0", got)
+	}
+}
+
+func TestLeaseInteropEnvToRunAndDifferentEnvNamesAndBundleJSONBoundary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	httpServer, notifications := listBroker(t)
+	cfgDir := shortCfgDir(t)
+	cfgPath := filepath.Join(cfgDir, "config")
+	if err := cli.WriteConfig(cfgPath, httpServer.URL, "pairing-token"); err != nil {
+		t.Fatal(err)
+	}
+	agent, err := cli.StartLeaseAgent(cli.LeaseAgentConfig{
+		SocketPath:  cli.AgentSocketPath(cfgPath),
+		LogPath:     cli.LeaseLogPath(cfgPath),
+		IdleTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+	settings := cli.Settings{BrokerURL: httpServer.URL, PairingToken: "pairing-token", Requester: "agent@example-host"}
+
+	// 1) env -> run interop: acquire lease via `easyGet env alpha --lease 2h`, then hit via `easyGet run --items ALPHA_KEY=alpha` and `OTHER_ALPHA=alpha`.
+	outEnv := filepath.Join(t.TempDir(), "env.txt")
+	done := make(chan error, 1)
+	go func() {
+		_, err := runEnv(settings, cfgPath, "alpha", []string{
+			"--exec", `printf '%s' "$EASYGET_SECRET" > "` + outEnv + `"`,
+			"--lease", "2h",
+			"--for", "env first",
+			"--ttl", "10",
+		}, "easyGet env")
+		done <- err
+	}()
+	note := <-notifications
+	view := pendingViewFor(t, httpServer.URL, note.RequestID)
+	raw, _ := protocol.EncodeBundlePayload(protocol.BundlePayload{
+		Items:    []protocol.BundlePayloadItem{{Env: "EASYGET_SECRET", Item: "alpha", Value: "SHARED_ALPHA_VAL"}},
+		LeaseTTL: 7200,
+	})
+	approveWith(t, httpServer.URL, view.RequestID, note.ApproveSig, sealAsPhone(t, view.SealPublicKey, view.RequestID, string(raw)))
+	if err := <-done; err != nil {
+		t.Fatalf("runEnv failed: %v", err)
+	}
+
+	// `lease ls` must show the item name ("alpha"), never a blank label column.
+	stdout := captureStdout(t)
+	if err := runLease(cfgPath, []string{"ls"}); err != nil {
+		t.Fatalf("runLease ls failed: %v", err)
+	}
+	if !strings.Contains(stdout(), "\talpha\t") {
+		t.Fatalf("lease ls missing item name fallback for env-created lease: %q", stdout())
+	}
+
+	// `run` with two different env variable names bound to the same item `alpha` both hit with 0 broker calls.
+	for _, spec := range []struct{ envVar, items string }{
+		{"ALPHA_KEY", "ALPHA_KEY=alpha"},
+		{"ALT_ALPHA_KEY", "ALT_ALPHA_KEY=alpha"},
+	} {
+		outRun := filepath.Join(t.TempDir(), spec.envVar+".txt")
+		used, err := runBatch(settings, cfgPath, []string{
+			"--items", spec.items,
+			"--for", "run reuse",
+			"--",
+			"sh", "-c", `printf '%s' "$` + spec.envVar + `" > "` + outRun + `"`,
+		})
+		if err != nil || used {
+			t.Fatalf("env->run (%s) failed or hit broker: used=%v err=%v", spec.items, used, err)
+		}
+		got, _ := os.ReadFile(outRun)
+		if string(got) != "SHARED_ALPHA_VAL" {
+			t.Fatalf("env->run (%s) got %q, want SHARED_ALPHA_VAL", spec.items, got)
+		}
+	}
+
+	// 2) N4: raw legacy JSON secret with unrelated `"Kind": "bundle"` is NOT misclassified as bundle envelope.
+	if isBundleEnvelopeJSON([]byte(`{"Kind":"bundle","token":"abc"}`)) {
+		t.Fatal("case-insensitive Kind should not be treated as bundle envelope")
+	}
+	if isBundleEnvelopeJSON([]byte(`{"kind":"bundle","data":"third-party"}`)) {
+		t.Fatal("unrelated object with only kind=bundle should not be treated as bundle envelope")
+	}
+	if !isBundleEnvelopeJSON([]byte(`{"v":1,"kind":"bundle","items":[],"lease_ttl":0}`)) {
+		t.Fatal("real bundle envelope with v/items/lease_ttl should be detected")
+	}
+
+	// 3) N4: empty-items bundle payload returns explicit error without `<nil>`.
+	badEmpty := filepath.Join(t.TempDir(), "empty-bundle.env")
+	doneEmpty := make(chan error, 1)
+	go func() {
+		_, err := runEnv(settings, cfgPath, "empty-bundle-item", []string{
+			"--write-to", badEmpty,
+			"--lease", "15m",
+			"--for", "empty bundle test",
+			"--ttl", "10",
+		}, "easyGet env")
+		doneEmpty <- err
+	}()
+	noteEmpty := <-notifications
+	viewEmpty := pendingViewFor(t, httpServer.URL, noteEmpty.RequestID)
+	approveWith(t, httpServer.URL, viewEmpty.RequestID, noteEmpty.ApproveSig, sealAsPhone(t, viewEmpty.SealPublicKey, viewEmpty.RequestID, `{"v":1,"kind":"bundle","items":[],"lease_ttl":0}`))
+	emptyErr := <-doneEmpty
+	if emptyErr == nil || strings.Contains(emptyErr.Error(), "<nil>") {
+		t.Fatalf("empty bundle items error = %v, want non-nil explicit error without <nil>", emptyErr)
 	}
 }
