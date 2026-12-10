@@ -378,6 +378,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(
             screen = if (repo.exists()) Screen.Unlock else Screen.Setup,
             items = emptyList(),
+            vaultSync = "",
             openItemId = null,
             editingId = null,
             formError = "",
@@ -1262,12 +1263,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Thread {
             val result = syncer.op(pairing.id + "|" + pairing.url, BrokerClient(pairing.url, pairing.deviceToken))
             main.post {
+                // 同步期间锁过库：结果（含状态文案）一律丢弃，不把锁前的信息带到锁后界面。
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank()) return@post
-                val fresh = VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())
-                _state.value = _state.value.copy(
-                    vaultSync = result.label(),
-                    items = if (fresh) repo.items() else _state.value.items,
-                )
+                _state.value = _state.value.copy(vaultSync = result.label(), items = repo.items())
             }
         }.start()
     }

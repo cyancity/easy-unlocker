@@ -6,6 +6,8 @@ import io.github.cyancity.easyunlocker.crypto.VaultKeyWrap
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -31,9 +33,10 @@ class VaultSyncTest {
     }
 
     /** 内存里的 Broker：legacy = 老版本，不报 rev、不认 since_rev / expected_rev。 */
-    private class FakeBroker(var blob: String? = null, val legacy: Boolean = false) : VaultRemote {
+    private class FakeBroker(var blob: String? = null, val legacy: Boolean = false, var wrap: String = "") : VaultRemote {
         var rev = if (blob == null) 0L else 1L
-        var wrap = ""
+        /** 每次上传前先被别的写入方抢写一份，用来造连续 409。 */
+        val racingWrites = ArrayDeque<String>()
         var offline = false
         val sinceRevs = mutableListOf<Long?>()
         val expectedRevs = mutableListOf<Long?>()
@@ -49,6 +52,7 @@ class VaultSyncTest {
         override fun upload(blob: String, wrap: String, expectedRev: Long?): VaultPush {
             if (offline) throw IOException("offline")
             expectedRevs += expectedRev
+            racingWrites.removeFirstOrNull()?.let { overwrite(it) }
             if (!legacy && expectedRev != null && expectedRev != rev) return VaultPush.Conflict(rev)
             this.blob = blob
             this.wrap = wrap
@@ -205,10 +209,10 @@ class VaultSyncTest {
         clock = 2_000
         phone.add("openai", "sk")
 
-        assertEquals(SyncResult.UpToDate, syncer.push("gw", broker))
+        assertEquals(SyncResult.Synced(MergeStats()), syncer.push("gw", broker))
         syncer.pull("gw", broker)
 
-        assertEquals(listOf<Long?>(null, null), broker.sinceRevs)
+        assertEquals(listOf<Long?>(null, null, null), broker.sinceRevs)
         assertEquals(listOf<Long?>(null), broker.expectedRevs)
         assertEquals(setOf("github", "openai"), namesIn(broker.blob!!).keys)
     }
@@ -303,7 +307,221 @@ class VaultSyncTest {
 
         val merged = desk.mergeRemote(blobOf(phone))
 
-        assertEquals(RemoteMerge.Merged(MergeStats(removed = 1), localChanged = true, remoteBehind = false), merged)
+        merged as RemoteMerge.Merged
+        assertEquals(MergeStats(removed = 1), merged.stats)
+        assertTrue(merged.localChanged)
+        assertFalse(merged.remoteBehind)
         assertTrue(desk.items().isEmpty())
+    }
+
+    /** 用恢复码推出与 like 同一把库钥匙，把任意明文 JSON 封成远端 blob。 */
+    private fun seal(plain: String, like: String): String {
+        val f = VaultCodec.parseFile(like)
+        val key = VaultCrypto.deriveKey(VaultCrypto.normalizeRecovery(code), VaultCrypto.unb64(f.salt), f.ops, f.memKiB)
+        val (nonce, ct) = VaultCrypto.encryptVault(key, plain.toByteArray(Charsets.UTF_8))
+        return VaultCodec.encodeFile(f.salt, VaultCrypto.b64(nonce), VaultCrypto.b64(ct), f.ops, f.memKiB)
+    }
+
+    private fun open(blob: String): VaultPlaintext {
+        val f = VaultCodec.parseFile(blob)
+        val key = VaultCrypto.deriveKey(VaultCrypto.normalizeRecovery(code), VaultCrypto.unb64(f.salt), f.ops, f.memKiB)
+        val plain = VaultCrypto.decryptVault(key, VaultCrypto.unb64(f.nonce), VaultCrypto.unb64(f.ciphertext))
+        return VaultCodec.decodePlain(String(plain, Charsets.UTF_8))
+    }
+
+    @Test
+    fun pushAfterLockUploadsNothingEvenWithAKnownRev() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone))
+        val syncer = VaultSyncer(phone)
+        syncer.pull("gw", broker)
+        clock = 2_000
+        phone.add("openai", "sk")
+        phone.lock()
+
+        assertEquals(SyncResult.Locked, syncer.push("gw", broker))
+        assertNull(phone.exportPayloadIfUnlocked())
+        assertTrue(broker.expectedRevs.isEmpty())
+        assertEquals(setOf("github"), namesIn(broker.blob!!).keys)
+    }
+
+    @Test
+    fun mergeSavesWithoutFiringOnSaved() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone))
+        val desk = desk(broker.blob!!)
+        clock = 2_000
+        desk.add("openai", "sk")
+        broker.overwrite(blobOf(desk))
+        var saves = 0
+        phone.onSaved = { saves++ }
+
+        assertEquals(SyncResult.Synced(MergeStats(added = 1)), VaultSyncer(phone).pull("gw", broker))
+
+        assertEquals(0, saves)
+        assertEquals(setOf("github", "openai"), phone.items().map { it.name }.toSet())
+    }
+
+    @Test
+    fun endlessConflictsStopAfterThreeUploads() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone))
+        val syncer = VaultSyncer(phone)
+        syncer.pull("gw", broker)
+        val desk = desk(broker.blob!!)
+        repeat(5) {
+            clock += 100
+            desk.add("desk-$it", "v")
+            broker.racingWrites += blobOf(desk)
+        }
+        clock += 100
+        phone.add("mine", "local")
+        var saves = 0
+        phone.onSaved = { saves++ }
+
+        assertEquals(SyncResult.Busy, syncer.push("gw", broker))
+        assertEquals(3, broker.expectedRevs.size)
+        assertEquals(0, saves)
+    }
+
+    @Test
+    fun statsAccumulateAcrossConflictRounds() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone))
+        val syncer = VaultSyncer(phone)
+        syncer.pull("gw", broker)
+        val desk = desk(broker.blob!!)
+        clock = 2_000
+        desk.add("openai", "sk")
+        broker.racingWrites += blobOf(desk)
+        desk.add("third", "t")
+        broker.racingWrites += blobOf(desk)
+        clock = 3_000
+        phone.add("mine", "local")
+
+        assertEquals(SyncResult.Synced(MergeStats(added = 2)), syncer.push("gw", broker))
+        assertEquals(setOf("github", "openai", "third", "mine"), namesIn(broker.blob!!).keys)
+    }
+
+    @Test
+    fun unknownFieldsFromOtherWritersSurviveMergeAndUpload() {
+        val phone = phone()
+        phone.add("mine", "local")
+        val like = blobOf(phone)
+        val remotePlain = """{"vault_id":"${phone.vaultId()}","origin":"cli","tags":["a",1,null],"deleted":{},""" +
+            """"items":[{"id":"x1","name":"github","aliases":[],"secret":"gh","note":"","updated_at":2000,""" +
+            """"totp":{"digits":6},"url":"example"}]}"""
+        val broker = FakeBroker(seal(remotePlain, like))
+
+        VaultSyncer(phone).pull("gw", broker)
+
+        val uploaded = open(broker.blob!!)
+        val github = uploaded.items.single { it.id == "x1" }
+        assertEquals(setOf("totp", "url"), github.extra.keys)
+        assertEquals("\"cli\"", uploaded.extra["origin"])
+        assertEquals("[\"a\",1,null]", uploaded.extra["tags"])
+        assertEquals(setOf("mine", "github"), uploaded.items.map { it.name }.toSet())
+    }
+
+    @Test
+    fun legacyBrokerPushPullsAndMergesBeforeOverwriting() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone), legacy = true)
+        val syncer = VaultSyncer(phone)
+        syncer.pull("gw", broker)
+        val desk = desk(broker.blob!!)
+        clock = 2_000
+        desk.add("openai", "sk")
+        broker.overwrite(blobOf(desk))
+        clock = 3_000
+        phone.add("mine", "local")
+
+        syncer.push("gw", broker)
+
+        assertEquals(setOf("github", "openai", "mine"), namesIn(broker.blob!!).keys)
+        assertEquals(2, broker.sinceRevs.size)
+    }
+
+    @Test
+    fun slowPhoneClockStillProducesNewerEditsAndDeletes() {
+        val phone = phone()
+        clock = 5_000
+        phone.add("github", "gh")
+        val id = phone.items().single().id
+        val desk = desk(blobOf(phone))
+        clock = 1_000
+        phone.update(id, "github", "gh-2")
+        assertEquals(5_001L, phone.items().single().updatedAt)
+        phone.delete(id)
+
+        val merged = desk.mergeRemote(blobOf(phone))
+
+        assertTrue(merged is RemoteMerge.Merged)
+        assertTrue(desk.items().isEmpty())
+    }
+
+    @Test
+    fun phoneWithoutPasswordCarriesTheRemoteWrapBack() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone), wrap = "{\"wrapped\":\"desk\"}")
+        val syncer = VaultSyncer(phone)
+
+        assertEquals(SyncResult.Synced(MergeStats()), syncer.pull("gw", broker))
+        assertTrue(broker.expectedRevs.isEmpty())
+        clock = 2_000
+        phone.add("openai", "sk")
+        syncer.push("gw", broker)
+
+        assertEquals("{\"wrapped\":\"desk\"}", broker.wrap)
+        assertEquals(setOf("github", "openai"), namesIn(broker.blob!!).keys)
+    }
+
+    @Test
+    fun explicitPasswordClearIsPropagated() {
+        val phone = phone()
+        phone.add("github", "gh")
+        phone.clearPassword()
+        val broker = FakeBroker(blobOf(phone), wrap = "{\"wrapped\":\"old\"}")
+
+        VaultSyncer(phone).pull("gw", broker)
+
+        assertEquals("", broker.wrap)
+    }
+
+    @Test
+    fun malformedRemotePlaintextIsRejected() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val like = blobOf(phone)
+        val before = phone.exportBytes()
+        val bad = listOf(
+            """{"vault_id":"","deleted":{}}""",
+            """{"items":{},"vault_id":""}""",
+            """{"items":[{"id":"","name":"x","aliases":[],"secret":"s"}]}""",
+            """{"items":[{"id":"a","name":" ","aliases":[],"secret":"s"}]}""",
+            """{"items":[{"id":"a","name":"#items","aliases":[],"secret":"s"}]}""",
+        )
+
+        bad.forEach { assertEquals(it, RemoteMerge.Rejected, phone.mergeRemote(seal(it, like))) }
+        assertArrayEquals(before, phone.exportBytes())
+    }
+
+    @Test
+    fun nullRemoteVaultIdIsAcceptedAsBlank() {
+        val phone = phone()
+        val like = blobOf(phone)
+        val remote = """{"vault_id":null,"items":[{"id":"r1","name":"openai","aliases":[],"secret":"sk","updated_at":9}]}"""
+
+        val merged = phone.mergeRemote(seal(remote, like))
+
+        assertTrue(merged is RemoteMerge.Merged)
+        assertEquals(setOf("openai"), phone.items().map { it.name }.toSet())
+        assertFalse(phone.vaultId() == "null")
     }
 }

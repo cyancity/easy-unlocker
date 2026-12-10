@@ -5,7 +5,14 @@ data class MergeStats(
     val updated: Int = 0,
     val removed: Int = 0,
     val renamed: Int = 0,
-)
+) {
+    operator fun plus(other: MergeStats) = MergeStats(
+        added = added + other.added,
+        updated = updated + other.updated,
+        removed = removed + other.removed,
+        renamed = renamed + other.renamed,
+    )
+}
 
 data class VaultMerge(
     val result: VaultPlaintext,
@@ -15,13 +22,14 @@ data class VaultMerge(
 /**
  * 条目级合并：本地库与远端库按条目 id 逐条取新，纯函数、无 I/O。
  *
- * 规则（双端谁先合并都得到同一份结果）：
- * - 同 id 两边都有：updatedAt 大的胜；相等时取远端。手机自己的写入都会盖新戳，
- *   相等或都为 0 说明改动来自别的写入方（CLI 导入沿用旧戳、老桌面不盖戳）。
+ * 规则与两侧谁当「本地」无关，merge(A, B) 与 merge(B, A) 内容相同：
+ * - 同 id 两边都有：updatedAt 大的胜；相等时按条目内容的字典序取大者。
+ *   胜者的 extra 覆盖败者的同名键，败者独有的未知字段保留。
  * - 墓碑：删除时刻 >= 条目 updatedAt 则删除（删改同刻删除胜），否则条目复活、墓碑作废。
  * - 不同 id 撞名：updatedAt 大的（相等取 id 小的）保名，另一条改名为
- *   「名称 (冲突 id前6位)」，撞上的别名直接去掉；改名不改 updatedAt。
- * - 顺序：本地已有的按本地顺序，远端新增的按远端顺序接在后面。
+ *   「名称 (冲突 id前6位)」，仍撞名时用完整 id 再加 -2、-3；撞上的别名直接去掉。改名不改 updatedAt。
+ * - 顶层未知字段取并集，同键不同值取字典序大者。
+ * - 顺序：本地已有的按本地顺序，远端新增的按远端顺序接在后面（sameContent 不看顺序）。
  */
 object VaultMerger {
     fun merge(local: VaultPlaintext, remote: VaultPlaintext): VaultMerge {
@@ -56,9 +64,13 @@ object VaultMerger {
         tombs.forEach { (id, at) -> if (id !in localById && id !in remoteById && at > 0) keptTombs[id] = at }
 
         val (items, renamed) = resolveNames(survivors)
-        val vaultId = local.vaultId.ifBlank { remote.vaultId }
         return VaultMerge(
-            result = VaultPlaintext(items = items, vaultId = vaultId, tombstones = keptTombs.toSortedMap()),
+            result = VaultPlaintext(
+                items = items,
+                vaultId = local.vaultId.ifBlank { remote.vaultId },
+                tombstones = keptTombs.toSortedMap(),
+                extra = mergeExtra(local.extra, remote.extra),
+            ),
             stats = MergeStats(added = added, updated = updated, removed = removed, renamed = renamed),
         )
     }
@@ -67,14 +79,31 @@ object VaultMerger {
     fun sameContent(a: VaultPlaintext, b: VaultPlaintext): Boolean =
         a.vaultId == b.vaultId &&
             a.tombstones == b.tombstones &&
+            a.extra == b.extra &&
             a.items.sortedBy { it.id } == b.items.sortedBy { it.id }
 
-    private fun pick(mine: VaultItem?, theirs: VaultItem?): VaultItem = when {
-        mine == null -> theirs!!
-        theirs == null -> mine
-        mine.updatedAt > theirs.updatedAt -> mine
-        else -> theirs
+    private fun pick(mine: VaultItem?, theirs: VaultItem?): VaultItem {
+        if (mine == null) return theirs!!
+        if (theirs == null) return mine
+        val mineWins = if (mine.updatedAt != theirs.updatedAt) {
+            mine.updatedAt > theirs.updatedAt
+        } else {
+            contentKey(mine) >= contentKey(theirs)
+        }
+        val (winner, loser) = if (mineWins) mine to theirs else theirs to mine
+        return winner.copy(extra = loser.extra + winner.extra)
     }
+
+    private fun contentKey(item: VaultItem): String = listOf(
+        item.name,
+        item.aliases.joinToString("\u0000"),
+        item.secret,
+        item.note,
+        item.extra.toSortedMap().toString(),
+    ).joinToString("\u0001")
+
+    private fun mergeExtra(a: Map<String, String>, b: Map<String, String>): Map<String, String> =
+        (a.keys + b.keys).associateWith { key -> listOfNotNull(a[key], b[key]).max() }
 
     private fun resolveNames(items: List<VaultItem>): Pair<List<VaultItem>, Int> {
         val priority = items.sortedWith(compareByDescending<VaultItem> { it.updatedAt }.thenBy { it.id })
@@ -88,8 +117,7 @@ object VaultMerger {
                 renamed++
             }
             taken += name.lowercase()
-            val aliases = item.aliases.filter { it.lowercase() !in taken }
-            aliases.forEach { taken += it.lowercase() }
+            val aliases = item.aliases.filter { taken.add(it.lowercase()) }
             fixed[item.id] = if (name == item.name && aliases == item.aliases) item else item.copy(name = name, aliases = aliases)
         }
         return items.map { fixed.getValue(it.id) } to renamed
@@ -97,6 +125,11 @@ object VaultMerger {
 
     private fun uniqueName(item: VaultItem, taken: Set<String>): String {
         val short = "${item.name} (冲突 ${item.id.take(6)})"
-        return if (short.lowercase() !in taken) short else "${item.name} (冲突 ${item.id})"
+        if (short.lowercase() !in taken) return short
+        val full = "${item.name} (冲突 ${item.id})"
+        var candidate = full
+        var n = 2
+        while (candidate.lowercase() in taken) candidate = "$full-${n++}"
+        return candidate
     }
 }

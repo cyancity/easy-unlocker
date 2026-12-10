@@ -47,12 +47,15 @@ class VaultMergerTest {
     }
 
     @Test
-    fun equalStampsTakeRemoteBecausePhoneAlwaysStampsItsOwnWrites() {
-        val zero = VaultMerger.merge(vault(item("a", "github", "phone")), vault(item("a", "github", "cli")))
-        val same = VaultMerger.merge(vault(item("a", "github", "phone", at = 7)), vault(item("a", "github", "cli", at = 7)))
+    fun equalStampsBreakTiesByContentTheSameWayOnBothSides() {
+        val phone = vault(item("a", "github", "phone", at = 7))
+        val cli = vault(item("a", "github", "cli", at = 7))
 
-        assertEquals("cli", zero.byId("a")!!.secret)
-        assertEquals("cli", same.byId("a")!!.secret)
+        val onPhone = VaultMerger.merge(phone, cli)
+        val onCli = VaultMerger.merge(cli, phone)
+
+        assertEquals("phone", onPhone.byId("a")!!.secret)
+        assertEquals("phone", onCli.byId("a")!!.secret)
     }
 
     @Test
@@ -141,5 +144,97 @@ class VaultMergerTest {
         assertTrue(VaultMerger.sameContent(a, b))
         assertFalse(VaultMerger.sameContent(a, vault(item("a", "github", at = 1))))
         assertFalse(VaultMerger.sameContent(a, a.copy(tombstones = mapOf("z" to 1L))))
+    }
+
+    @Test
+    fun mergeIsCommutativeAcrossEditsTombstonesRenamesAndExtras() {
+        val a = VaultPlaintext(
+            items = listOf(
+                item("a", "github", "a1", at = 10),
+                item("b", "openai", "x", at = 5).copy(extra = mapOf("url" to "\"one\"")),
+                item("c", "shared", "c", at = 3),
+            ),
+            vaultId = "v1",
+            tombstones = mapOf("d" to 9L),
+            extra = mapOf("origin" to "\"phone\""),
+        )
+        val b = VaultPlaintext(
+            items = listOf(
+                item("a", "github", "a2", at = 10),
+                item("b", "openai", "y", at = 5).copy(extra = mapOf("totp" to "{\"digits\":6}")),
+                item("d", "gone", at = 4),
+                item("e", "SHARED", "e", at = 3),
+            ),
+            vaultId = "v1",
+            tombstones = mapOf("c" to 1L),
+            extra = mapOf("origin" to "\"cli\"", "tags" to "[1]"),
+        )
+
+        val ab = VaultMerger.merge(a, b).result
+        val ba = VaultMerger.merge(b, a).result
+
+        assertTrue(VaultMerger.sameContent(ab, ba))
+        assertEquals(setOf("a", "b", "c", "e"), ab.items.map { it.id }.toSet())
+        assertEquals(mapOf("origin" to "\"phone\"", "tags" to "[1]"), ab.extra)
+    }
+
+    @Test
+    fun itemExtrasAreUnionedWithTheWinnerTakingSharedKeys() {
+        val local = vault(item("a", "github", at = 10).copy(extra = mapOf("url" to "\"old\"", "tags" to "[1]")))
+        val remote = vault(item("a", "github", at = 20).copy(extra = mapOf("url" to "\"new\"", "totp" to "null")))
+
+        val merged = VaultMerger.merge(local, remote).byId("a")!!
+
+        assertEquals(mapOf("url" to "\"new\"", "tags" to "[1]", "totp" to "null"), merged.extra)
+    }
+
+    @Test
+    fun sameContentComparesExtras() {
+        val plain = vault(item("a", "github", at = 1))
+
+        assertFalse(VaultMerger.sameContent(plain, plain.copy(extra = mapOf("origin" to "\"cli\""))))
+        assertFalse(VaultMerger.sameContent(plain, vault(item("a", "github", at = 1).copy(extra = mapOf("url" to "1")))))
+    }
+
+    @Test
+    fun duplicateAliasesInsideOneItemAreDeduplicated() {
+        val merged = VaultMerger.merge(vault(item("a", "github", at = 1, aliases = listOf("gh", "GH", "code"))), vault())
+
+        assertEquals(listOf("gh", "code"), merged.byId("a")!!.aliases)
+    }
+
+    @Test
+    fun conflictNameFallsBackToFullIdAndCounterWhenTaken() {
+        val merged = VaultMerger.merge(
+            vault(
+                item("winner", "github", at = 30),
+                item("abcdef-1", "github (冲突 abcdef)", at = 20),
+                item("abcdef-2", "github (冲突 abcdef-2)", at = 15),
+            ),
+            vault(item("abcdef-2", "github (冲突 abcdef-2)", at = 15), item("abcdef-3", "github", at = 10)),
+        )
+
+        val names = merged.result.items.map { it.name.lowercase() }
+        assertEquals(names.size, names.toSet().size)
+        assertEquals("github (冲突 abcdef-3)", merged.byId("abcdef-3")!!.name)
+    }
+
+    @Test
+    fun conflictNameGetsNumericSuffixWhenFullIdNameIsAlsoTaken() {
+        val merged = VaultMerger.merge(
+            vault(
+                item("w", "github", at = 30),
+                item("x1", "github (冲突 abcdef)", at = 29),
+                item("x2", "github (冲突 abcdefgh)", at = 28),
+            ),
+            vault(item("abcdefgh", "github", at = 10)),
+        )
+
+        assertEquals("github (冲突 abcdefgh)-2", merged.byId("abcdefgh")!!.name)
+    }
+
+    @Test
+    fun mergeStatsAddUp() {
+        assertEquals(MergeStats(3, 2, 1, 1), MergeStats(added = 1, updated = 2) + MergeStats(added = 2, removed = 1, renamed = 1))
     }
 }

@@ -32,6 +32,10 @@ class VaultRepository internal constructor(
     @Volatile
     private var cache: VaultPlaintext? = null
 
+    /** 本次进程里用户主动清过解锁密码：同步时才把网关上的 password.wrap 也清掉。 */
+    @Volatile
+    private var passwordClearedHere = false
+
     fun exists(): Boolean = file.exists()
     fun canFingerprint(): Boolean = wrap.hasWrap()
 
@@ -127,11 +131,15 @@ class VaultRepository internal constructor(
             "解锁密码至少 ${VaultAuthFlow.MIN_PASSWORD_LENGTH} 位"
         }
         passwordWrap.wrap(k, password)
+        passwordClearedHere = false
     }
 
     fun clearPassword() {
         passwordWrap.clear()
+        passwordClearedHere = true
     }
+
+    fun passwordClearedExplicitly(): Boolean = passwordClearedHere
 
     fun unlockWithPassword(password: String) {
         val derived = try {
@@ -238,7 +246,7 @@ class VaultRepository internal constructor(
                 if (existing.note.isBlank() && entry.note.isNotBlank()) {
                     val at = next.indexOfFirst { it.id == existing.id }
                     if (at >= 0) {
-                        next[at] = existing.copy(note = entry.note, updatedAt = now())
+                        next[at] = existing.copy(note = entry.note, updatedAt = nextStamp(vault, existing.id))
                         backfilled++
                         return@forEach
                     }
@@ -254,13 +262,21 @@ class VaultRepository internal constructor(
                 .filter { it.isNotEmpty() && it.lowercase() != name.lowercase() && !ReservedItem.isReserved(it) }
             val kept = wanted.filter { it.lowercase() !in shared && it.lowercase() !in taken }
             droppedAliases += wanted.size - kept.size
-            next += VaultItem(UUID.randomUUID().toString(), name, kept, entry.secret, entry.note, now())
+            val id = UUID.randomUUID().toString()
+            next += VaultItem(id, name, kept, entry.secret, entry.note, nextStamp(vault, id))
             taken += name.lowercase()
             kept.forEach { taken += it.lowercase() }
             imported++
         }
         if (imported > 0 || backfilled > 0) save(vault.copy(items = next))
         return ImportMergeResult(imported, skippedName, droppedAliases, backfilled)
+    }
+
+    /** 本地写入的时间戳严格晚于该条目已有的修改与删除时刻：手机时钟偏慢也不会被合并回滚或复活。 */
+    private fun nextStamp(vault: VaultPlaintext, id: String): Long {
+        val edited = vault.items.firstOrNull { it.id == id }?.updatedAt ?: -1L
+        val deleted = vault.tombstones[id] ?: -1L
+        return maxOf(now(), edited + 1, deleted + 1)
     }
 
     /** 保留名（#items）不许被条目占用，否则 CLI 再也请求不到名单。 */
@@ -279,7 +295,8 @@ class VaultRepository internal constructor(
         val names = vault.items.flatMap { listOf(it.name) + it.aliases }.map { it.lowercase() }.toMutableSet()
         require(trimmed.lowercase() !in names) { "名称或别名重复" }
         aliases.forEach { require(it.lowercase() !in names) { "名称或别名重复" } }
-        val next = vault.copy(items = vault.items + VaultItem(UUID.randomUUID().toString(), trimmed, aliases.map { it.trim() }.filter { it.isNotEmpty() }, secret, note, now()))
+        val id = UUID.randomUUID().toString()
+        val next = vault.copy(items = vault.items + VaultItem(id, trimmed, aliases.map { it.trim() }.filter { it.isNotEmpty() }, secret, note, nextStamp(vault, id)))
         save(next)
     }
 
@@ -293,15 +310,16 @@ class VaultRepository internal constructor(
         val taken = vault.items.filter { it.id != id }.flatMap { listOf(it.name) + it.aliases }.map { it.lowercase() }
         require(trimmed.lowercase() !in taken) { "名称或别名重复" }
         save(vault.copy(items = vault.items.map {
-            if (it.id == id) it.copy(name = trimmed, secret = secret, note = note, updatedAt = now()) else it
+            if (it.id == id) it.copy(name = trimmed, secret = secret, note = note, updatedAt = nextStamp(vault, id)) else it
         }))
     }
 
     @Synchronized
     fun delete(id: String) {
         val vault = cache ?: error("locked")
-        if (vault.items.none { it.id == id }) return
-        save(vault.copy(items = vault.items.filterNot { it.id == id }, tombstones = vault.tombstones + (id to now())))
+        val existing = vault.items.firstOrNull { it.id == id } ?: return
+        val deletedAt = maxOf(now(), existing.updatedAt)
+        save(vault.copy(items = vault.items.filterNot { it.id == id }, tombstones = vault.tombstones + (id to deletedAt)))
     }
 
     @Synchronized
@@ -313,7 +331,7 @@ class VaultRepository internal constructor(
         val taken = vault.items.flatMap { listOf(it.name) + it.aliases }.map { it.lowercase() }
         require(trimmed.lowercase() !in taken) { "名称或别名重复" }
         save(vault.copy(items = vault.items.map {
-            if (it.id == id) it.copy(aliases = it.aliases + trimmed, updatedAt = now()) else it
+            if (it.id == id) it.copy(aliases = it.aliases + trimmed, updatedAt = nextStamp(vault, id)) else it
         }))
     }
 
@@ -326,9 +344,17 @@ class VaultRepository internal constructor(
     @Synchronized
     fun exportBytes(): ByteArray = file.readBytes()
 
+    /** 已解锁时原子读出 (vault.eu1, password.wrap) 密文原文；锁着或没有库返回 null，锁库后绝不外传。 */
+    @Synchronized
+    fun exportPayloadIfUnlocked(): Pair<String, String>? {
+        if (key == null || !file.exists()) return null
+        return file.readText() to passwordWrap.wrapJson()
+    }
+
     /**
      * 把远端密文库按条目合并进本地。全程在 repo 锁内：lock() 会等它做完再清钥匙和缓存，
-     * 锁着时直接拒绝、不写库。远端解不开、库 id 不符一律拒收，本地原样不动。
+     * 锁着时直接拒绝、不写库。远端解不开、格式不合法、库 id 不符一律拒收，本地原样不动。
+     * 合并落盘不触发 onSaved：要不要上传由 VaultSyncer 自己决定，避免回环。
      */
     @Synchronized
     fun mergeRemote(blob: String): RemoteMerge {
@@ -344,11 +370,12 @@ class VaultRepository internal constructor(
         }
         val merged = VaultMerger.merge(local, remote)
         val localChanged = !VaultMerger.sameContent(merged.result, local)
-        if (localChanged) save(merged.result)
+        if (localChanged) save(merged.result, notifySaved = false)
         return RemoteMerge.Merged(
             stats = merged.stats,
             localChanged = localChanged,
             remoteBehind = !VaultMerger.sameContent(merged.result, remote),
+            snapshot = file.readText() to passwordWrap.wrapJson(),
         )
     }
 
@@ -356,7 +383,7 @@ class VaultRepository internal constructor(
         val parsed = VaultCodec.parseFile(blob)
         val plain = VaultCrypto.decryptVault(k, VaultCrypto.unb64(parsed.nonce), VaultCrypto.unb64(parsed.ciphertext))
         try {
-            return VaultCodec.decodePlain(String(plain, Charsets.UTF_8))
+            return VaultCodec.decodePlain(String(plain, Charsets.UTF_8), strict = true)
         } finally {
             plain.fill(0)
         }
@@ -415,15 +442,15 @@ class VaultRepository internal constructor(
     }
 
     @Synchronized
-    private fun save(next: VaultPlaintext) {
+    private fun save(next: VaultPlaintext, notifySaved: Boolean = true) {
         val k = key ?: error("locked")
         val parsed = if (file.exists()) readFile() else VaultFile(salt = VaultCrypto.b64(ByteArray(16)), nonce = "", ciphertext = "")
         val salt = if (file.exists()) VaultCrypto.unb64(parsed.salt) else ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
-        persist(k, salt, parsed.ops.takeIf { file.exists() } ?: 3, parsed.memKiB.takeIf { file.exists() } ?: 64 * 1024, next)
+        persist(k, salt, parsed.ops.takeIf { file.exists() } ?: 3, parsed.memKiB.takeIf { file.exists() } ?: 64 * 1024, next, notifySaved)
         cache = next
     }
 
-    private fun persist(derived: ByteArray, salt: ByteArray, ops: Int, mem: Int, vault: VaultPlaintext) {
+    private fun persist(derived: ByteArray, salt: ByteArray, ops: Int, mem: Int, vault: VaultPlaintext, notifySaved: Boolean = true) {
         val plain = VaultCodec.encodePlain(vault).toByteArray(Charsets.UTF_8)
         val (nonce, ct) = try {
             VaultCrypto.encryptVault(derived, plain)
@@ -431,7 +458,7 @@ class VaultRepository internal constructor(
             plain.fill(0)
         }
         file.writeText(VaultCodec.encodeFile(VaultCrypto.b64(salt), VaultCrypto.b64(nonce), VaultCrypto.b64(ct), ops, mem))
-        onSaved?.invoke()
+        if (notifySaved) onSaved?.invoke()
     }
 
     private fun readFile(): VaultFile = VaultCodec.parseFile(file.readText())
