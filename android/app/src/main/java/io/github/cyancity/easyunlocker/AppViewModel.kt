@@ -9,6 +9,7 @@ import io.github.cyancity.easyunlocker.crypto.OpenSshKey
 import io.github.cyancity.easyunlocker.crypto.SshCert
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
+import io.github.cyancity.easyunlocker.data.ApprovalValidation
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.BundleApprovedItem
@@ -398,14 +399,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun approveRequestWithPassword(expectedRequestId: String, password: String) {
-        val pending = PendingSelection.verifyApprovalTarget(
-            _state.value.pending,
-            _state.value.selectedPending?.request_id,
-            expectedRequestId,
-        )
-        pending?.let { ApprovalPolicy.checkApprovalAllowed(it, ApprovalPolicy.VIA_PASSWORD) }?.let { reason ->
-            _state.value = _state.value.copy(toast = reason)
-            return
+        when (
+            val check = ApprovalPolicy.validateApproval(
+                _state.value.pending,
+                _state.value.selectedPending?.request_id,
+                expectedRequestId,
+                ApprovalPolicy.VIA_PASSWORD,
+            )
+        ) {
+            is ApprovalValidation.TargetChanged -> {
+                _state.value = _state.value.copy(toast = check.reason)
+                return
+            }
+            is ApprovalValidation.Rejected -> {
+                _state.value = _state.value.copy(toast = check.reason)
+                return
+            }
+            is ApprovalValidation.Allowed -> {}
         }
         bg {
             val ok = repo.verifyPassword(password)
@@ -1526,36 +1536,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         dropStaleNotifications()
     }
 
-    /** via 只用于本地批准记录展示（biometric / password）。 */
-    fun approveSelected(via: String = "biometric") {
+    /** via 只用于本地批准记录展示与落盘门禁校验；禁止默认值伪装成生物识别。 */
+    fun approveSelected(via: String) {
         val id = _state.value.selectedPending?.request_id ?: return
         approveRequest(id, via)
     }
 
-    /** 按显式 request_id 放行：若操作期间屏幕上的请求已变化，重置勾选并拒绝放行，要求重新确认。 */
-    fun approveRequest(expectedRequestId: String, via: String = "biometric") {
-        val pending = PendingSelection.verifyApprovalTarget(
-            _state.value.pending,
-            _state.value.selectedPending?.request_id,
-            expectedRequestId,
-        )
-        if (pending == null) {
-            val cur = _state.value.selectedPending
-            val reset = cur?.let { PendingSelection.resetBundleChecks(it) }
-            _state.value = _state.value.copy(
-                selectedPending = reset,
-                pending = if (reset != null) {
-                    _state.value.pending.map { if (it.request_id == reset.request_id) reset else it }
-                } else {
-                    _state.value.pending
-                },
-                toast = "待批准请求已变化，已重置勾选，请重新核对后再批准",
+    /** 按显式 request_id 与真实认证方式放行：若操作期间屏幕上的请求已变化，重置勾选并拒绝放行。 */
+    fun approveRequest(expectedRequestId: String, via: String) {
+        val pending = when (
+            val validation = ApprovalPolicy.validateApproval(
+                _state.value.pending,
+                _state.value.selectedPending?.request_id,
+                expectedRequestId,
+                via,
             )
-            return
-        }
-        ApprovalPolicy.checkApprovalAllowed(pending, via)?.let { reason ->
-            _state.value = _state.value.copy(toast = reason)
-            return
+        ) {
+            is ApprovalValidation.TargetChanged -> {
+                val cur = _state.value.selectedPending
+                val reset = cur?.let { PendingSelection.resetBundleChecks(it) }
+                _state.value = _state.value.copy(
+                    selectedPending = reset,
+                    pending = if (reset != null) {
+                        _state.value.pending.map { if (it.request_id == reset.request_id) reset else it }
+                    } else {
+                        _state.value.pending
+                    },
+                    toast = validation.reason,
+                )
+                return
+            }
+            is ApprovalValidation.Rejected -> {
+                _state.value = _state.value.copy(toast = validation.reason)
+                return
+            }
+            is ApprovalValidation.Allowed -> validation.request
         }
         if (ReservedItem.isListRequest(pending.item)) {
             approveListRequest(pending, via)

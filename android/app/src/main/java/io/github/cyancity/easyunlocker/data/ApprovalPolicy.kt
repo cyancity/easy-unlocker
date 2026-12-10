@@ -1,5 +1,11 @@
 package io.github.cyancity.easyunlocker.data
 
+sealed class ApprovalValidation {
+    data class Allowed(val request: PendingRequest, val approvedLeaseTtl: Int) : ApprovalValidation()
+    data class TargetChanged(val reason: String) : ApprovalValidation()
+    data class Rejected(val reason: String) : ApprovalValidation()
+}
+
 /**
  * Pure security policy for mobile request approvals.
  *
@@ -9,7 +15,9 @@ package io.github.cyancity.easyunlocker.data
  */
 object ApprovalPolicy {
     const val VIA_BIOMETRIC = "biometric"
+    const val VIA_DEVICE_CREDENTIAL = "device_credential"
     const val VIA_PASSWORD = "password"
+    const val VIA_NONE = ""
 
     fun isDiskWrite(req: PendingRequest): Boolean {
         if (req.mode == "sign") return false
@@ -39,6 +47,20 @@ object ApprovalPolicy {
     fun requiresBiometricConfirmation(req: PendingRequest): Boolean = isDiskWrite(req)
 
     /**
+     * Maps BiometricPrompt authenticationType to an auditable fail-closed via string.
+     */
+    fun resolveBiometricAuthVia(
+        authenticationType: Int,
+        typeBiometric: Int,
+        typeDeviceCredential: Int,
+        requireBiometric: Boolean,
+    ): String = when (authenticationType) {
+        typeBiometric -> VIA_BIOMETRIC
+        typeDeviceCredential -> VIA_DEVICE_CREDENTIAL
+        else -> if (requireBiometric) VIA_BIOMETRIC else VIA_DEVICE_CREDENTIAL
+    }
+
+    /**
      * Returns null when the approval attempt is allowed, or a user-facing rejection message.
      */
     fun checkApprovalAllowed(req: PendingRequest, via: String): String? {
@@ -49,6 +71,23 @@ object ApprovalPolicy {
             return "落盘请求每次都必须通过指纹确认，不能跳过或改用密码批准"
         }
         return null
+    }
+
+    /**
+     * Combines target-pin verification and policy checks for approval orchestration.
+     */
+    fun validateApproval(
+        currentPending: List<PendingRequest>,
+        currentSelectedId: String?,
+        expectedRequestId: String,
+        via: String,
+    ): ApprovalValidation {
+        val target = PendingSelection.verifyApprovalTarget(currentPending, currentSelectedId, expectedRequestId)
+            ?: return ApprovalValidation.TargetChanged("待批准请求已变化，已重置勾选，请重新核对后再批准")
+        checkApprovalAllowed(target, via)?.let { reason ->
+            return ApprovalValidation.Rejected(reason)
+        }
+        return ApprovalValidation.Allowed(target, resolveApprovedLeaseTtl(target, target.selectedLeaseTtl))
     }
 
     fun diskTargetLabel(target: String): String =

@@ -18,33 +18,7 @@ class BrokerClient(
 
     fun pending(): List<PendingRequest> {
         val raw = request("GET", "/v1/device/pending", null, deviceToken)
-        val arr = JSONArray(raw)
-        return buildList {
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                add(
-                    PendingRequest(
-                        request_id = o.optString("request_id"),
-                        item = o.optString("item"),
-                        mode = o.optString("mode"),
-                        purpose = o.optString("purpose"),
-                        ttl = o.optInt("ttl"),
-                        target = o.optString("target"),
-                        requester = o.optString("requester"),
-                        expires_at = o.optString("expires_at"),
-                        state = o.optString("state"),
-                        seal_public_key = o.optString("seal_public_key"),
-                        delivery = o.optString("delivery"),
-                        field = o.optString("field"),
-                        public_key = o.optString("public_key"),
-                        ssh_user = o.optString("ssh_user"),
-                        cert_ttl = o.optInt("cert_ttl"),
-                        items = parseBundleItems(o.optJSONArray("items")),
-                        lease_ttl = BundleWire.clampLeaseTtl(o.optInt("lease_ttl")),
-                    )
-                )
-            }
-        }
+        return parsePendingJson(raw)
     }
 
     fun registerPushToken(pushToken: String) {
@@ -175,18 +149,53 @@ class BrokerClient(
         request("POST", "/v1/device/join-requests/$id", body.toString(), deviceToken)
     }
 
-    private fun parseBundleItems(arr: JSONArray?): List<BundleRequestItem> {
-        if (arr == null) return emptyList()
-        return buildList {
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                add(
-                    BundleRequestItem(
-                        env = o.optString("env"),
-                        item = o.optString("item"),
-                        field = o.optString("field"),
+    companion object {
+        private fun optStringStrict(o: JSONObject, key: String): String =
+            (o.opt(key) as? String).orEmpty()
+
+        internal fun parsePendingJson(raw: String): List<PendingRequest> {
+            val arr = JSONArray(raw)
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        PendingRequest(
+                            request_id = optStringStrict(o, "request_id"),
+                            item = optStringStrict(o, "item"),
+                            mode = optStringStrict(o, "mode"),
+                            purpose = optStringStrict(o, "purpose"),
+                            ttl = o.optInt("ttl"),
+                            target = optStringStrict(o, "target"),
+                            requester = optStringStrict(o, "requester"),
+                            expires_at = optStringStrict(o, "expires_at"),
+                            state = optStringStrict(o, "state"),
+                            seal_public_key = optStringStrict(o, "seal_public_key"),
+                            delivery = optStringStrict(o, "delivery"),
+                            field = optStringStrict(o, "field"),
+                            public_key = optStringStrict(o, "public_key"),
+                            ssh_user = optStringStrict(o, "ssh_user"),
+                            cert_ttl = o.optInt("cert_ttl"),
+                            items = parseBundleItems(o.optJSONArray("items")),
+                            lease_ttl = BundleWire.clampLeaseTtl(o.optInt("lease_ttl")),
+                        )
                     )
-                )
+                }
+            }
+        }
+
+        private fun parseBundleItems(arr: JSONArray?): List<BundleRequestItem> {
+            if (arr == null) return emptyList()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        BundleRequestItem(
+                            env = optStringStrict(o, "env"),
+                            item = optStringStrict(o, "item"),
+                            field = optStringStrict(o, "field"),
+                        )
+                    )
+                }
             }
         }
     }

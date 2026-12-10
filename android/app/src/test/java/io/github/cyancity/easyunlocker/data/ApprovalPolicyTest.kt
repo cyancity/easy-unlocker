@@ -14,6 +14,7 @@ class ApprovalPolicyTest {
         val fileReq = PendingRequest(item = "WEBHOOK_SECRET", mode = "write", delivery = Delivery.FILE, target = "/srv/app/.env")
         val legacyEmptyReq = PendingRequest(item = "WEBHOOK_SECRET", mode = "write", delivery = "", target = "/srv/app/.env")
         val envKeyReq = PendingRequest(item = "WEBHOOK_SECRET", mode = "write", delivery = "env_file", target = "/srv/app/.env#WEBHOOK_SECRET")
+        val unknownModeReq = PendingRequest(item = "WEBHOOK_SECRET", mode = "", delivery = "")
         val ephemeralReq = PendingRequest(item = "API_KEY", mode = "write", delivery = Delivery.EPHEMERAL)
         val ephemeralCaseReq = PendingRequest(item = "API_KEY", mode = "write", delivery = " EPHEMERAL ")
         val signReq = PendingRequest(item = "ssh-ca", mode = "sign", delivery = "")
@@ -22,10 +23,38 @@ class ApprovalPolicyTest {
         assertTrue(ApprovalPolicy.isDiskWrite(fileReq))
         assertTrue(ApprovalPolicy.isDiskWrite(legacyEmptyReq))
         assertTrue(ApprovalPolicy.isDiskWrite(envKeyReq))
+        assertTrue(ApprovalPolicy.isDiskWrite(unknownModeReq))
         assertFalse(ApprovalPolicy.isDiskWrite(ephemeralReq))
         assertFalse(ApprovalPolicy.isDiskWrite(ephemeralCaseReq))
         assertFalse(ApprovalPolicy.isDiskWrite(signReq))
         assertFalse(ApprovalPolicy.isDiskWrite(listReq))
+    }
+
+    @Test
+    fun brokerPendingJsonParsingIsFailClosedForMalformedDeliveryFields() {
+        val raw = """
+            [
+              {"request_id":"r-missing","item":"K1","mode":"write","target":"/a/.env"},
+              {"request_id":"r-null","item":"K2","mode":"write","delivery":null,"target":"/b/.env"},
+              {"request_id":"r-num","item":"K3","mode":"write","delivery":123,"target":"/c/.env"},
+              {"request_id":"r-bool","item":"K4","mode":"write","delivery":true,"target":"/d/.env"},
+              {"request_id":"r-obj","item":"K5","mode":"write","delivery":{"kind":"ephemeral"},"target":"/e/.env"},
+              {"request_id":"r-arr","item":"K6","mode":"write","delivery":["ephemeral"],"target":"/f/.env"},
+              {"request_id":"r-unknown","item":"K7","mode":"write","delivery":"env_file","target":"/g/.env"},
+              {"request_id":"r-file","item":"K8","mode":"write","delivery":"file","lease_ttl":7200,"target":"/h/.env"},
+              {"request_id":"r-ephemeral","item":"K9","mode":"write","delivery":"ephemeral","lease_ttl":7200}
+            ]
+        """.trimIndent()
+        val parsed = BrokerClient.parsePendingJson(raw).associateBy { it.request_id }
+
+        listOf("r-missing", "r-null", "r-num", "r-bool", "r-obj", "r-arr", "r-unknown", "r-file").forEach { id ->
+            val req = parsed[id]!!
+            assertTrue("Expected $id to be fail-closed disk-write", ApprovalPolicy.isDiskWrite(req))
+            assertEquals(0, ApprovalPolicy.effectiveMaxLeaseTtl(req))
+        }
+        val eph = parsed["r-ephemeral"]!!
+        assertFalse(ApprovalPolicy.isDiskWrite(eph))
+        assertEquals(7200, ApprovalPolicy.effectiveMaxLeaseTtl(eph))
     }
 
     @Test
@@ -53,40 +82,76 @@ class ApprovalPolicyTest {
     }
 
     @Test
-    fun diskWriteRequestsAlwaysRequireBiometricAndRejectPasswordOrEmptyVia() {
+    fun diskWriteRequestsRejectEmptyDeviceCredentialAndPasswordVia() {
         val diskReq = PendingRequest(
+            request_id = "req-disk",
             item = "WEBHOOK_SECRET",
             mode = "write",
             delivery = Delivery.FILE,
             target = "/srv/app/.env",
+            lease_ttl = 7200,
+            selectedLeaseTtl = 7200,
         )
         val ephemeralReq = PendingRequest(
+            request_id = "req-eph",
             item = "API_KEY",
             mode = "write",
             delivery = Delivery.EPHEMERAL,
+            lease_ttl = 7200,
+            selectedLeaseTtl = 900,
         )
 
         assertTrue(ApprovalPolicy.requiresBiometricConfirmation(diskReq))
         assertNull(ApprovalPolicy.checkApprovalAllowed(diskReq, ApprovalPolicy.VIA_BIOMETRIC))
         assertNotNull(ApprovalPolicy.checkApprovalAllowed(diskReq, ApprovalPolicy.VIA_PASSWORD))
-        assertNotNull(ApprovalPolicy.checkApprovalAllowed(diskReq, ""))
+        assertNotNull(ApprovalPolicy.checkApprovalAllowed(diskReq, ApprovalPolicy.VIA_DEVICE_CREDENTIAL))
+        assertNotNull(ApprovalPolicy.checkApprovalAllowed(diskReq, ApprovalPolicy.VIA_NONE))
 
-        assertFalse(ApprovalPolicy.requiresBiometricConfirmation(ephemeralReq))
-        assertNull(ApprovalPolicy.checkApprovalAllowed(ephemeralReq, ApprovalPolicy.VIA_BIOMETRIC))
-        assertNull(ApprovalPolicy.checkApprovalAllowed(ephemeralReq, ApprovalPolicy.VIA_PASSWORD))
+        // Orchestration validateApproval checks negative via + card switch + vanished target.
+        assertTrue(
+            ApprovalPolicy.validateApproval(listOf(diskReq), "req-disk", "req-disk", ApprovalPolicy.VIA_NONE)
+                is ApprovalValidation.Rejected,
+        )
+        assertTrue(
+            ApprovalPolicy.validateApproval(listOf(diskReq), "req-disk", "req-disk", ApprovalPolicy.VIA_DEVICE_CREDENTIAL)
+                is ApprovalValidation.Rejected,
+        )
+        assertTrue(
+            ApprovalPolicy.validateApproval(listOf(diskReq), "req-disk", "req-disk", ApprovalPolicy.VIA_PASSWORD)
+                is ApprovalValidation.Rejected,
+        )
+        val okDisk = ApprovalPolicy.validateApproval(listOf(diskReq), "req-disk", "req-disk", ApprovalPolicy.VIA_BIOMETRIC)
+        assertTrue(okDisk is ApprovalValidation.Allowed)
+        assertEquals(0, (okDisk as ApprovalValidation.Allowed).approvedLeaseTtl)
+
+        // Card switch or missing target is always rejected with TargetChanged.
+        assertTrue(
+            ApprovalPolicy.validateApproval(listOf(diskReq, ephemeralReq), "req-disk", "req-eph", ApprovalPolicy.VIA_BIOMETRIC)
+                is ApprovalValidation.TargetChanged,
+        )
+        assertTrue(
+            ApprovalPolicy.validateApproval(listOf(diskReq), "req-disk", "req-gone", ApprovalPolicy.VIA_BIOMETRIC)
+                is ApprovalValidation.TargetChanged,
+        )
+
+        // Non-disk ephemeral request allows biometric, device_credential, password, or no-lock fallback.
+        val okEph = ApprovalPolicy.validateApproval(listOf(ephemeralReq), "req-eph", "req-eph", ApprovalPolicy.VIA_DEVICE_CREDENTIAL)
+        assertTrue(okEph is ApprovalValidation.Allowed)
+        assertEquals(900, (okEph as ApprovalValidation.Allowed).approvedLeaseTtl)
     }
 
     @Test
     fun batchApprovalIsBlockedWhenBundleCarriesDiskWriteDelivery() {
         val ephemeralBundle = PendingRequest(
+            request_id = "req-b-eph",
             item = ReservedItem.BUNDLE,
             mode = "write",
             delivery = Delivery.EPHEMERAL,
             lease_ttl = 7200,
         )
-        val fileBundle = ephemeralBundle.copy(delivery = Delivery.FILE, target = "/srv/app/.env")
-        val emptyDeliveryBundle = ephemeralBundle.copy(delivery = "")
-        val envFileBundle = ephemeralBundle.copy(delivery = "env_file", target = "/srv/app/.env")
+        val fileBundle = ephemeralBundle.copy(request_id = "req-b-file", delivery = Delivery.FILE, target = "/srv/app/.env")
+        val emptyDeliveryBundle = ephemeralBundle.copy(request_id = "req-b-empty", delivery = "")
+        val envFileBundle = ephemeralBundle.copy(request_id = "req-b-env", delivery = "env_file", target = "/srv/app/.env")
 
         assertTrue(ApprovalPolicy.isBatchAllowed(ephemeralBundle))
         assertNull(ApprovalPolicy.checkApprovalAllowed(ephemeralBundle, ApprovalPolicy.VIA_BIOMETRIC))
@@ -95,10 +160,33 @@ class ApprovalPolicyTest {
         assertFalse(ApprovalPolicy.isBatchAllowed(emptyDeliveryBundle))
         assertFalse(ApprovalPolicy.isBatchAllowed(envFileBundle))
 
-        assertNotNull(ApprovalPolicy.checkApprovalAllowed(fileBundle, ApprovalPolicy.VIA_BIOMETRIC))
+        assertTrue(
+            ApprovalPolicy.validateApproval(listOf(fileBundle), "req-b-file", "req-b-file", ApprovalPolicy.VIA_BIOMETRIC)
+                is ApprovalValidation.Rejected,
+        )
         assertNotNull(ApprovalPolicy.checkApprovalAllowed(fileBundle, ApprovalPolicy.VIA_PASSWORD))
         assertNotNull(ApprovalPolicy.checkApprovalAllowed(emptyDeliveryBundle, ApprovalPolicy.VIA_BIOMETRIC))
         assertEquals(0, ApprovalPolicy.effectiveMaxLeaseTtl(fileBundle))
+    }
+
+    @Test
+    fun resolveBiometricAuthViaDistinguishesBiometricAndDeviceCredential() {
+        assertEquals(
+            ApprovalPolicy.VIA_BIOMETRIC,
+            ApprovalPolicy.resolveBiometricAuthVia(2, typeBiometric = 2, typeDeviceCredential = 1, requireBiometric = false),
+        )
+        assertEquals(
+            ApprovalPolicy.VIA_DEVICE_CREDENTIAL,
+            ApprovalPolicy.resolveBiometricAuthVia(1, typeBiometric = 2, typeDeviceCredential = 1, requireBiometric = false),
+        )
+        assertEquals(
+            ApprovalPolicy.VIA_DEVICE_CREDENTIAL,
+            ApprovalPolicy.resolveBiometricAuthVia(-1, typeBiometric = 2, typeDeviceCredential = 1, requireBiometric = false),
+        )
+        assertEquals(
+            ApprovalPolicy.VIA_BIOMETRIC,
+            ApprovalPolicy.resolveBiometricAuthVia(-1, typeBiometric = 2, typeDeviceCredential = 1, requireBiometric = true),
+        )
     }
 
     @Test

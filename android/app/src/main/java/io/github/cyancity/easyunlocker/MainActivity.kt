@@ -143,7 +143,7 @@ class MainActivity : FragmentActivity() {
                 AppScreen(
                     state = state,
                     skipUnlockVisual = skipUnlockVisual && state.fromNotification && state.canFingerprint,
-                    onCreate = { confirmBiometric("创建保险库") { vm.createVault() } },
+                    onCreate = { confirmBiometric("创建保险库") { _ -> vm.createVault() } },
                     onCopyRecovery = { code -> copyRecoveryCode(code) },
                     onExportRecovery = {
                         picking = true
@@ -151,7 +151,7 @@ class MainActivity : FragmentActivity() {
                     },
                     onOpenLegacyRecovery = {
                         if (vm.state.value.screen == Screen.Unlock) {
-                            confirmBiometric("验证本人以查看旧恢复码") { vm.openLegacyRecoveryMigration() }
+                            confirmBiometric("验证本人以查看旧恢复码") { _ -> vm.openLegacyRecoveryMigration() }
                         } else {
                             vm.openLegacyRecoveryMigration()
                         }
@@ -163,7 +163,7 @@ class MainActivity : FragmentActivity() {
                         pickVault.launch(arrayOf("*/*"))
                     },
                     onUnlock = { code -> vm.unlock(code) },
-                    onFingerprint = { confirmBiometric("指纹解锁") { vm.unlockWithFingerprint() } },
+                    onFingerprint = { confirmBiometric("指纹解锁") { _ -> vm.unlockWithFingerprint() } },
                     onUnlockPassword = { pw -> vm.unlockWithPassword(pw) },
                     onGo = vm::go,
                     onOpenItem = vm::openItem,
@@ -188,7 +188,7 @@ class MainActivity : FragmentActivity() {
                     onSelectLease = vm::selectLeaseTtl,
                     onGenerateJoinLink = vm::generateJoinLink,
                     onDeleteJoinLink = vm::deleteJoinLink,
-                    onApproveJoin = { jr -> confirmBiometric("批准新设备加入") { vm.approveJoinRequest(jr) } },
+                    onApproveJoin = { jr -> confirmBiometric("批准新设备加入") { _ -> vm.approveJoinRequest(jr) } },
                     onDenyJoin = vm::denyJoinRequest,
                     onHoldVault = vm::holdVaultForSheet,
                     onReleaseVault = vm::releaseVaultForSheet,
@@ -204,18 +204,17 @@ class MainActivity : FragmentActivity() {
                     onRemember = vm::setRememberAlias,
                     onApprove = { reqId ->
                         val pending = vm.state.value.pending.firstOrNull { it.request_id == reqId }
-                            ?: vm.state.value.selectedPending
                         if (pending == null) {
-                            vm.approveRequest(reqId)
+                            vm.toast("待批准请求已变化，请刷新后再核对")
                         } else if (ApprovalPolicy.requiresBiometricConfirmation(pending)) {
                             confirmBiometric(
                                 title = "指纹确认写入磁盘",
                                 subtitle = "目标：${ApprovalPolicy.diskTargetLabel(pending.target)} · 每次落盘都需指纹确认",
                                 requireBiometric = true,
-                            ) { vm.approveRequest(reqId, via = ApprovalPolicy.VIA_BIOMETRIC) }
+                            ) { authVia -> vm.approveRequest(reqId, via = authVia) }
                         } else {
-                            confirmBiometric("批准这次请求") {
-                                vm.approveRequest(reqId, via = ApprovalPolicy.VIA_BIOMETRIC)
+                            confirmBiometric("批准这次请求") { authVia ->
+                                vm.approveRequest(reqId, via = authVia)
                             }
                         }
                     },
@@ -404,7 +403,7 @@ class MainActivity : FragmentActivity() {
         title: String,
         subtitle: String = "认证只在本机完成",
         requireBiometric: Boolean = false,
-        onOk: () -> Unit,
+        onOk: (String) -> Unit,
     ) {
         val manager = BiometricManager.from(this)
         val authenticators = if (requireBiometric) {
@@ -418,14 +417,20 @@ class MainActivity : FragmentActivity() {
                 vm.toast("落盘请求必须通过指纹确认，请先在系统设置中录入指纹")
                 return
             }
-            onOk()
+            onOk(ApprovalPolicy.VIA_NONE)
             return
         }
         authenticating = true
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 skipUnlockVisual = false
-                onOk()
+                val authVia = ApprovalPolicy.resolveBiometricAuthVia(
+                    authenticationType = result.authenticationType,
+                    typeBiometric = BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC,
+                    typeDeviceCredential = BiometricPrompt.AUTHENTICATION_RESULT_TYPE_DEVICE_CREDENTIAL,
+                    requireBiometric = requireBiometric,
+                )
+                onOk(authVia)
                 authenticating = false
             }
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {

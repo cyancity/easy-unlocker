@@ -41,7 +41,7 @@ struct PendingView: View {
         state.pending.filter { $0.remainingSeconds(now: now) > 0 }
     }
     private var req: PendingRequest? {
-        live.first ?? state.selectedPending.flatMap { $0.remainingSeconds(now: now) > 0 ? $0 : nil }
+        ApprovalPolicy.resolveDisplayedPending(live, selectedId: state.selectedPending?.requestId)
     }
 
     var body: some View {
@@ -355,7 +355,9 @@ struct PendingView: View {
         if state.items.isEmpty {
             FootNote(text: "库里还没有条目——点上面的「新建」就地加一条。", alignLeft: true)
         }
-        DeliveryNotice(delivery: req.delivery, target: req.target)
+        if !req.writesToDisk {
+            DeliveryNotice(delivery: req.delivery, target: req.target)
+        }
     }
 
     // MARK: #items 名单请求
@@ -430,30 +432,30 @@ struct PendingView: View {
             return field == .note ? !chosen.note.isEmpty : !chosen.secret.isEmpty
         }()
 
+        let reqId = req.requestId
         VStack(spacing: 10) {
             if !bundleReq {
                 Button {
+                    let bioKey = state.biometryKey
                     if req.writesToDisk {
-                        if AppState.uiTesting {
-                            state.approveSelected(via: state.biometryKey)
-                        } else if bioAvailable() {
+                        if bioAvailable() && !bioKey.isEmpty {
                             withAnimation(.easeOut(duration: 0.22)) { bioBusy = true }
                             let targetLabel = req.target.isEmpty ? "目标文件" : req.target
                             runBio(reason: "确认写入磁盘：\(targetLabel)") {
                                 bioBusy = false
-                                if $0 { state.approveSelected(via: state.biometryKey) }
+                                if $0 { state.approveRequest(expectedRequestId: reqId, via: bioKey) }
                             }
                         } else {
                             state.showToast("落盘请求必须通过 \(state.biometryName) 确认，请先在系统设置中开启生物识别")
                         }
-                    } else if bioAvailable() {
+                    } else if bioAvailable() && !bioKey.isEmpty {
                         withAnimation(.easeOut(duration: 0.22)) { bioBusy = true }
                         runBio {
                             bioBusy = false
-                            if $0 { state.approveSelected(via: state.biometryKey) }
+                            if $0 { state.approveRequest(expectedRequestId: reqId, via: bioKey) }
                         }
                     } else {
-                        state.approveSelected(via: state.biometryKey)
+                        state.approveRequest(expectedRequestId: reqId, via: "")
                     }
                 } label: {
                     Label(approveLabel(req), systemImage: state.biometryIcon)
@@ -475,7 +477,7 @@ struct PendingView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                         Button("确认批准") {
                             dismissKeyboard()
-                            state.approveWithPassword(password)
+                            state.approveRequestWithPassword(expectedRequestId: reqId, password: password)
                             password = ""
                         }
                         .font(.system(size: 15, weight: .medium))
@@ -499,7 +501,7 @@ struct PendingView: View {
                     .buttonStyle(TintedButtonStyle(disabled: !ready))
                     .disabled(!ready)
                 }
-                Button("拒绝") { state.denySelected() }
+                Button("拒绝") { state.denyRequest(expectedRequestId: reqId) }
                     .buttonStyle(TintedButtonStyle(danger: true))
                     .accessibilityIdentifier("pending.deny.\(req.id)")
             }

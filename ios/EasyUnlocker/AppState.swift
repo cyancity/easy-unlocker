@@ -467,33 +467,52 @@ final class AppState: ObservableObject {
         showToast("已超时")
     }
 
-    /// 批准入口：list / sign / 普通三种。via 只用于本地记录展示。
-    func approveSelected(via: String = "faceid") {
-        guard let req = selectedPending else { return }
-        if ReservedItem.isListRequest(req.item) { approveListRequest(req, via: via); return }
-        if ReservedItem.isBundleRequest(req.item) {
-            showToast("批量请求请在 Android 上批准")
+    /// 批准入口：必须显式绑定页面展示的 request_id 与真实认证方式（禁止默认伪造 via）。
+    func approveRequest(expectedRequestId: String, via: String) {
+        guard let req = ApprovalPolicy.verifyApprovalTarget(
+            currentPending: pending,
+            currentSelectedId: selectedPending?.requestId,
+            expectedRequestId: expectedRequestId
+        ) else {
+            showToast("待批准请求已变化，请重新核对后再批准")
             return
         }
+        if let reason = ApprovalPolicy.checkApprovalAllowed(req, via: via) {
+            showToast(reason)
+            return
+        }
+        if ReservedItem.isListRequest(req.item) { approveListRequest(req, via: via); return }
         if req.mode == "sign" { approveSignRequest(req, via: via); return }
         approveValueRequest(req, via: via)
     }
 
-    /// 密码兜底：密码校验过才走正常批准。落盘请求不允许改用密码绕过生物识别。
-    func approveWithPassword(_ password: String) {
-        if selectedPending?.writesToDisk == true {
-            showToast("落盘请求每次都必须通过 \(biometryName) 确认，不能使用密码批准")
+    /// 密码兜底：绑定 request_id，密码校验过才走正常批准；落盘请求不允许改用密码绕过生物识别。
+    func approveRequestWithPassword(expectedRequestId: String, password: String) {
+        guard let req = ApprovalPolicy.verifyApprovalTarget(
+            currentPending: pending,
+            currentSelectedId: selectedPending?.requestId,
+            expectedRequestId: expectedRequestId
+        ) else {
+            showToast("待批准请求已变化，请重新核对后再批准")
+            return
+        }
+        if let reason = ApprovalPolicy.checkApprovalAllowed(req, via: "password") {
+            showToast(reason)
             return
         }
         Task {
             let ok = await Task.detached { self.repo.verifyPassword(password) }.value
-            if ok { approveSelected(via: "password") } else { showToast("密码不对") }
+            if ok {
+                approveRequest(expectedRequestId: expectedRequestId, via: "password")
+            } else {
+                showToast("密码不对")
+            }
         }
     }
 
     private func approveValueRequest(_ req: PendingRequest, via: String) {
-        if req.writesToDisk && !["faceid", "touchid", "opticid", "biometric"].contains(via) {
-            showToast("落盘请求每次都必须通过 \(biometryName) 确认，不能跳过或改用密码批准")
+        if let reason = ApprovalPolicy.checkApprovalAllowed(req, via: via) {
+            showToast(reason)
             return
         }
         guard let itemId = req.selectedItemId else { showToast("请先选一条凭据"); return }
@@ -594,8 +613,16 @@ final class AppState: ObservableObject {
         releaseVault()
     }
 
-    func denySelected() {
-        guard let req = selectedPending, let broker = client() else { return }
+    func denyRequest(expectedRequestId: String) {
+        guard let req = ApprovalPolicy.verifyApprovalTarget(
+            currentPending: pending,
+            currentSelectedId: selectedPending?.requestId,
+            expectedRequestId: expectedRequestId
+        ) else {
+            showToast("当前请求已变化，请重新确认")
+            return
+        }
+        guard let broker = client() else { return }
         Task {
             try? await broker.decide(requestId: req.requestId, decision: "deny", payload: nil)
             rememberDecision(req, decision: "denied")
@@ -620,14 +647,16 @@ final class AppState: ObservableObject {
     func holdVaultForSheet() { holdVault() }
     func releaseVaultForSheet() { releaseVault() }
 
-    /// UI 测试模式：`-ui-testing` 启动参数或 `UI_TESTING=1` 环境变量关闭生物识别闸门与
-    /// Face ID 快捷路径——真机/模拟器上生物信号不可靠，测试要确定性。
-    /// 环境变量是兜底：部分 XCUITest 启动通道不传递 argv。
-    static let uiTesting =
-        ProcessInfo.processInfo.arguments.contains("-ui-testing")
-        || ProcessInfo.processInfo.environment["UI_TESTING"] == "1"
-        || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-        || UserDefaults.standard.bool(forKey: "ui-testing")
+    /// UI 测试模式：仅在 DEBUG 构建下生效；Release 包恒为 false，禁止持久化开关。
+    static let uiTesting: Bool = {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("-ui-testing")
+            || ProcessInfo.processInfo.environment["UI_TESTING"] == "1"
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        #else
+        return false
+        #endif
+    }()
 
     // MARK: - 生物识别展示（Face ID / Touch ID / Optic ID——按硬件动态出文案）
 
@@ -656,13 +685,13 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 记录到批准历史的 via 值。
+    /// 记录到批准历史的 via 值；无生物识别时返回空串，绝不伪造 "biometric"。
     var biometryKey: String {
         switch biometry {
         case .faceID: return "faceid"
         case .touchID: return "touchid"
         case .opticID: return "opticid"
-        default: return "biometric"
+        default: return ""
         }
     }
 

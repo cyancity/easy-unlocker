@@ -555,7 +555,9 @@ private fun PendingBody(
             }
             SecretPreview(if (field == VaultField.NOTE) chosen.note else chosen.secret)
         }
-        DeliveryNotice(req.delivery, req.target)
+        if (!ApprovalPolicy.isDiskWrite(req)) {
+            DeliveryNotice(req.delivery, req.target)
+        }
         if (state.items.isEmpty()) {
             Text("库里还没有条目，点上面的「新建」就地加一条。", color = Tokens.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 16.dp))
         }
