@@ -197,25 +197,52 @@ func TestReadFileLimitsAndReadOnly(t *testing.T) {
 
 func TestSuggestGroup(t *testing.T) {
 	cases := map[string]Group{
-		"OPENAI_API_KEY":       GroupAI,
-		"ANTHROPIC_API_KEY":    GroupAI,
-		"CLOUDFLARE_API_TOKEN": GroupCloud,
-		"AWS_SECRET_ACCESS":    GroupCloud,
-		"DATABASE_URL":         GroupDatabase,
-		"REDIS_PASSWORD":       GroupDatabase,
-		"SMTP_PASS":            GroupMessaging,
-		"TELEGRAM_BOT_TOKEN":   GroupMessaging,
-		"JWT_SECRET":           GroupAuth,
-		"OAUTH_CLIENT_SECRET":  GroupAuth,
-		"PORT":                 GroupOther,
-		"FAIRY_TALE":           GroupOther,
+		"GITHUB_TOTP_SECRET":   GroupTOTP,
+		"MFA_SEED":             GroupTOTP,
+		"SMTP_PASS":            GroupLogin,
+		"ADMIN_USERNAME":       GroupLogin,
+		"DATABASE_PASSWORD":    GroupLogin,
+		"DATABASE_URL":         GroupDB,
+		"REDIS_URL":            GroupDB,
+		"POSTGRES_DSN":         GroupDB,
+		"OPENAI_API_KEY":       GroupAPI,
+		"CLOUDFLARE_API_TOKEN": GroupAPI,
+		"AWS_ACCESS_KEY_ID":    GroupAPI,
+		"GH_TOKEN":             GroupToken,
+		"TELEGRAM_BOT_TOKEN":   GroupToken,
+		"SLACK_WEBHOOK_URL":    GroupToken,
+		"JWT_SECRET":           GroupToken,
+		"DEPLOY_PRIVATE_KEY":   GroupKey,
+		"SSH_KEY":              GroupKey,
+		"STRIPE_SECRET":        GroupKey,
+		"PORT":                 GroupKey,
 	}
 	for key, want := range cases {
 		if got := SuggestGroup(key); got != want {
 			t.Fatalf("SuggestGroup(%s)=%s want %s", key, got, want)
 		}
 	}
-	if len(Groups) != 6 {
-		t.Fatalf("want 6 groups, got %d", len(Groups))
+	want := []Group{"login", "totp", "api", "token", "db", "key"}
+	if len(Groups) != len(want) {
+		t.Fatalf("want 6 groups, got %v", Groups)
+	}
+	for i, g := range want {
+		if Groups[i] != g {
+			t.Fatalf("Groups[%d]=%s want %s (v2 DESIGN.md category keys)", i, Groups[i], g)
+		}
+	}
+}
+
+func TestParseDuplicateKeysAreCaseInsensitive(t *testing.T) {
+	src := "api_key=val1\nOTHER=x\nAPI_KEY=val2\n"
+	assertPairs(t, parsePairs(t, src, PolicySkip), pair{"api_key", "val1"}, pair{"OTHER", "x"})
+	assertPairs(t, parsePairs(t, src, PolicyOverwrite), pair{"API_KEY", "val2"}, pair{"OTHER", "x"})
+	_, err := Parse([]byte(src), PolicyFail)
+	var lineErr *LineError
+	if !errors.As(err, &lineErr) || lineErr.Line != 3 || !strings.Contains(err.Error(), "第 1 行") {
+		t.Fatalf("fail policy must reject case-only duplicates at parse time, err=%v", err)
+	}
+	if strings.Contains(err.Error(), "val") {
+		t.Fatalf("error leaked a value: %v", err)
 	}
 }

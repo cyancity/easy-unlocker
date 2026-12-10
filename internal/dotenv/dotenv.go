@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/cyancity/easy-unlocker/internal/protocol"
@@ -51,21 +51,19 @@ type LineError struct {
 
 func (e *LineError) Error() string { return fmt.Sprintf("第 %d 行：%s", e.Line, e.Reason) }
 
+var errNotRegular = errors.New(".env 路径不是普通文件")
+
 // ErrTooLarge is returned when the file exceeds MaxFileBytes.
 var ErrTooLarge = fmt.Errorf(".env 文件超过 %d 字节上限", MaxFileBytes)
 
 // ReadFile opens path read-only, refuses non-regular or oversized files and parses it.
 // The file is never written, truncated or removed.
 func ReadFile(path string, onDuplicate Policy) ([]Entry, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY, 0)
+	file, info, err := openRegular(path)
 	if err != nil {
-		return nil, errors.New("无法只读打开 .env 文件")
+		return nil, err
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New(".env 路径不是普通文件")
-	}
 	if info.Size() > MaxFileBytes {
 		return nil, ErrTooLarge
 	}
@@ -83,7 +81,8 @@ func ReadFile(path string, onDuplicate Policy) ([]Entry, error) {
 // Parse reads KEY=VALUE, export KEY=VALUE, single and double quotes (both may span
 // lines), \n \r \t \" \\ \$ escapes inside double quotes, full-line and trailing
 // comments, a leading UTF-8 BOM, and CRLF or LF line endings. Values are literal:
-// no ${VAR} interpolation.
+// no ${VAR} interpolation. Duplicate keys are compared case-insensitively,
+// the same way vault item names are matched.
 func Parse(data []byte, onDuplicate Policy) ([]Entry, error) {
 	if len(data) > MaxFileBytes {
 		return nil, ErrTooLarge
@@ -104,23 +103,24 @@ func Parse(data []byte, onDuplicate Policy) ([]Entry, error) {
 		if !ok {
 			return entries, nil
 		}
-		at, seen := index[entry.Key]
+		folded := strings.ToUpper(entry.Key)
+		at, seen := index[folded]
 		if !seen {
-			index[entry.Key] = len(entries)
-			firstLine[entry.Key] = entry.Line
+			index[folded] = len(entries)
+			firstLine[folded] = entry.Line
 			entries = append(entries, entry)
 			continue
 		}
 		switch onDuplicate {
 		case PolicyOverwrite:
 			clear(entries[at].Value)
-			entries[at].Value, entries[at].Line = entry.Value, entry.Line
+			entries[at] = entry
 		case PolicySkip:
 			clear(entry.Value)
 		default:
 			clear(entry.Value)
 			clearEntries(entries)
-			return nil, &LineError{Line: entry.Line, Reason: fmt.Sprintf("键 %s 重复（首次出现在第 %d 行）", entry.Key, firstLine[entry.Key])}
+			return nil, &LineError{Line: entry.Line, Reason: fmt.Sprintf("键 %s 重复（不区分大小写，首次出现在第 %d 行）", entry.Key, firstLine[folded])}
 		}
 	}
 }
