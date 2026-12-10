@@ -367,10 +367,14 @@ func TestImportEnvWrongPasswordAndRequesterToken(t *testing.T) {
 	}
 
 	t.Setenv("EASY_UNLOCKER_APPROVER_TOKEN", h.approver)
-	stdin, _ := os.CreateTemp(t.TempDir(), "pw-*")
+	stdin, err := os.CreateTemp(t.TempDir(), "pw-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
 	_, _ = stdin.WriteString("wrong-password\n")
 	_, _ = stdin.Seek(0, io.SeekStart)
-	err := runImportEnv(cli.Settings{BrokerURL: h.brokerURL}, []string{h.envPath, "--password-stdin"}, importStdio{In: stdin, Out: io.Discard, Err: io.Discard})
+	err = runImportEnv(cli.Settings{BrokerURL: h.brokerURL}, []string{h.envPath, "--password-stdin"}, importStdio{In: stdin, Out: io.Discard, Err: io.Discard})
 	if err == nil || !strings.Contains(err.Error(), "解锁密码不对") {
 		t.Fatalf("wrong password err=%v", err)
 	}
@@ -378,10 +382,14 @@ func TestImportEnvWrongPasswordAndRequesterToken(t *testing.T) {
 
 func TestImportEnvPasswordStdinIsBounded(t *testing.T) {
 	h := newImportHarness(t)
-	stdin, _ := os.CreateTemp(t.TempDir(), "pw-*")
+	stdin, err := os.CreateTemp(t.TempDir(), "pw-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
 	_, _ = stdin.WriteString(strings.Repeat("p", 64<<10))
 	_, _ = stdin.Seek(0, io.SeekStart)
-	err := runImportEnv(cli.Settings{BrokerURL: h.brokerURL}, []string{h.envPath, "--password-stdin", "--dry-run"}, importStdio{In: stdin, Out: io.Discard, Err: io.Discard})
+	err = runImportEnv(cli.Settings{BrokerURL: h.brokerURL}, []string{h.envPath, "--password-stdin", "--dry-run"}, importStdio{In: stdin, Out: io.Discard, Err: io.Discard})
 	if err == nil || !strings.Contains(err.Error(), "4096 字节上限") {
 		t.Fatalf("oversized stdin password must be refused, err=%v", err)
 	}
