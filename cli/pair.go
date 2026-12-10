@@ -26,20 +26,29 @@ func DefaultConfigPath(configPath string) string {
 	return ""
 }
 
-// WriteConfig 原子写配置（0600）。pairing_token 在配对模型里就是「这台机器的设备令牌」。
+// WriteConfig 原子更新配置中的 broker_url 与 pairing_token（0600 / Windows 私有 ACL）。
+// 配置文件已存在时保留其余键（如 requester、lease 及未知键）、注释与原有行序。
 func WriteConfig(configPath, brokerURL, token string) error {
 	if strings.TrimSpace(configPath) == "" {
 		return errors.New("配置路径不能为空")
 	}
-	if strings.TrimSpace(brokerURL) == "" || strings.TrimSpace(token) == "" {
+	cleanBroker := strings.TrimRight(strings.TrimSpace(brokerURL), "/")
+	cleanToken := strings.TrimSpace(token)
+	if cleanBroker == "" || cleanToken == "" {
 		return errors.New("broker 地址和令牌都不能为空")
+	}
+	if strings.ContainsAny(cleanBroker, "\r\n") || strings.ContainsAny(cleanToken, "\r\n") {
+		return errors.New("broker 地址和令牌不能包含换行符")
 	}
 	dir := filepath.Dir(configPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return errors.New("无法创建配置目录")
 	}
-	content := fmt.Sprintf("broker_url=%s\npairing_token=%s\n",
-		strings.TrimRight(strings.TrimSpace(brokerURL), "/"), strings.TrimSpace(token))
+	existing, err := os.ReadFile(configPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("无法读取现有配置文件")
+	}
+	content := mergeConfigContent(string(existing), cleanBroker, cleanToken)
 	tmp, err := os.CreateTemp(dir, ".easyget-config-*")
 	if err != nil {
 		return errors.New("无法写临时配置")
@@ -70,6 +79,55 @@ func WriteConfig(configPath, brokerURL, token string) error {
 		return errors.New("无法替换配置文件")
 	}
 	return nil
+}
+
+func mergeConfigContent(existing, brokerURL, token string) string {
+	brokerLine := "broker_url=" + brokerURL
+	tokenLine := "pairing_token=" + token
+	if existing == "" {
+		return brokerLine + "\n" + tokenLine + "\n"
+	}
+
+	lineEnding := "\n"
+	if strings.Contains(existing, "\r\n") {
+		lineEnding = "\r\n"
+	}
+	trimmed := strings.TrimSuffix(existing, "\n")
+	trimmed = strings.TrimSuffix(trimmed, "\r")
+	rawLines := strings.Split(trimmed, "\n")
+
+	out := make([]string, 0, len(rawLines)+2)
+	var seenBroker, seenToken bool
+	for _, raw := range rawLines {
+		line := strings.TrimSuffix(raw, "\r")
+		stripped := strings.TrimSpace(line)
+		if stripped != "" && !strings.HasPrefix(stripped, "#") {
+			if parts := strings.SplitN(stripped, "=", 2); len(parts) == 2 {
+				switch strings.TrimSpace(parts[0]) {
+				case "broker_url":
+					if !seenBroker {
+						out = append(out, brokerLine)
+						seenBroker = true
+					}
+					continue
+				case "pairing_token":
+					if !seenToken {
+						out = append(out, tokenLine)
+						seenToken = true
+					}
+					continue
+				}
+			}
+		}
+		out = append(out, line)
+	}
+	if !seenBroker {
+		out = append(out, brokerLine)
+	}
+	if !seenToken {
+		out = append(out, tokenLine)
+	}
+	return strings.Join(out, lineEnding) + lineEnding
 }
 
 // ClaimResult 是 /v1/pair/claim 的完整返回：桌面端要用 role 判断这台机器是
