@@ -21,8 +21,8 @@ func NewAgentClient(configPath string) AgentClient {
 }
 
 func (c AgentClient) call(req agentRequest) (agentResponse, error) {
-	if strings.TrimSpace(c.SocketPath) == "" {
-		return agentResponse{}, errors.New("agent socket path unavailable")
+	if err := validateAgentSocketPathLength(c.SocketPath); err != nil {
+		return agentResponse{}, err
 	}
 	if err := verifyAgentSocketPath(c.SocketPath); err != nil {
 		return agentResponse{}, err
@@ -122,8 +122,8 @@ func (c AgentClient) Revoke(id string, all bool) (int, error) {
 
 // EnsureRunning spawns a detached `easyGet agent` background process when none is listening.
 func (c AgentClient) EnsureRunning(configPath string) error {
-	if strings.TrimSpace(c.SocketPath) == "" {
-		return errors.New("agent socket path unavailable")
+	if err := validateAgentSocketPathLength(c.SocketPath); err != nil {
+		return err
 	}
 	if err := verifyAgentSocketPath(c.SocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

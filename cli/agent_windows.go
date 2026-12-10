@@ -12,6 +12,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const (
+	maxAgentSocketPathBytes = 107
+	// Windows AF_UNIX sockets are stored on NTFS as reparse points with this tag.
+	ioReparseTagAFUnix = 0x80000023
+)
+
 func isWindowsReparsePoint(path string) (bool, error) {
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -22,6 +28,23 @@ func isWindowsReparsePoint(path string) (bool, error) {
 		return false, err
 	}
 	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
+}
+
+func isWindowsUnsafeSocketReparsePoint(path string) (bool, error) {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	var data windows.Win32finddata
+	h, err := windows.FindFirstFile(ptr, &data)
+	if err != nil {
+		return false, err
+	}
+	_ = windows.FindClose(h)
+	if data.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+		return false, nil
+	}
+	return data.Reserved0 != ioReparseTagAFUnix, nil
 }
 
 func checkPrivateAgentDir(dir string) error {
@@ -76,11 +99,11 @@ func verifyAgentSocketPath(sockPath string) error {
 	if err != nil {
 		return err
 	}
-	reparse, err := isWindowsReparsePoint(sockPath)
+	unsafeReparse, err := isWindowsUnsafeSocketReparsePoint(sockPath)
 	if err != nil {
 		return err
 	}
-	if reparse {
+	if unsafeReparse {
 		return errors.New("agent socket must not be a reparse point")
 	}
 	return checkConfigPrivate(sockPath, info)
