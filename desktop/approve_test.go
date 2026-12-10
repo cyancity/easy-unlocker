@@ -77,6 +77,12 @@ func TestValidateApproveTargetRejectsSignBundleFileAndUnknownMode(t *testing.T) 
 	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY", Mode: "write", Delivery: ""}); err == nil {
 		t.Fatal("expected empty delivery (implicit file delivery) approval to be rejected on desktop")
 	}
+	if err := validateApproveTarget(&pendingView{Item: " #ITEMS ", Mode: "write", Delivery: "file"}); err == nil {
+		t.Fatal("expected non-canonical #items with file delivery to be rejected on desktop")
+	}
+	if err := validateApproveTarget(&pendingView{Item: "#ITEMS", Mode: "write", Delivery: "ephemeral"}); err == nil {
+		t.Fatal("expected non-canonical #ITEMS to be rejected on desktop")
+	}
 	if err := validateApproveTarget(&pendingView{Item: "#items", Mode: "write"}); err != nil {
 		t.Fatalf("#items should remain allowed: %v", err)
 	}
