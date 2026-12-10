@@ -257,7 +257,7 @@ func TestSaveConfigRoleSeparationAndStartupCleanupNotice(t *testing.T) {
 		t.Fatalf("approver saveConfig unexpectedly created easyGet config: %v", err)
 	}
 
-	// 2) Saving requester config MAY write token into easyGet config.
+	// 2) A requester config writes its own token into easyGet config.
 	requesterCfg := config{
 		BrokerURL:  "https://broker.example.com",
 		Token:      "requester-token-fixture",
@@ -266,6 +266,15 @@ func TestSaveConfigRoleSeparationAndStartupCleanupNotice(t *testing.T) {
 	}
 	if err := saveConfig(requesterCfg); err != nil {
 		t.Fatalf("saveConfig(requester): %v", err)
+	}
+	if err := writeEasyGetConfig(approverCfg); err != nil {
+		t.Fatalf("writeEasyGetConfig(approver): %v", err)
+	}
+	if _, err := os.Stat(cliCfgPath); !os.IsNotExist(err) {
+		t.Fatalf("approver without requester token must not create easyGet config: %v", err)
+	}
+	if err := writeEasyGetConfig(requesterCfg); err != nil {
+		t.Fatalf("writeEasyGetConfig(requester): %v", err)
 	}
 	cliRaw, err := os.ReadFile(cliCfgPath)
 	if err != nil || !strings.Contains(string(cliRaw), "pairing_token=requester-token-fixture") {

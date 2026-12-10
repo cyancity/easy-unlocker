@@ -31,17 +31,24 @@ type App struct {
 	qrSession     *qrPairSession // 进行中的扫码配对，nil = 无
 	startupNotice string
 	clipboardSet  func(context.Context, string) error
+	emit          func(name string)
+	syncMu        sync.Mutex // 串行化 /v1/vault 往返，见 vaultsync.go
 
-	windowHidden atomic.Bool            // 窗口被关到托盘
-	quitting     atomic.Bool            // 托盘「退出」= 真退出，绕过 hide-on-close
-	autoPinned   atomic.Bool            // 通知时顶过 AlwaysOnTop，pending 清零时撤
-	autoShown    atomic.Bool            // 通知把隐藏的窗口弹了出来，pending 清零时收回
-	seenReqs     map[string]struct{}    // 已知 pending 请求 id，后台提醒去重用
+	windowHidden atomic.Bool         // 窗口被关到托盘
+	quitting     atomic.Bool         // 托盘「退出」= 真退出，绕过 hide-on-close
+	autoPinned   atomic.Bool         // 通知时顶过 AlwaysOnTop，pending 清零时撤
+	autoShown    atomic.Bool         // 通知把隐藏的窗口弹了出来，pending 清零时收回
+	seenReqs     map[string]struct{} // 已知 pending 请求 id，后台提醒去重用
 }
 
 func NewApp() *App {
 	app := &App{
 		clipboardSet: wailsRuntime.ClipboardSetText,
+	}
+	app.emit = func(name string) {
+		if app.ctx != nil {
+			wailsRuntime.EventsEmit(app.ctx, name)
+		}
 	}
 	var notices []string
 	if path, err := configPath(); err == nil {
@@ -61,15 +68,13 @@ func NewApp() *App {
 	cfg, _ := loadConfig()
 	app.cfg = cfg
 	app.cached = loadVaultCache()
-	if cfg.Token != "" {
-		app.requester = &cli.Client{BrokerURL: cfg.BrokerURL, PairingToken: cfg.Token}
-	}
+	app.requester = cfg.requesterClient()
 	if cleaned, err := cleanupLeakedApproverToken(cfg, easyGetConfigPathFn()); err != nil {
 		msg := "安全提示：检查或清理 easyGet 配置中的桌面 approver 令牌失败（" + err.Error() + "），请手动检查 easyGet 配置并改用独立 requester 令牌。"
 		notices = append(notices, msg)
 		log.Println("security cleanup failed:", err)
 	} else if cleaned {
-		msg := "安全升级：已从 easyGet 配置中清除桌面批准端（approver）高权限令牌。请使用手机配对码或加入链接重新为 easyGet 配对独立 requester 令牌。"
+		msg := "安全升级：已从 easyGet 配置中清除桌面批准端（approver）高权限令牌，桌面会自动为 easyGet 申请独立的 requester 令牌。"
 		notices = append(notices, msg)
 		log.Println("security:", msg)
 	}
@@ -93,7 +98,13 @@ func (a *App) startup(ctx context.Context) {
 	a.initToast()
 	go a.watchSessionLock()
 	go a.watchPending()
+	go a.watchVault()
 	go a.runTray()
+	go func() {
+		if err := a.ensureRequesterToken(); err != nil {
+			log.Println("ensure requester token:", err)
+		}
+	}()
 }
 
 // ---------- 状态 ----------
@@ -142,8 +153,8 @@ func (a *App) Status() statusView {
 
 // ---------- 配对 ----------
 
-// Pair 用手机上的一次性码换设备令牌。role=approver 的码 → 这台机器也是批准端。
-// 仅 role=requester 时同步写 easyGet 配置，approver 令牌不会写入 CLI 配置。
+// Pair 用手机上的一次性码换设备令牌。role=approver 的码 → 这台机器也是批准端，
+// 另铸一张 requester 令牌给 easyGet；approver 令牌不会写入 CLI 配置。
 func (a *App) Pair(brokerURL, code string) (statusView, error) {
 	host, _ := os.Hostname()
 	result, err := cli.PairClaimFull(brokerURL, code, host+" (desktop)")
@@ -156,23 +167,20 @@ func (a *App) Pair(brokerURL, code string) (statusView, error) {
 		Role:       result.Role,
 		DeviceName: result.Name,
 	}
-	if err := saveConfig(cfg); err != nil {
-		return statusView{}, err
-	}
-	a.mu.Lock()
-	a.cfg = cfg
-	a.requester = &cli.Client{BrokerURL: cfg.BrokerURL, PairingToken: cfg.Token}
-	a.mu.Unlock()
-	// 配对完顺手拉一次 vault：批准端拿不到库就只能当请求端用。
-	_, _ = a.SyncVault()
-	return a.Status(), nil
+	return a.adoptPairing(cfg)
 }
 
-// Unpair 撤销自己这台设备的令牌并清掉本地状态（= 登出这台机器）。
+// Unpair 撤销自己这台设备的令牌并清掉本地状态（= 登出这台机器）。全程持 syncMu，与同步、补铸互斥。
 func (a *App) Unpair() error {
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
 	a.mu.Lock()
 	client := newBrokerClient(a.cfg.BrokerURL, a.cfg.Token)
+	requesterID := a.cfg.RequesterDeviceID
 	a.mu.Unlock()
+	if requesterID != "" {
+		_ = client.revokeDevice(requesterID)
+	}
 	// 找自己的设备 id：撤销端点只认 id，不认令牌。
 	devices, err := client.devices()
 	var selfID string
@@ -200,73 +208,7 @@ func (a *App) Unpair() error {
 	return wipeConfig()
 }
 
-// ---------- vault 同步与解锁 ----------
-
-// SyncVault 从 broker 拉最新整库密文并写本地缓存。返回是否拿到 blob。
-func (a *App) SyncVault() (bool, error) {
-	a.mu.Lock()
-	client := newBrokerClient(a.cfg.BrokerURL, a.cfg.Token)
-	a.mu.Unlock()
-	payload, found, err := client.vaultGet()
-	if err != nil {
-		return false, err
-	}
-	if !found {
-		return false, nil
-	}
-	cached := vaultCache{Blob: payload.Blob, Wrap: payload.Wrap, UpdatedAt: payload.UpdatedAt}
-	a.mu.Lock()
-	a.cached = cached
-	a.mu.Unlock()
-	if err := saveVaultCache(cached); err != nil {
-		log.Println("saveVaultCache:", err)
-	}
-	return true, nil
-}
-
-// Unlock 先试 password.wrap（解锁密码），不对再试恢复码——同一个入口，
-// 用户不用管自己手上是哪把钥匙。
-func (a *App) Unlock(secret string) (int, error) {
-	a.mu.Lock()
-	blob := a.cached.Blob
-	wrap := a.cached.Wrap
-	updated := a.cached.UpdatedAt
-	a.mu.Unlock()
-	if blob == "" {
-		return 0, errors.New("还没有同步到 vault——在手机上开一次库让它推上来")
-	}
-	secret = strings.TrimSpace(secret)
-	if secret == "" {
-		return 0, errors.New("请输入解锁密码或恢复码")
-	}
-	var key []byte
-	if wrap != "" {
-		if k, err := unwrapVaultKey(wrap, secret); err == nil {
-			key = k
-		}
-	}
-	if key == nil {
-		k, err := deriveVaultKeyFromRecovery(blob, secret)
-		if err != nil {
-			return 0, errors.New("解锁失败：既不是解锁密码也不是恢复码")
-		}
-		key = k
-	}
-	plain, err := decryptVault(blob, key)
-	if err != nil {
-		for i := range key {
-			key[i] = 0
-		}
-		return 0, err
-	}
-	a.mu.Lock()
-	if a.vault != nil {
-		a.vault.clear()
-	}
-	a.vault = &vault{key: key, plain: plain, updated: updated}
-	a.mu.Unlock()
-	return len(plain.Items), nil
-}
+// ---------- vault 锁 ----------
 
 func (a *App) Lock() {
 	a.mu.Lock()
@@ -283,13 +225,15 @@ func (a *App) isVaultUnlocked() bool {
 	return a.vault != nil
 }
 
+var errVaultLocked = errors.New("库已锁上，请先解锁")
+
 // withVault runs fn while holding a.mu so plaintext reads cannot race with Lock()/clear().
 // Callers must copy needed values out and never perform network or UI I/O inside fn.
 func (a *App) withVault(fn func(v *vault) error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.vault == nil {
-		return errors.New("库已锁上，请先解锁")
+		return errVaultLocked
 	}
 	return fn(a.vault)
 }
@@ -377,7 +321,12 @@ func (a *App) CopyItem(name, field string) error {
 func (a *App) RequestValue(item, purpose string, ttl int) (string, error) {
 	a.mu.Lock()
 	req := a.requester
+	paired := a.cfg.Token != ""
+	setClip := a.clipboardSet
 	a.mu.Unlock()
+	if req == nil && paired {
+		return "", errors.New("还没有独立的请求端令牌，网关可达后重启桌面端会自动申请")
+	}
 	if req == nil {
 		return "", errors.New("还没有配对")
 	}
@@ -410,7 +359,10 @@ func (a *App) RequestValue(item, purpose string, ttl int) (string, error) {
 		return "", err
 	}
 	defer cli.ClearBytes(value)
-	if err := wailsRuntime.ClipboardSetText(a.ctx, string(value)); err != nil {
+	if setClip == nil {
+		setClip = wailsRuntime.ClipboardSetText
+	}
+	if err := setClip(a.ctx, string(value)); err != nil {
 		return "", errors.New("无法写入剪贴板")
 	}
 	return "已复制到剪贴板", nil

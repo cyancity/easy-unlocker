@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,18 +30,25 @@ func newBrokerClient(brokerURL, token string) *brokerClient {
 	}
 }
 
-func (c *brokerClient) call(method, path string, body any, out any) (int, error) {
+// brokerReply 是一次往返的原始结果；非 2xx 时 err 带网关给的 message。
+type brokerReply struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (c *brokerClient) do(method, path string, body any) (brokerReply, error) {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return 0, errors.New("无法编码请求")
+			return brokerReply{}, errors.New("无法编码请求")
 		}
 		reader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequest(method, c.base+path, reader)
 	if err != nil {
-		return 0, errors.New("无法连接网关")
+		return brokerReply{}, errors.New("无法连接网关")
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -50,13 +58,14 @@ func (c *brokerClient) call(method, path string, body any, out any) (int, error)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, errors.New("网关不可达")
+		return brokerReply{}, errors.New("网关不可达")
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return 0, errors.New("网关响应无法读取")
+		return brokerReply{}, errors.New("网关响应无法读取")
 	}
+	reply := brokerReply{status: resp.StatusCode, header: resp.Header, body: raw}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var fail struct {
 			Message string `json:"message"`
@@ -65,32 +74,40 @@ func (c *brokerClient) call(method, path string, body any, out any) (int, error)
 		if fail.Message == "" {
 			fail.Message = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return resp.StatusCode, errors.New(fail.Message)
+		return reply, errors.New(fail.Message)
 	}
-	if out != nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return resp.StatusCode, errors.New("网关返回了无效响应")
+	return reply, nil
+}
+
+func (c *brokerClient) call(method, path string, body any, out any) (int, error) {
+	reply, err := c.do(method, path, body)
+	if err != nil {
+		return reply.status, err
+	}
+	if out != nil && len(reply.body) > 0 {
+		if err := json.Unmarshal(reply.body, out); err != nil {
+			return reply.status, errors.New("网关返回了无效响应")
 		}
 	}
-	return resp.StatusCode, nil
+	return reply.status, nil
 }
 
 // ---------- 待批准 ----------
 
 type pendingView struct {
-	RequestID     string                `json:"request_id"`
-	Item          string                `json:"item"`
-	Mode          string                `json:"mode"`
-	Purpose       string                `json:"purpose"`
-	TTL           int                   `json:"ttl"`
-	Target        string                `json:"target"`
-	Requester     string                `json:"requester"`
-	Delivery      string                `json:"delivery"`
-	State         string                `json:"state"`
-	SealPublicKey string                `json:"seal_public_key"`
-	PublicKey     string                `json:"public_key"`
-	SSHUser       string                `json:"ssh_user"`
-	CertTTL       int                   `json:"cert_ttl"`
+	RequestID     string `json:"request_id"`
+	Item          string `json:"item"`
+	Mode          string `json:"mode"`
+	Purpose       string `json:"purpose"`
+	TTL           int    `json:"ttl"`
+	Target        string `json:"target"`
+	Requester     string `json:"requester"`
+	Delivery      string `json:"delivery"`
+	State         string `json:"state"`
+	SealPublicKey string `json:"seal_public_key"`
+	PublicKey     string `json:"public_key"`
+	SSHUser       string `json:"ssh_user"`
+	CertTTL       int    `json:"cert_ttl"`
 	// Field 是请求方要的栏（password / note）；空 = 请求方没指定，批准端自己定。
 	Field      string                `json:"field"`
 	Items      []protocol.BundleItem `json:"items,omitempty"`
@@ -117,28 +134,78 @@ func (c *brokerClient) decide(requestID, decision, payload string) error {
 
 // ---------- vault 同步 ----------
 
+// vaultPayload.Rev 为 0 表示网关没报版本号（旧网关）：此时不发 since_rev/expected_rev，
+// 因为旧网关的 JSON 解码拒绝未知字段。
 type vaultPayload struct {
 	Blob      string `json:"blob"`
 	Wrap      string `json:"wrap"`
 	UpdatedAt string `json:"updated_at"`
+	Rev       int64  `json:"rev"`
 }
 
-// vaultGet 404 = 还没有同步过；交给调用方区分「没库」和「网络错」。
-func (c *brokerClient) vaultGet() (vaultPayload, bool, error) {
+type vaultFetchState int
+
+const (
+	vaultMissing vaultFetchState = iota
+	vaultUnchanged
+	vaultFetched
+)
+
+var errVaultConflict = errors.New("库已被其它设备改过")
+
+func decodeVaultReply(reply brokerReply) (vaultPayload, error) {
 	var out vaultPayload
-	code, err := c.call(http.MethodGet, "/v1/vault", nil, &out)
-	if err != nil {
-		if code == http.StatusNotFound {
-			return vaultPayload{}, false, nil
+	if len(reply.body) > 0 {
+		if err := json.Unmarshal(reply.body, &out); err != nil {
+			return vaultPayload{}, errors.New("网关返回了无效响应")
 		}
-		return vaultPayload{}, false, err
 	}
-	return out, true, nil
+	if out.Rev == 0 {
+		out.Rev, _ = strconv.ParseInt(strings.TrimSpace(reply.header.Get("X-Vault-Rev")), 10, 64)
+	}
+	return out, nil
 }
 
-func (c *brokerClient) vaultPut(blob, wrap string) error {
-	_, err := c.call(http.MethodPost, "/v1/vault", map[string]string{"blob": blob, "wrap": wrap}, nil)
-	return err
+// vaultFetch 拉整库密文。sinceRev>0 时带 since_rev，新网关可回 304 表示没变。
+func (c *brokerClient) vaultFetch(sinceRev int64) (vaultPayload, vaultFetchState, error) {
+	path := "/v1/vault"
+	if sinceRev > 0 {
+		path += "?since_rev=" + strconv.FormatInt(sinceRev, 10)
+	}
+	reply, err := c.do(http.MethodGet, path, nil)
+	switch {
+	case reply.status == http.StatusNotModified:
+		return vaultPayload{}, vaultUnchanged, nil
+	case reply.status == http.StatusNotFound:
+		return vaultPayload{}, vaultMissing, nil
+	case err != nil:
+		return vaultPayload{}, vaultMissing, err
+	}
+	out, err := decodeVaultReply(reply)
+	if err != nil || out.Blob == "" {
+		return vaultPayload{}, vaultMissing, errors.New("网关返回了无效响应")
+	}
+	return out, vaultFetched, nil
+}
+
+// vaultPut 上传整库密文；expectedRev>0 时带 expected_rev 乐观锁，冲突返回 errVaultConflict。
+func (c *brokerClient) vaultPut(blob, wrap string, expectedRev int64) (vaultPayload, error) {
+	body := map[string]any{"blob": blob, "wrap": wrap}
+	if expectedRev > 0 {
+		body["expected_rev"] = expectedRev
+	}
+	reply, err := c.do(http.MethodPost, "/v1/vault", body)
+	if reply.status == http.StatusConflict {
+		return vaultPayload{}, errVaultConflict
+	}
+	if err != nil {
+		return vaultPayload{}, err
+	}
+	out, err := decodeVaultReply(reply)
+	if err != nil {
+		return vaultPayload{}, err
+	}
+	return vaultPayload{Blob: blob, Wrap: wrap, UpdatedAt: out.UpdatedAt, Rev: out.Rev}, nil
 }
 
 // ---------- 设备管理 ----------
@@ -164,6 +231,19 @@ func (c *brokerClient) devices() ([]deviceMeta, error) {
 func (c *brokerClient) revokeDevice(id string) error {
 	_, err := c.call(http.MethodPost, "/v1/device/revoke", map[string]string{"id": id}, nil)
 	return err
+}
+
+func (c *brokerClient) pairCode(role string) (string, error) {
+	var out struct {
+		Code string `json:"code"`
+	}
+	if _, err := c.call(http.MethodPost, "/v1/device/pair-code", map[string]string{"role": role}, &out); err != nil {
+		return "", err
+	}
+	if out.Code == "" {
+		return "", errors.New("网关没有返回配对码")
+	}
+	return out.Code, nil
 }
 
 func (c *brokerClient) renameDevice(id, name string) error {
