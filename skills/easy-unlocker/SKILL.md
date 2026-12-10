@@ -55,7 +55,7 @@ Windows binaries from `v2026.09.16` and earlier do not support native config or 
 
 | Situation | Use |
 |---|---|
-| Program needs several secrets for a project | declare `.easyget` (`ENV_VAR = vault-item[:field]`) and use `easyGet run --for '...' -- <cmd>` (one batch approval) |
+| Program needs several secrets for a project | declare `.easyget` (`ENV_VAR = vault-item [field=password|note]`) and use `easyGet run --for '...' -- <cmd>` (one batch approval) |
 | Program reads the secret from env | `--exec`; rename with `--env-name NAME` |
 | Program insists on a file path (oci `key_file`, `ssh -i`) | `--exec`, use `$EASYGET_SECRET_FD` inside the command |
 | A file must stay on disk (e.g. `.env` another process reads) | `--write-to`, and accept that it persists |

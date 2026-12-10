@@ -145,7 +145,7 @@ easyGet join https://broker.example.com/j/<join_id>
 
 终端会显示 6 位校验码（SAS），在手机 App 核对一致并生物识别批准后，`easyGet` 会自动把 `broker_url` 和 `pairing_token` 无损写入配置（保留已有的 `requester`、`lease` 等键）。Windows 可用 `install.ps1 -Join https://broker.example.com/j/<join_id>`。
 
-配置文件还支持可选 `lease` 键（默认关闭，即每次都「仅这次」），例如 `lease = 2h`（支持 `0`/`15m`/`2h`/`8h`），或按次传 `--lease <duration>`。批准后的租约值仅驻留本机 `easyGet agent` 内存（Unix 走私有目录 AF_UNIX + Linux `SO_PEERCRED` 同 uid 校验，不落盘），可用 `easyGet lease ls` 查看、`easyGet lease revoke --all` 撤销。
+配置文件还支持可选 `lease` 键（默认关闭，即每次都「仅这次」），例如 `lease = 2h`（支持 `0`/`15m`/`2h`/`8h`），或按次传 `--lease <duration>`。批准后的租约值仅驻留本机 `easyGet agent` 内存（Unix 走私有目录 AF_UNIX + Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED` 同 UID 校验，Windows 走私有目录 ACL，不落盘），可用 `easyGet lease ls` 查看、`easyGet lease revoke --all` 撤销。`--lease-scope here` 仅作为防止误跨项目复用的护栏，并非安全边界（`cwd` 由客户端上报且同 UID 进程可自由 `chdir`）。
 
 ### 项目多条目批量运行（`.easyget` + `easyGet run`）
 
@@ -153,7 +153,7 @@ easyGet join https://broker.example.com/j/<join_id>
 
 ```ini
 OPENAI_API_KEY = openai
-DEPLOY_KEY = deploy:note
+DEPLOY_KEY = deploy field=note
 ```
 
 运行 `easyGet run --for '跑项目集成测试' -- pytest` 时，`easyGet` 向上查找 `.easyget`，优先复用未过期的本机内存租约，只对缺失项发起一次 `#bundle` 批量请求，批准后直接把多条环境变量注入子进程（不经 shell）。

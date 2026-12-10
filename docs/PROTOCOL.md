@@ -68,8 +68,8 @@
 |---|---|---|
 | `POST /v1/pair/claim` | — | `{code, name}` → `{device_token, name, role, expires_at}`。response `role` 即配对码里烧录的角色 |
 | `GET /v1/pair/offer/{session}` | — | → `{envelope}`（v2 boxpayload 密封的 grant JSON）；无 offer/已过期返回 404。**响应只有密文**——拍到 QR 也拿不到令牌 |
-| `POST /v1/pair/join` | — | `{join_id, session, pub, name}` → `{expires_at}`。按 `join_id` 哈希查租户并建 10 分钟待批申请，触发 `kind=join` 推送（无通知栏直批签名）；限流：单链接最多 3 条并发待批、单链接 10 次/小时、单 IP 10 次/小时，超限返回 429 |
-| `GET /v1/pair/join/{session}` | — | → `{status: "waiting"\|"approved"\|"denied"\|"expired", envelope?}`。`approved` 时返回密封 grant 并**读一次即焚** |
+| `POST /v1/pair/join` | — | `{join_id, session, pub, name}` → `{status: "pending", expires_at}`。按 `join_id` 哈希查租户并建 10 分钟待批申请，触发 `kind=join` 推送（无通知栏直批签名）；限流：单链接最多 3 条并发待批、单链接 10 次/小时、单 IP 10 次/小时，超限返回 429 |
+| `GET /v1/pair/join/{session}` | — | → `{status: "pending"\|"approved"\|"denied"\|"expired", envelope?}`。`approved` 时返回密封 grant 并**读一次即焚**（批准后 5 分钟未取走亦自动过期销毁） |
 
 #### QR 配对时序（手机扫桌面）
 
@@ -185,7 +185,7 @@ wire  = "v2." + b64url( eph_pub[32] | nonce[12] | ct )
 ## 7. 推送与轮询
 
 - approver 注册 `push-token` 后，新请求触发 FCM：`{request_id, approve_sig, deny_sig}`，**只发同租户设备**；`#bundle` 请求不携带 `approve_sig`（禁用通知栏直批）
-- 推送式接入触发 FCM：`{kind: "join", join_request_id, name, remote_ip}`，无通知栏直批签名，用户点进 App 核对 6 位 SAS 校验码（`SHA-256("eu-join/v1" | session | pub)` 前 6 位十进制）后生物识别批准
+- 推送式接入触发 FCM：`{kind: "join", join_request_id, gateway}`（不向 FCM 传设备名或来源 IP），无通知栏直批签名，用户点进 App 核对 6 位 SAS 校验码（`SHA-256("eu-join/v1" | session | pub)` 前 6 位十进制）后生物识别批准
 - 无 FCM 时 App 前台 3s 轮询 `GET /v1/device/pending` 与 `GET /v1/device/join-requests` 兜底
 
 ## 8. Broker 视野（威胁模型）
