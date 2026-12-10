@@ -39,6 +39,7 @@ type FillOptions struct {
 	AllowNonPassword, AllowOTP         bool
 	BridgeTimeout                      time.Duration
 	CommandRunner                      FillCommandRunner
+	onBridge                           func(*FillBridge)
 }
 
 // FillResult is the strict stdout whitelist returned by easyGet fill.
@@ -93,6 +94,9 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 	if selector == "" {
 		return FillResult{}, errors.New("--selector 是必需的")
 	}
+	if strings.TrimSpace(opts.SpaceID) == "" {
+		return FillResult{}, errors.New("--space-id 是必需的")
+	}
 	if fetcher == nil {
 		return FillResult{}, errors.New("secret fetcher is required")
 	}
@@ -102,7 +106,7 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 		Mode:      protocol.ModeWrite,
 		Purpose:   strings.TrimSpace(opts.Purpose),
 		TTL:       opts.TTL,
-		Target:    FillTarget(normOrigin, opts.AllowNonPassword),
+		Target:    FillTarget(normOrigin, normFrameOrigin, opts.AllowNonPassword),
 		Requester: opts.Requester,
 		Delivery:  protocol.DeliveryEphemeral,
 		Field:     opts.Field,
@@ -117,9 +121,17 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 	if timeout <= 0 {
 		timeout = defaultFillBridgeTimeout
 	}
-	bridge, err := NewFillBridge(normOrigin, secret, timeout)
+	bridge, err := NewFillBridgeWithPolicy(FillBridgePolicy{
+		ExpectedOrigin:      normOrigin,
+		ExpectedFrameOrigin: normFrameOrigin,
+		AllowNonPassword:    opts.AllowNonPassword,
+		AllowOTP:            opts.AllowOTP,
+	}, secret, timeout)
 	if err != nil {
 		return FillResult{}, err
+	}
+	if opts.onBridge != nil {
+		opts.onBridge(bridge)
 	}
 	defer bridge.Close()
 
@@ -180,11 +192,13 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 	defer ClearBytes(stderr)
 
 	parsed, hasParsed := parseInjectorOutput(stdout)
-	redactionWarning := opts.AllowNonPassword && strings.TrimSpace(opts.SubmitSelector) == ""
+	confirmedFilled := runErr == nil && hasParsed && parsed.Status == "filled" && bridge.ConsumedCount() == 1
+	confirmedSubmitted := confirmedFilled && parsed.Submitted
+	redactionWarning := opts.AllowNonPassword && bridge.ConsumedCount() > 0 && !confirmedSubmitted
 	if hasParsed && parsed.RedactionWarning {
 		redactionWarning = true
 	}
-	if runErr == nil && hasParsed && parsed.Status == "filled" && bridge.ConsumedCount() == 1 {
+	if confirmedFilled {
 		return FillResult{
 			Status:           "filled",
 			Origin:           normOrigin,

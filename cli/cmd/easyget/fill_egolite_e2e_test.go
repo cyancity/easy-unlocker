@@ -163,17 +163,27 @@ func TestFillEgoLiteE2E(t *testing.T) {
 		if !strings.Contains(out, cli.ErrCodeAmbiguousTarget) {
 			t.Fatalf("E2 expected %s, got: %s", cli.ErrCodeAmbiguousTarget, out)
 		}
+		vals := runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = task.page("p1"); cliLog(await page.evaluate(() => [document.querySelector('#pass1')?.value||'', document.querySelector('#pass2')?.value||''].join(',')));`, spaceID))
+		if vals != "," {
+			t.Fatalf("E2 ambiguous page inputs must remain empty, got %q", vals)
+		}
 	})
 
-	t.Run("E3_origin_mismatch_rejected", func(t *testing.T) {
+	t.Run("E3_origin_mismatch_after_preflight_redirect", func(t *testing.T) {
+		// Navigate to /redirect (which redirects after 250ms) and invoke fill immediately
+		// so the redirect races with preflight/consume rather than completing beforehand.
 		gotoPage(fixture.URL + "/redirect")
-		time.Sleep(300 * time.Millisecond)
 		out, err := runFillApproved("--origin", fixture.URL, "--selector", "#pass")
 		if err == nil {
 			t.Fatalf("E3 expected non-zero exit, got output: %s", out)
 		}
 		if !strings.Contains(out, cli.ErrCodeOriginMismatch) {
 			t.Fatalf("E3 expected %s, got: %s", cli.ErrCodeOriginMismatch, out)
+		}
+		time.Sleep(350 * time.Millisecond)
+		val := runEgoJS(fmt.Sprintf(`const task = await taskSpace(%q); const page = task.page("p1"); cliLog(await page.evaluate(() => document.querySelector('#pass')?.value || ''));`, spaceID))
+		if val != "" {
+			t.Fatalf("E3 redirected target input must remain empty, got non-empty value")
 		}
 	})
 

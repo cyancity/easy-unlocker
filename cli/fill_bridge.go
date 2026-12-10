@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -85,29 +87,45 @@ func ValidateFillOrigin(raw string) (string, error) {
 }
 
 // FillTarget builds the approval target string displayed on the approver device.
-func FillTarget(origin string, allowNonPassword bool) string {
-	if allowNonPassword {
-		return "browser-fill:" + origin + " (non-password)"
+func FillTarget(origin, frameOrigin string, allowNonPassword bool) string {
+	target := "browser-fill:" + origin
+	if strings.TrimSpace(frameOrigin) != "" {
+		target += " [frame:" + strings.TrimSpace(frameOrigin) + "]"
 	}
-	return "browser-fill:" + origin
+	if allowNonPassword {
+		target += " (non-password)"
+	}
+	return target
+}
+
+// FillBridgePolicy configures origin and target element enforcement on the loopback bridge.
+type FillBridgePolicy struct {
+	ExpectedOrigin      string
+	ExpectedFrameOrigin string
+	AllowNonPassword    bool
+	AllowOTP            bool
 }
 
 type consumeRequest struct {
-	ObservedOrigin string `json:"observed_origin"`
-	ElementType    string `json:"element_type"`
-	MatchCount     int    `json:"match_count"`
+	ObservedOrigin      string `json:"observed_origin"`
+	ObservedFrameOrigin string `json:"observed_frame_origin"`
+	ElementType         string `json:"element_type"`
+	MatchCount          int    `json:"match_count"`
 }
 
 // FillBridge is a short-lived, single-use loopback HTTP server bound strictly to 127.0.0.1.
 type FillBridge struct {
-	expectedOrigin string
-	nonce          string
-	addr           string
-	listener       net.Listener
-	server         *http.Server
-	timer          *time.Timer
+	expectedOrigin      string
+	expectedFrameOrigin string
+	allowNonPassword    bool
+	allowOTP            bool
+	nonce               string
+	addr                string
+	listener            net.Listener
+	server              *http.Server
 
 	mu            sync.Mutex
+	timer         *time.Timer
 	secret        []byte
 	consumed      bool
 	consumedCount int
@@ -127,9 +145,20 @@ func randomHex(n int) (string, error) {
 }
 
 func NewFillBridge(expectedOrigin string, secret []byte, timeout time.Duration) (*FillBridge, error) {
-	normOrigin, err := ValidateFillOrigin(expectedOrigin)
+	return NewFillBridgeWithPolicy(FillBridgePolicy{ExpectedOrigin: expectedOrigin}, secret, timeout)
+}
+
+func NewFillBridgeWithPolicy(policy FillBridgePolicy, secret []byte, timeout time.Duration) (*FillBridge, error) {
+	normOrigin, err := ValidateFillOrigin(policy.ExpectedOrigin)
 	if err != nil {
 		return nil, err
+	}
+	var normFrame string
+	if strings.TrimSpace(policy.ExpectedFrameOrigin) != "" {
+		normFrame, err = ValidateFillOrigin(policy.ExpectedFrameOrigin)
+		if err != nil {
+			return nil, fmt.Errorf("--frame-origin 无效：%w", err)
+		}
 	}
 	if len(secret) == 0 {
 		return nil, errors.New("fill bridge secret cannot be empty")
@@ -146,17 +175,24 @@ func NewFillBridge(expectedOrigin string, secret []byte, timeout time.Duration) 
 		return nil, errors.New("无法启动本机一次性桥")
 	}
 	b := &FillBridge{
-		expectedOrigin: normOrigin,
-		nonce:          nonce,
-		addr:           listener.Addr().String(),
-		listener:       listener,
-		secret:         append([]byte(nil), secret...),
+		expectedOrigin:      normOrigin,
+		expectedFrameOrigin: normFrame,
+		allowNonPassword:    policy.AllowNonPassword,
+		allowOTP:            policy.AllowOTP,
+		nonce:               nonce,
+		addr:                listener.Addr().String(),
+		listener:            listener,
+		secret:              append([]byte(nil), secret...),
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/consume", b)
 	b.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	b.server.SetKeepAlivesEnabled(false)
+
+	b.mu.Lock()
 	b.timer = time.AfterFunc(timeout, b.onTimeout)
+	b.mu.Unlock()
+
 	go func() { _ = b.server.Serve(listener) }()
 	return b, nil
 }
@@ -177,13 +213,23 @@ func (b *FillBridge) ErrorCode() string {
 	return b.errCode
 }
 
+func (b *FillBridge) detachTimerLocked() *time.Timer {
+	t := b.timer
+	b.timer = nil
+	return t
+}
+
 func (b *FillBridge) onTimeout() {
 	b.mu.Lock()
 	if !b.consumed && !b.closed {
 		b.closed = true
 		b.errCode = ErrCodeBridgeTimeout
 		ClearBytes(b.secret)
+		t := b.detachTimerLocked()
 		b.mu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
 		b.shutdownListener()
 		return
 	}
@@ -194,15 +240,22 @@ func (b *FillBridge) Close() {
 	b.mu.Lock()
 	b.closed = true
 	ClearBytes(b.secret)
+	t := b.detachTimerLocked()
 	b.mu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
 	b.shutdownListener()
 }
 
 func (b *FillBridge) shutdownListener() {
+	b.mu.Lock()
+	t := b.detachTimerLocked()
+	b.mu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
 	b.closeOnce.Do(func() {
-		if b.timer != nil {
-			b.timer.Stop()
-		}
 		if b.listener != nil {
 			_ = b.listener.Close()
 		}
@@ -213,8 +266,11 @@ func (b *FillBridge) shutdownListener() {
 }
 
 func (b *FillBridge) writeAndShutdown(w http.ResponseWriter, status int, body []byte) {
-	if b.timer != nil {
-		b.timer.Stop()
+	b.mu.Lock()
+	t := b.detachTimerLocked()
+	b.mu.Unlock()
+	if t != nil {
+		t.Stop()
 	}
 	if b.listener != nil {
 		_ = b.listener.Close()
@@ -239,23 +295,84 @@ func writeJSONError(w http.ResponseWriter, status int, code string) {
 	_, _ = fmt.Fprintf(w, `{"error_code":%q}`, code)
 }
 
+func (b *FillBridge) validateElementType(elType string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(elType))
+	if trimmed == "" || len(trimmed) > 32 {
+		return false
+	}
+	if trimmed == "password" {
+		return true
+	}
+	if trimmed == "otp" && b.allowOTP {
+		return true
+	}
+	return b.allowNonPassword
+}
+
+// marshalSecretJSONBytes encodes {"value":"..."} directly into a zeroizable []byte
+// without converting the secret slice into an immutable Go string on the heap.
+func marshalSecretJSONBytes(secret []byte) []byte {
+	var buf bytes.Buffer
+	buf.Grow(len(secret) + 16)
+	buf.WriteString(`{"value":"`)
+	for i := 0; i < len(secret); {
+		if secret[i] < utf8.RuneSelf {
+			c := secret[i]
+			i++
+			switch c {
+			case '"', '\\':
+				buf.WriteByte('\\')
+				buf.WriteByte(c)
+			case '\b':
+				buf.WriteString(`\b`)
+			case '\f':
+				buf.WriteString(`\f`)
+			case '\n':
+				buf.WriteString(`\n`)
+			case '\r':
+				buf.WriteString(`\r`)
+			case '\t':
+				buf.WriteString(`\t`)
+			default:
+				if c < 0x20 || c == '<' || c == '>' || c == '&' {
+					fmt.Fprintf(&buf, `\u%04x`, c)
+				} else {
+					buf.WriteByte(c)
+				}
+			}
+			continue
+		}
+		r, size := utf8.DecodeRune(secret[i:])
+		if r == utf8.RuneError && size == 1 {
+			buf.WriteString(`\ufffd`)
+		} else if r == '\u2028' || r == '\u2029' {
+			fmt.Fprintf(&buf, `\u%04x`, r)
+		} else {
+			buf.Write(secret[i : i+size])
+		}
+		i += size
+	}
+	buf.WriteString(`"}`)
+	return buf.Bytes()
+}
+
 func (b *FillBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	// Reject Host mismatch (DNS rebinding) and any browser Origin header (CORS probe).
-	if r.Host != b.addr || r.Header.Get("Origin") != "" {
+	// Reject Host mismatch (DNS rebinding) and any Origin header (even empty, including preflight) first.
+	if r.Host != b.addr || len(r.Header.Values("Origin")) > 0 {
 		b.mu.Lock()
-		if !b.consumed {
+		if !b.consumed && !b.closed {
 			b.closed = true
 			b.errCode = ErrCodeBridgeRejected
 			ClearBytes(b.secret)
 		}
 		b.mu.Unlock()
 		b.writeAndShutdown(w, http.StatusForbidden, []byte(`{"error_code":"ERR_BRIDGE_REJECTED"}`))
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxConsumeBodyBytes))
@@ -306,6 +423,41 @@ func (b *FillBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.writeAndShutdown(w, http.StatusForbidden, []byte(`{"error_code":"ERR_ORIGIN_MISMATCH"}`))
 		return
 	}
+	// Enforce frame origin on both sides: must match when configured, must be empty otherwise.
+	if b.expectedFrameOrigin != "" {
+		observedFrame, frameErr := ValidateFillOrigin(req.ObservedFrameOrigin)
+		if frameErr != nil || observedFrame != b.expectedFrameOrigin {
+			b.closed = true
+			b.errCode = ErrCodeOriginMismatch
+			ClearBytes(b.secret)
+			b.mu.Unlock()
+			b.writeAndShutdown(w, http.StatusForbidden, []byte(`{"error_code":"ERR_ORIGIN_MISMATCH"}`))
+			return
+		}
+	} else if strings.TrimSpace(req.ObservedFrameOrigin) != "" {
+		b.closed = true
+		b.errCode = ErrCodeOriginMismatch
+		ClearBytes(b.secret)
+		b.mu.Unlock()
+		b.writeAndShutdown(w, http.StatusForbidden, []byte(`{"error_code":"ERR_ORIGIN_MISMATCH"}`))
+		return
+	}
+	if req.MatchCount != 1 {
+		b.closed = true
+		b.errCode = ErrCodeBridgeRejected
+		ClearBytes(b.secret)
+		b.mu.Unlock()
+		b.writeAndShutdown(w, http.StatusForbidden, []byte(`{"error_code":"ERR_BRIDGE_REJECTED"}`))
+		return
+	}
+	if !b.validateElementType(req.ElementType) {
+		b.closed = true
+		b.errCode = ErrCodeNonPasswordTarget
+		ClearBytes(b.secret)
+		b.mu.Unlock()
+		b.writeAndShutdown(w, http.StatusForbidden, []byte(`{"error_code":"ERR_NON_PASSWORD_TARGET"}`))
+		return
+	}
 
 	secretCopy := append([]byte(nil), b.secret...)
 	ClearBytes(b.secret)
@@ -315,14 +467,7 @@ func (b *FillBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Unlock()
 
 	defer ClearBytes(secretCopy)
-	payload, err := json.Marshal(struct {
-		Value string `json:"value"`
-	}{Value: string(secretCopy)})
-	if err != nil {
-		b.shutdownListener()
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
+	payload := marshalSecretJSONBytes(secretCopy)
 	defer ClearBytes(payload)
 	b.writeAndShutdown(w, http.StatusOK, payload)
 }

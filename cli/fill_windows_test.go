@@ -40,6 +40,7 @@ func TestFillWindowsNonceFileACL(t *testing.T) {
 		Requester:     "tester@example-host",
 		Origin:        "https://example.com",
 		Selector:      `input[type="password"]`,
+		SpaceID:       "7",
 		BridgeTimeout: 2 * time.Second,
 		CommandRunner: func(_ context.Context, _ string, args []string) ([]byte, []byte, error) {
 			scriptPath := extractScriptPathFromArgs(t, args)

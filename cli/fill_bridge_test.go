@@ -326,3 +326,133 @@ func TestFillOriginValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestFillBridgeTimerRace(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		b, err := NewFillBridge("https://example.com", []byte("race-secret"), time.Nanosecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Close()
+	}
+}
+
+func TestFillBridgeFrameOriginAndPolicyValidation(t *testing.T) {
+	t.Run("frame origin required when configured", func(t *testing.T) {
+		const secret = "frame-secret\"\\\n\t<>&\u2028ok"
+		b, err := NewFillBridgeWithPolicy(FillBridgePolicy{
+			ExpectedOrigin:      "https://trusted.example.com",
+			ExpectedFrameOrigin: "https://frame.example.com",
+		}, []byte(secret), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		resp, err := postConsume(t, b, "", "", b.Nonce(), `{"observed_origin":"https://trusted.example.com","observed_frame_origin":"https://frame.example.com","element_type":"password","match_count":1}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200", resp.StatusCode)
+		}
+		var out struct {
+			Value string `json:"value"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.Value != secret {
+			t.Fatalf("decoded secret mismatch: got=%q err=%v", out.Value, err)
+		}
+	})
+
+	t.Run("mismatched or unexpected frame origin rejected", func(t *testing.T) {
+		b1, err := NewFillBridgeWithPolicy(FillBridgePolicy{
+			ExpectedOrigin:      "https://trusted.example.com",
+			ExpectedFrameOrigin: "https://frame.example.com",
+		}, []byte("s1"), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b1.Close()
+		r1, err := postConsume(t, b1, "", "", b1.Nonce(), `{"observed_origin":"https://trusted.example.com","observed_frame_origin":"https://evil.example.com","element_type":"password","match_count":1}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1.Body.Close()
+		if r1.StatusCode != http.StatusForbidden || b1.ErrorCode() != ErrCodeOriginMismatch {
+			t.Fatalf("b1 status=%d code=%q", r1.StatusCode, b1.ErrorCode())
+		}
+
+		b2, err := NewFillBridge("https://trusted.example.com", []byte("s2"), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b2.Close()
+		r2, err := postConsume(t, b2, "", "", b2.Nonce(), `{"observed_origin":"https://trusted.example.com","observed_frame_origin":"https://unexpected.example.com","element_type":"password","match_count":1}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusForbidden || b2.ErrorCode() != ErrCodeOriginMismatch {
+			t.Fatalf("b2 status=%d code=%q", r2.StatusCode, b2.ErrorCode())
+		}
+	})
+
+	t.Run("empty Origin header and OPTIONS preflight trip breaker", func(t *testing.T) {
+		b, err := NewFillBridge("https://example.com", []byte("s3"), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		req, _ := http.NewRequest(http.MethodOptions, b.URL(), nil)
+		req.Header["Origin"] = []string{""}
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || b.ErrorCode() != ErrCodeBridgeRejected {
+			t.Fatalf("preflight status=%d code=%q", resp.StatusCode, b.ErrorCode())
+		}
+	})
+
+	t.Run("match_count and element_type enforced on Go bridge", func(t *testing.T) {
+		b1, _ := NewFillBridge("https://example.com", []byte("s4"), 5*time.Second)
+		defer b1.Close()
+		r1, err := postConsume(t, b1, "", "", b1.Nonce(), `{"observed_origin":"https://example.com","element_type":"password","match_count":2}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1.Body.Close()
+		if r1.StatusCode != http.StatusForbidden || b1.ErrorCode() != ErrCodeBridgeRejected {
+			t.Fatalf("match_count=2 status=%d code=%q", r1.StatusCode, b1.ErrorCode())
+		}
+
+		b2, _ := NewFillBridge("https://example.com", []byte("s5"), 5*time.Second)
+		defer b2.Close()
+		r2, err := postConsume(t, b2, "", "", b2.Nonce(), `{"observed_origin":"https://example.com","element_type":"text","match_count":1}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusForbidden || b2.ErrorCode() != ErrCodeNonPasswordTarget {
+			t.Fatalf("text without allowNonPassword status=%d code=%q", r2.StatusCode, b2.ErrorCode())
+		}
+	})
+
+	t.Run("timeout error code not overwritten by late bad host", func(t *testing.T) {
+		b, _ := NewFillBridge("https://example.com", []byte("s6"), 50*time.Millisecond)
+		defer b.Close()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && b.ErrorCode() == "" {
+			time.Sleep(10 * time.Millisecond)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, b.URL(), nil)
+		req.Host = "evil.example.com"
+		b.ServeHTTP(rec, req)
+		if b.ErrorCode() != ErrCodeBridgeTimeout {
+			t.Fatalf("error code overwritten: got %q, want %q", b.ErrorCode(), ErrCodeBridgeTimeout)
+		}
+	})
+}

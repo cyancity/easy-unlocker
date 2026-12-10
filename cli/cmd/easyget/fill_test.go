@@ -68,10 +68,11 @@ func TestFillRejectsInvalidOriginBeforeBrokerRequest(t *testing.T) {
 	settings := cli.Settings{BrokerURL: httpServer.URL, PairingToken: "pairing-token", Requester: "agent@example-host"}
 
 	cases := [][]string{
-		{"--selector", "#pass", "--for", "missing origin"},
-		{"--origin", "https://*.example.com", "--selector", "#pass", "--for", "wildcard origin"},
-		{"--origin", "http://example.com", "--selector", "#pass", "--for", "plain http non-loopback"},
-		{"--origin", "https://example.com/login", "--selector", "#pass", "--for", "path not allowed"},
+		{"--selector", "#pass", "--space-id", "7", "--for", "missing origin"},
+		{"--origin", "https://*.example.com", "--selector", "#pass", "--space-id", "7", "--for", "wildcard origin"},
+		{"--origin", "http://example.com", "--selector", "#pass", "--space-id", "7", "--for", "plain http non-loopback"},
+		{"--origin", "https://example.com/login", "--selector", "#pass", "--space-id", "7", "--for", "path not allowed"},
+		{"--origin", "https://example.com", "--selector", "#pass", "--for", "missing space-id"},
 	}
 	for _, args := range cases {
 		if err := runFillWithRunner(settings, "demo-pass", args, nil); err == nil {
@@ -101,7 +102,9 @@ func TestFillRequestTargetAndSentinelRedaction(t *testing.T) {
 	go func() {
 		done <- runFillWithRunner(settings, "demo-pass", []string{
 			"--origin", "https://example.com",
+			"--frame-origin", "https://frame.example.com",
 			"--selector", "#pass",
+			"--space-id", "7",
 			"--for", "console login",
 			"--ttl", "10",
 		}, runner)
@@ -114,8 +117,8 @@ func TestFillRequestTargetAndSentinelRedaction(t *testing.T) {
 		t.Fatal("broker did not emit approval notification")
 	}
 	view := pendingViewFor(t, httpServer.URL, notification.RequestID)
-	if view.Target != "browser-fill:https://example.com" {
-		t.Fatalf("pending Target = %q, want browser-fill:https://example.com", view.Target)
+	if view.Target != "browser-fill:https://example.com [frame:https://frame.example.com]" {
+		t.Fatalf("pending Target = %q, want browser-fill:https://example.com [frame:https://frame.example.com]", view.Target)
 	}
 	if view.Delivery != protocol.DeliveryEphemeral {
 		t.Fatalf("pending Delivery = %q, want ephemeral", view.Delivery)

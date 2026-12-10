@@ -88,7 +88,7 @@ FLAGS
   --origin <url>            required; exact scheme://host[:port] (no wildcards; http only for loopback)
   --selector <css>          required; CSS selector matching exactly one visible editable control
   --for "<reason>"          required; reason shown on the approver device
-  --space-id <id>           Ego Lite task space ID (must be owned by agent)
+  --space-id <id>           required; Ego Lite task space ID (must be owned by agent)
   --page <label>            Ego Lite page label (default "p1")
   --submit <css>            optional submit button selector clicked immediately after fill
   --frame-origin <url>      allow filling inside a cross-origin iframe matching this exact origin

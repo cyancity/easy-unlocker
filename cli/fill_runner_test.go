@@ -6,14 +6,29 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cyancity/easy-unlocker/internal/protocol"
 )
+
+func fileURLToLocalPath(fileURL, goos string) (string, error) {
+	u, err := url.Parse(fileURL)
+	if err != nil || u.Scheme != "file" {
+		return "", errors.New("invalid file URL")
+	}
+	p := u.Path
+	if goos == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return filepath.FromSlash(p), nil
+}
 
 func extractScriptPathFromArgs(t *testing.T, args []string) string {
 	t.Helper()
@@ -30,8 +45,47 @@ func extractScriptPathFromArgs(t *testing.T, args []string) string {
 	if err := json.Unmarshal([]byte(expr[start:end+1]), &fileURL); err != nil {
 		t.Fatalf("unmarshal file URL: %v", err)
 	}
-	path := strings.TrimPrefix(fileURL, "file://")
-	return filepath.FromSlash(path)
+	path, err := fileURLToLocalPath(fileURL, runtime.GOOS)
+	if err != nil {
+		t.Fatalf("decode file URL %q: %v", fileURL, err)
+	}
+	return path
+}
+
+func TestExtractScriptPathFromArgsWindowsAndSpaces(t *testing.T) {
+	winPath, err := fileURLToLocalPath("file:///C:/Temp%20Dir/easyget-fill/inject.mjs", "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(winPath, `/`) || strings.HasPrefix(winPath, `\`) || !strings.Contains(winPath, "Temp Dir") {
+		t.Fatalf("unexpected decoded windows path: %q", winPath)
+	}
+	unixPath, err := fileURLToLocalPath("file:///tmp/my%20space/inject.mjs", "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unixPath != filepath.FromSlash("/tmp/my space/inject.mjs") {
+		t.Fatalf("unexpected decoded unix path: %q", unixPath)
+	}
+}
+
+func TestFillRejectsMissingSpaceIDBeforeFetcher(t *testing.T) {
+	called := false
+	_, err := Fill(context.Background(), FillOptions{
+		Item:     "demo",
+		Purpose:  "login",
+		Origin:   "https://example.com",
+		Selector: "#pass",
+	}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+		called = true
+		return []byte("secret"), nil
+	})
+	if err == nil {
+		t.Fatal("expected error for missing --space-id")
+	}
+	if called {
+		t.Fatal("fetcher must not be called when --space-id is missing")
+	}
 }
 
 func TestFillOutputRedaction(t *testing.T) {
@@ -50,7 +104,6 @@ func TestFillOutputRedaction(t *testing.T) {
 			SpaceID:       "7",
 			BridgeTimeout: 2 * time.Second,
 			CommandRunner: func(_ context.Context, _ string, args []string) ([]byte, []byte, error) {
-				// Command line must never contain the secret or raw nonce.
 				joined := strings.Join(args, " ")
 				if strings.Contains(joined, sentinel) {
 					t.Fatal("command args leaked secret")
@@ -73,7 +126,6 @@ func TestFillOutputRedaction(t *testing.T) {
 				if strings.Contains(joined, strings.TrimSpace(string(nonceRaw))) {
 					t.Fatal("command args leaked nonce")
 				}
-				// Simulate a misbehaving child dumping sentinel into both stdout and stderr.
 				stdout := []byte("debug dump: " + sentinel + "\n")
 				stderr := []byte("TypeError: failed with value " + sentinel + "\n")
 				return stdout, stderr, errors.New("exit status 1: " + sentinel)
@@ -161,7 +213,6 @@ func TestFillOutputRedaction(t *testing.T) {
 				if body.Value != sentinel {
 					t.Fatal("consumed secret mismatch")
 				}
-				// Even if child tries to sneak sentinel into extra JSON fields, Go whitelist drops it.
 				return []byte(`{"status":"filled","submitted":false,"redaction_warning":true,"leak":"` + sentinel + `"}` + "\n"), nil, nil
 			},
 		}
@@ -184,6 +235,459 @@ func TestFillOutputRedaction(t *testing.T) {
 		_ = WriteFillResult(&outBuf, res)
 		if strings.Contains(outBuf.String(), sentinel) {
 			t.Fatalf("FillResult JSON leaked sentinel: %s", outBuf.String())
+		}
+	})
+}
+
+type nodeIntegrationState struct {
+	FillCalls     int      `json:"fill_calls"`
+	ClickCalls    int      `json:"click_calls"`
+	FilledOrigins []string `json:"filled_origins"`
+	FilledValues  []string `json:"filled_values"`
+	FilledPages   []string `json:"filled_pages"`
+}
+
+func makeNodeIntegrationRunner(t *testing.T, nodeBin, mockSetupJS, stateFile string) FillCommandRunner {
+	t.Helper()
+	return func(ctx context.Context, _ string, args []string) ([]byte, []byte, error) {
+		scriptPath := extractScriptPathFromArgs(t, args)
+		scriptURLLit, _ := json.Marshal(buildFileURL(scriptPath))
+		statePathLit, _ := json.Marshal(stateFile)
+		harness := `
+import { writeFile } from 'node:fs/promises';
+const __state = { fill_calls: 0, click_calls: 0, filled_origins: [], filled_values: [], filled_pages: [] };
+` + mockSetupJS + `
+try {
+  await import(` + string(scriptURLLit) + `);
+} finally {
+  await writeFile(` + string(statePathLit) + `, JSON.stringify(__state));
+}
+`
+		cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", harness)
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		err := cmd.Run()
+		return outBuf.Bytes(), errBuf.Bytes(), err
+	}
+}
+
+func buildFileURL(path string) string {
+	abs, err := filepath.Abs(path)
+	if err == nil {
+		path = abs
+	}
+	slashed := filepath.ToSlash(path)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	return (&url.URL{Scheme: "file", Path: slashed}).String()
+}
+
+func readNodeState(t *testing.T, path string) nodeIntegrationState {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read node state: %v", err)
+	}
+	var st nodeIntegrationState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("parse node state: %v (%s)", err, raw)
+	}
+	return st
+}
+
+// TestFillInjectScriptIntegrationWithRealBridge runs the real embedded cli/fill_inject.mjs
+// inside the host Node.js runtime against the real Go FillBridge and private nonce file,
+// covering security review items 1-5 end to end.
+func TestFillInjectScriptIntegrationWithRealBridge(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skipf("node binary not found on PATH (%v); install Node.js to run embedded fill_inject.mjs integration tests", err)
+	}
+
+	const sentinel = "NODE_REAL_BRIDGE_SENTINEL_77"
+	pwdNodeJS := `const pwdNode = { isConnected: true, disabled: false, readOnly: false, tagName: 'INPUT', type: 'password', getAttribute: () => '', getClientRects: () => [{}] };`
+	txtNodeJS := `const txtNode = { isConnected: true, disabled: false, readOnly: false, tagName: 'INPUT', type: 'text', getAttribute: () => '', getClientRects: () => [{}] };`
+
+	t.Run("1_frame_origin_verified_on_approval_and_bridge", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "state.json")
+		mockJS := pwdNodeJS + `
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    url: async () => 'https://trusted.example.com/host',
+    frames: async () => [{
+      url: async () => 'https://frame.example.com/embed',
+      evaluate: async (fn, arg) => {
+        globalThis.document = { querySelectorAll: () => [pwdNode] };
+        globalThis.window = { location: { origin: 'https://frame.example.com' }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+        return fn(arg);
+      },
+      fill: async (_sel, val) => { __state.fill_calls++; __state.filled_origins.push('https://frame.example.com'); __state.filled_values.push(val); },
+    }],
+  }),
+});`
+		var gotTarget string
+		var bridgeRef *FillBridge
+		res, err := Fill(context.Background(), FillOptions{
+			Item:          "frame-item",
+			Purpose:       "frame login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			FrameOrigin:   "https://frame.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockJS, stateFile),
+			onBridge:      func(b *FillBridge) { bridgeRef = b },
+		}, func(_ context.Context, req protocol.Request) ([]byte, error) {
+			gotTarget = req.Target
+			return []byte(sentinel), nil
+		})
+		if err != nil {
+			t.Fatalf("frame fill failed: %v (res=%+v)", err, res)
+		}
+		if gotTarget != "browser-fill:https://trusted.example.com [frame:https://frame.example.com]" {
+			t.Fatalf("approval Target = %q", gotTarget)
+		}
+		if bridgeRef == nil || bridgeRef.ConsumedCount() != 1 {
+			t.Fatalf("expected bridge consumed count 1, got %v", bridgeRef)
+		}
+		st := readNodeState(t, stateFile)
+		if st.FillCalls != 1 || len(st.FilledValues) != 1 || st.FilledValues[0] != sentinel {
+			t.Fatalf("unexpected state: %+v", st)
+		}
+	})
+
+	t.Run("1b_evil_frame_rejected_without_filling", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "state.json")
+		mockJS := pwdNodeJS + `
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    url: async () => 'https://trusted.example.com/host',
+    frames: async () => [{
+      url: async () => 'https://evil.example.com/embed',
+      evaluate: async () => ({ ok: true, elementType: 'password', matchCount: 1 }),
+      fill: async (_sel, val) => { __state.fill_calls++; __state.filled_values.push(val); },
+    }],
+  }),
+});`
+		var bridgeRef *FillBridge
+		res, err := Fill(context.Background(), FillOptions{
+			Item:          "frame-item",
+			Purpose:       "frame login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			FrameOrigin:   "https://frame.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockJS, stateFile),
+			onBridge:      func(b *FillBridge) { bridgeRef = b },
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil || res.ErrorCode != ErrCodeOriginMismatch {
+			t.Fatalf("expected ERR_ORIGIN_MISMATCH, got err=%v res=%+v", err, res)
+		}
+		if bridgeRef == nil || bridgeRef.ConsumedCount() != 0 {
+			t.Fatalf("evil frame must not consume bridge, count=%d", bridgeRef.ConsumedCount())
+		}
+		st := readNodeState(t, stateFile)
+		if st.FillCalls != 0 {
+			t.Fatalf("evil frame should never receive fill, got %+v", st)
+		}
+	})
+
+	t.Run("2_toctou_navigation_after_consume_blocks_fill", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "state.json")
+		mockJS := pwdNodeJS + `
+let urlReads = 0;
+let currentOrigin = 'https://trusted.example.com';
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    url: async () => {
+      urlReads++;
+      // After initial check and preflight check (first 2 reads), simulate redirect during /consume.
+      if (urlReads >= 3) currentOrigin = 'https://evil.example.com';
+      return currentOrigin + '/login';
+    },
+    evaluate: async (fn, arg) => {
+      globalThis.document = { querySelectorAll: () => [pwdNode] };
+      globalThis.window = { location: { origin: currentOrigin }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+      return fn(arg);
+    },
+    fill: async (_sel, val) => { __state.fill_calls++; __state.filled_origins.push(currentOrigin); __state.filled_values.push(val); },
+  }),
+});`
+		res, err := Fill(context.Background(), FillOptions{
+			Item:          "toctou-item",
+			Purpose:       "login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockJS, stateFile),
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil || res.ErrorCode != ErrCodeOriginMismatch {
+			t.Fatalf("expected ERR_ORIGIN_MISMATCH on TOCTOU redirect, got err=%v res=%+v", err, res)
+		}
+		st := readNodeState(t, stateFile)
+		if st.FillCalls != 0 {
+			t.Fatalf("redirected page must never be filled, got %+v", st)
+		}
+	})
+
+	t.Run("2b_navigation_event_and_pre_submit_redirect_abort", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "state-nav.json")
+		mockNavJS := pwdNodeJS + `
+let listeners = [];
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    on: (ev, fn) => { if (ev === 'framenavigated') listeners.push(fn); },
+    off: (ev, fn) => { listeners = listeners.filter((x) => x !== fn); },
+    url: async () => 'https://trusted.example.com/login',
+    evaluate: async (fn, arg) => {
+      globalThis.document = { querySelectorAll: () => [pwdNode] };
+      globalThis.window = { location: { origin: 'https://trusted.example.com' }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+      const res = fn(arg);
+      for (const l of listeners) l();
+      return res;
+    },
+    fill: async () => { __state.fill_calls++; },
+  }),
+});`
+		var bridgeRef *FillBridge
+		res, err := Fill(context.Background(), FillOptions{
+			Item:          "nav-item",
+			Purpose:       "login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockNavJS, stateFile),
+			onBridge:      func(b *FillBridge) { bridgeRef = b },
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil || res.ErrorCode != ErrCodeOriginMismatch {
+			t.Fatalf("navigation event must abort with ERR_ORIGIN_MISMATCH, got err=%v res=%+v", err, res)
+		}
+		if bridgeRef == nil || bridgeRef.ConsumedCount() != 0 {
+			t.Fatalf("navigation before consume must not consume bridge, count=%d", bridgeRef.ConsumedCount())
+		}
+		if st := readNodeState(t, stateFile); st.FillCalls != 0 {
+			t.Fatalf("navigation abort must not fill: %+v", st)
+		}
+
+		// Redirect between fill and submit must not click submit.
+		stateFile2 := filepath.Join(t.TempDir(), "state-presubmit.json")
+		mockSubmitNavJS := pwdNodeJS + `
+let originNow = 'https://trusted.example.com';
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    url: async () => originNow + '/login',
+    evaluate: async (fn, arg) => {
+      globalThis.document = { querySelectorAll: () => [pwdNode] };
+      globalThis.window = { location: { origin: originNow }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+      return fn(arg);
+    },
+    fill: async () => { __state.fill_calls++; originNow = 'https://evil.example.com'; },
+    click: async () => { __state.click_calls++; },
+  }),
+});`
+		res2, err2 := Fill(context.Background(), FillOptions{
+			Item:           "submit-nav-item",
+			Purpose:        "login",
+			TTL:            30,
+			Origin:         "https://trusted.example.com",
+			Selector:       "#pass",
+			SubmitSelector: "#submit",
+			SpaceID:        "7",
+			BridgeTimeout:  5 * time.Second,
+			CommandRunner:  makeNodeIntegrationRunner(t, nodeBin, mockSubmitNavJS, stateFile2),
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err2 == nil || res2.ErrorCode != ErrCodeOriginMismatch {
+			t.Fatalf("pre-submit redirect must return ERR_ORIGIN_MISMATCH, got err=%v res=%+v", err2, res2)
+		}
+		if st := readNodeState(t, stateFile2); st.FillCalls != 1 || st.ClickCalls != 0 {
+			t.Fatalf("pre-submit redirect must skip click, got %+v", st)
+		}
+	})
+
+	t.Run("3_missing_page_no_fallback_and_fail_closed_ownership", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "state-page.json")
+		mockPageJS := pwdNodeJS + `
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  pages: async () => [{
+    label: 'p1',
+    url: async () => 'https://trusted.example.com/admin',
+    evaluate: async () => ({ ok: true, elementType: 'password', matchCount: 1 }),
+    fill: async () => { __state.fill_calls++; __state.filled_pages.push('p1'); },
+  }],
+});`
+		var bridgeRef *FillBridge
+		res, err := Fill(context.Background(), FillOptions{
+			Item:          "page-item",
+			Purpose:       "login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			PageLabel:     "p2",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockPageJS, stateFile),
+			onBridge:      func(b *FillBridge) { bridgeRef = b },
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil || res.ErrorCode != ErrCodeSpaceUnavailable {
+			t.Fatalf("missing page p2 should return ERR_SPACE_UNAVAILABLE, got err=%v res=%+v", err, res)
+		}
+		if bridgeRef == nil || bridgeRef.ConsumedCount() != 0 {
+			t.Fatalf("missing page must not consume bridge, count=%d", bridgeRef.ConsumedCount())
+		}
+		if st := readNodeState(t, stateFile); st.FillCalls != 0 {
+			t.Fatalf("p1 must not be filled when p2 is missing: %+v", st)
+		}
+
+		// Ownership undefined without listTaskSpaces must fail closed.
+		stateFile2 := filepath.Join(t.TempDir(), "state-own.json")
+		mockOwnJS := pwdNodeJS + `
+globalThis.taskSpace = async () => ({
+  page: async () => ({
+    url: async () => 'https://trusted.example.com/login',
+    evaluate: async () => ({ ok: true, elementType: 'password', matchCount: 1 }),
+    fill: async () => { __state.fill_calls++; },
+  }),
+});`
+		var bridgeRef2 *FillBridge
+		res2, err2 := Fill(context.Background(), FillOptions{
+			Item:          "own-item",
+			Purpose:       "login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockOwnJS, stateFile2),
+			onBridge:      func(b *FillBridge) { bridgeRef2 = b },
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err2 == nil || res2.ErrorCode != ErrCodeSpaceUnavailable {
+			t.Fatalf("unverified ownership should return ERR_SPACE_UNAVAILABLE, got err=%v res=%+v", err2, res2)
+		}
+		if bridgeRef2 == nil || bridgeRef2.ConsumedCount() != 0 {
+			t.Fatalf("unverified ownership must not consume bridge, count=%d", bridgeRef2.ConsumedCount())
+		}
+		if st := readNodeState(t, stateFile2); st.FillCalls != 0 {
+			t.Fatalf("unverified ownership space must not be filled: %+v", st)
+		}
+	})
+
+	t.Run("4_no_blind_retry_on_fill_or_click_error", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "state-retry.json")
+		mockJS := pwdNodeJS + `
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    url: async () => 'https://trusted.example.com/login',
+    evaluate: async (fn, arg) => {
+      globalThis.document = { querySelectorAll: () => [pwdNode] };
+      globalThis.window = { location: { origin: 'https://trusted.example.com' }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+      return fn(arg);
+    },
+    fill: async () => {
+      __state.fill_calls++;
+      throw new Error('Execution context was destroyed');
+    },
+  }),
+});`
+		res, err := Fill(context.Background(), FillOptions{
+			Item:          "retry-item",
+			Purpose:       "login",
+			TTL:           30,
+			Origin:        "https://trusted.example.com",
+			Selector:      "#pass",
+			SpaceID:       "7",
+			BridgeTimeout: 5 * time.Second,
+			CommandRunner: makeNodeIntegrationRunner(t, nodeBin, mockJS, stateFile),
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil || res.ErrorCode != ErrCodeFillFailed {
+			t.Fatalf("expected ERR_FILL_FAILED, got err=%v res=%+v", err, res)
+		}
+		if st := readNodeState(t, stateFile); st.FillCalls != 1 {
+			t.Fatalf("fill must not retry blindly on arbitrary error, got fill_calls=%d", st.FillCalls)
+		}
+	})
+
+	t.Run("5_non_password_fill_ok_but_submit_fails_sets_redaction_warning", func(t *testing.T) {
+		stateFile := filepath.Join(t.TempDir(), "state-warn.json")
+		mockJS := txtNodeJS + `
+globalThis.listTaskSpaces = async () => [{ id: '7', ownership: 'agent' }];
+globalThis.taskSpace = async () => ({
+  ownership: 'agent',
+  page: async () => ({
+    url: async () => 'https://trusted.example.com/token',
+    evaluate: async (fn, arg) => {
+      globalThis.document = { querySelectorAll: () => [txtNode] };
+      globalThis.window = { location: { origin: 'https://trusted.example.com' }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+      return fn(arg);
+    },
+    fill: async (_sel, val) => { __state.fill_calls++; __state.filled_values.push(val); },
+    click: async () => { __state.click_calls++; throw new Error('submit button disabled'); },
+  }),
+});`
+		res, err := Fill(context.Background(), FillOptions{
+			Item:             "tok-item",
+			Purpose:          "paste token",
+			TTL:              30,
+			Origin:           "https://trusted.example.com",
+			Selector:         "#token",
+			SubmitSelector:   "#submit",
+			SpaceID:          "7",
+			AllowNonPassword: true,
+			BridgeTimeout:    5 * time.Second,
+			CommandRunner:    makeNodeIntegrationRunner(t, nodeBin, mockJS, stateFile),
+		}, func(_ context.Context, _ protocol.Request) ([]byte, error) {
+			return []byte(sentinel), nil
+		})
+		if err == nil {
+			t.Fatal("expected error when submit click throws")
+		}
+		if !res.RedactionWarning {
+			t.Fatalf("expected redaction_warning=true when non-password fill succeeded but submit failed, got %+v", res)
+		}
+		var outBuf bytes.Buffer
+		_ = WriteFillResult(&outBuf, res)
+		if strings.Contains(outBuf.String(), sentinel) || strings.Contains(err.Error(), sentinel) {
+			t.Fatal("output leaked sentinel")
+		}
+		st := readNodeState(t, stateFile)
+		if st.FillCalls != 1 || st.ClickCalls != 1 {
+			t.Fatalf("expected exactly 1 fill and 1 click (no retry), got %+v", st)
 		}
 	})
 }

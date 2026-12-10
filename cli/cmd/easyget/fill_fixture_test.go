@@ -53,7 +53,7 @@ func newFillFixtureServers(t *testing.T) (primary *httptest.Server, redirectTarg
 	mux.HandleFunc("/redirect", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = fmt.Fprintf(w, `<!doctype html><html><body>
-<script>setTimeout(function(){ window.location.href = %q; }, 100);</script>
+<script>setTimeout(function(){ window.location.href = %q; }, 250);</script>
 <input id="pass" type="password">
 </body></html>`, redirectTarget.URL)
 	})
