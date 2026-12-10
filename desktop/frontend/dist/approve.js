@@ -16,12 +16,13 @@ function fmtLeaseTtl(sec) {
 function pendingCard(r, freshIds) {
   const ttl = r.ttl > 0 ? r.ttl : 300;
   const mode = (r.mode || "").trim().toLowerCase();
-  const isSignReq = mode === "sign";
-  const isItemsReq = (r.item || "").trim() === "#items";
+  const isSignReq = mode === "sign" || !!(r.public_key && r.public_key.trim());
+  const isUnsupportedMode = !isSignReq && mode !== "" && mode !== "write";
+  const isItemsReq = (r.item || "").trim().toLowerCase() === "#items";
   const isBundleReq = (r.item || "").trim().toLowerCase() === "#bundle";
   const isEphemeral = (r.delivery || "").trim().toLowerCase() === "ephemeral";
-  const isFileDelivery = !isSignReq && !isItemsReq && !isBundleReq && !isEphemeral;
-  const leaseLabel = fmtLeaseTtl(r.lease_ttl);
+  const isFileDelivery = !isSignReq && !isUnsupportedMode && !isItemsReq && !isBundleReq && !isEphemeral;
+  const leaseLabel = isEphemeral ? fmtLeaseTtl(r.lease_ttl) : "";
   const items = Array.isArray(r.items) ? r.items : [];
 
   const metaParts = [
@@ -31,11 +32,13 @@ function pendingCard(r, freshIds) {
   if (isSignReq) {
     if (r.ssh_user) metaParts.push(`<div><dt>SSH 账号</dt><dd class="mono">${esc(r.ssh_user)}</dd></div>`);
     if (r.cert_ttl > 0) metaParts.push(`<div><dt>证书有效期</dt><dd>${esc(fmtLeaseTtl(r.cert_ttl))}</dd></div>`);
-  } else if (!isItemsReq) {
+  } else if (!isItemsReq && !isUnsupportedMode) {
     if (isFileDelivery) {
-      metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">落盘写入（会留在本机磁盘）</dd></div>`);
-    } else {
+      metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">落盘写入（会留在本机磁盘，请在手机上批准）</dd></div>`);
+    } else if (isEphemeral) {
       metaParts.push(`<div><dt>交付方式</dt><dd class="ok">不落盘（仅交给子进程）</dd></div>`);
+    } else {
+      metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">非临时交付（请在手机上处理）</dd></div>`);
     }
     if (r.target) {
       metaParts.push(`<div><dt>目标路径</dt><dd class="mono">${esc(r.target)}</dd></div>`);
@@ -50,8 +53,9 @@ function pendingCard(r, freshIds) {
 
   const chipList = [];
   if (isSignReq) chipList.push(`<span class="chip warn-chip">SSH 签名</span>`);
+  if (isUnsupportedMode) chipList.push(`<span class="chip warn-chip">未知模式</span>`);
   if (isFileDelivery) chipList.push(`<span class="chip danger-chip">落盘写入</span>`);
-  if (!isSignReq && !isItemsReq && isEphemeral) chipList.push(`<span class="chip ok">不落盘</span>`);
+  if (!isSignReq && !isUnsupportedMode && !isItemsReq && isEphemeral) chipList.push(`<span class="chip ok">不落盘</span>`);
   if (leaseLabel) chipList.push(`<span class="chip warn-chip">租约 ${esc(leaseLabel)}</span>`);
   if (items.length > 0) chipList.push(`<span class="chip accent">${items.length} 条变量</span>`);
   const chips = chipList.join(" ");
@@ -70,9 +74,19 @@ function pendingCard(r, freshIds) {
          <span class="small muted">SSH 签名请求请在手机上批准</span>
          <button type="button" class="btn quiet danger deny-btn">拒绝</button>
        </div>`
+    : isUnsupportedMode
+    ? `<div class="req-actions">
+         <span class="small muted">桌面端不支持该请求模式，请在手机上批准</span>
+         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
+       </div>`
     : isBundleReq
     ? `<div class="req-actions">
          <span class="small muted">批量请求请在 Android 上批准</span>
+         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
+       </div>`
+    : isFileDelivery
+    ? `<div class="req-actions">
+         <span class="small danger-text">落盘写入请求请在手机上批准</span>
          <button type="button" class="btn quiet danger deny-btn">拒绝</button>
        </div>`
     : isItemsReq
@@ -82,7 +96,7 @@ function pendingCard(r, freshIds) {
          <button type="button" class="btn quiet danger deny-btn">拒绝</button>
        </div>`
     : `<div class="req-actions">
-         <button type="button" class="btn primary approve-btn">${ic("check")}${isFileDelivery ? "确认落盘并批准" : "批准并放出"}</button>
+         <button type="button" class="btn primary approve-btn">${ic("check")}批准并放出</button>
          <button type="button" class="btn quiet danger deny-btn">拒绝</button>
          <button type="button" class="linkbtn alt-toggle">换一条条目</button>
        </div>

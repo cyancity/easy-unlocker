@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/cyancity/easy-unlocker/cli"
 )
@@ -45,7 +46,7 @@ func writePrivateFile(path string, data []byte, perm os.FileMode) error {
 		discard()
 		return errors.New("无法持久化文件")
 	}
-	if perm != 0o600 {
+	if runtime.GOOS != "windows" && perm != 0o600 {
 		if err := tmp.Chmod(perm); err != nil {
 			discard()
 			return errors.New("无法保留文件权限")
@@ -55,9 +56,28 @@ func writePrivateFile(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(name)
 		return errors.New("无法关闭文件")
 	}
-	if err := os.Rename(name, path); err != nil {
+	if err := cli.AtomicReplaceFile(name, path); err != nil {
 		_ = os.Remove(name)
 		return errors.New("无法替换文件")
 	}
 	return nil
+}
+
+// hardenExistingPrivateFile tightens permissions/ACL on an already-existing local sensitive file.
+// Missing files are ignored; symlinks are rejected so startup never silently modifies an external target.
+func hardenExistingPrivateFile(path string) error {
+	if path == "" {
+		return nil
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("敏感文件是符号链接，跳过自动改权，请手动检查真实目标权限")
+	}
+	return hardenPrivateFileFn(path)
 }

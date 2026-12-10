@@ -43,6 +43,21 @@ func NewApp() *App {
 	app := &App{
 		clipboardSet: wailsRuntime.ClipboardSetText,
 	}
+	var notices []string
+	if path, err := configPath(); err == nil {
+		if herr := hardenExistingPrivateFile(path); herr != nil {
+			msg := "安全提示：加固已有 desktop.json 私有权限失败，请检查文件权限或所有者。"
+			notices = append(notices, msg)
+			log.Println("security harden desktop.json failed:", herr)
+		}
+	}
+	if path, err := vaultCachePath(); err == nil {
+		if herr := hardenExistingPrivateFile(path); herr != nil {
+			msg := "安全提示：加固已有 vault-cache.json 私有权限失败，请检查文件权限或所有者。"
+			notices = append(notices, msg)
+			log.Println("security harden vault-cache.json failed:", herr)
+		}
+	}
 	cfg, _ := loadConfig()
 	app.cfg = cfg
 	app.cached = loadVaultCache()
@@ -50,11 +65,16 @@ func NewApp() *App {
 		app.requester = &cli.Client{BrokerURL: cfg.BrokerURL, PairingToken: cfg.Token}
 	}
 	if cleaned, err := cleanupLeakedApproverToken(cfg, easyGetConfigPathFn()); err != nil {
-		app.startupNotice = "安全提示：检查或清理 easyGet 配置中的桌面 approver 令牌失败，请手动检查 easyGet 配置并改用独立 requester 令牌。"
+		msg := "安全提示：检查或清理 easyGet 配置中的桌面 approver 令牌失败（" + err.Error() + "），请手动检查 easyGet 配置并改用独立 requester 令牌。"
+		notices = append(notices, msg)
 		log.Println("security cleanup failed:", err)
 	} else if cleaned {
-		app.startupNotice = "安全升级：已从 easyGet 配置中清除桌面批准端（approver）高权限令牌。请使用手机配对码或加入链接重新为 easyGet 配对独立 requester 令牌。"
-		log.Println("security:", app.startupNotice)
+		msg := "安全升级：已从 easyGet 配置中清除桌面批准端（approver）高权限令牌。请使用手机配对码或加入链接重新为 easyGet 配对独立 requester 令牌。"
+		notices = append(notices, msg)
+		log.Println("security:", msg)
+	}
+	if len(notices) > 0 {
+		app.startupNotice = strings.Join(notices, "\n")
 	}
 	return app
 }

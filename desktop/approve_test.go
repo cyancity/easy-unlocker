@@ -49,26 +49,41 @@ func TestReleaseFieldKeepsRequestedEmptyColumn(t *testing.T) {
 	}
 }
 
-func TestValidateApproveTargetRejectsSignAndBundle(t *testing.T) {
+func TestValidateApproveTargetRejectsSignBundleFileAndUnknownMode(t *testing.T) {
 	if err := validateApproveTarget(nil); err == nil {
 		t.Fatal("expected nil target to be rejected")
 	}
-	if err := validateApproveTarget(&pendingView{Item: "my-ca", Mode: "sign"}); err == nil {
+	if err := validateApproveTarget(&pendingView{Item: "my-ca", Mode: "sign", Delivery: "ephemeral"}); err == nil {
 		t.Fatal("expected SSH sign approval to be rejected on desktop")
 	}
-	if err := validateApproveTarget(&pendingView{Item: "my-ca", Mode: " SIGN "}); err == nil {
+	if err := validateApproveTarget(&pendingView{Item: "my-ca", Mode: " SIGN ", Delivery: "ephemeral"}); err == nil {
 		t.Fatal("expected uppercase/whitespace SSH sign approval to be rejected on desktop")
 	}
-	if err := validateApproveTarget(&pendingView{Item: "#bundle"}); err == nil {
+	if err := validateApproveTarget(&pendingView{Item: "my-ca", Mode: "write", Delivery: "ephemeral", PublicKey: "ssh-ed25519 AAAA"}); err == nil {
+		t.Fatal("expected request carrying SSH public_key to be rejected on desktop")
+	}
+	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY", Mode: "custom", Delivery: "ephemeral"}); err == nil {
+		t.Fatal("expected unknown mode to be rejected on desktop")
+	}
+	if err := validateApproveTarget(&pendingView{Item: "#bundle", Mode: "write", Delivery: "ephemeral"}); err == nil {
 		t.Fatal("expected #bundle approval to be rejected on desktop")
 	}
-	if err := validateApproveTarget(&pendingView{Item: " #bundle "}); err == nil {
+	if err := validateApproveTarget(&pendingView{Item: " #bundle ", Mode: "write", Delivery: "ephemeral"}); err == nil {
 		t.Fatal("expected whitespace-padded #bundle approval to be rejected on desktop")
+	}
+	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY", Mode: "write", Delivery: "file", Target: "/tmp/.env"}); err == nil {
+		t.Fatal("expected file delivery approval to be rejected on desktop")
+	}
+	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY", Mode: "write", Delivery: ""}); err == nil {
+		t.Fatal("expected empty delivery (implicit file delivery) approval to be rejected on desktop")
 	}
 	if err := validateApproveTarget(&pendingView{Item: "#items", Mode: "write"}); err != nil {
 		t.Fatalf("#items should remain allowed: %v", err)
 	}
-	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY", Mode: "write"}); err != nil {
-		t.Fatalf("ordinary item should remain allowed: %v", err)
+	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY", Mode: "write", Delivery: "ephemeral"}); err != nil {
+		t.Fatalf("ephemeral write item should remain allowed: %v", err)
+	}
+	if err := validateApproveTarget(&pendingView{Item: "OPENAI_API_KEY", Mode: "", Delivery: "ephemeral"}); err != nil {
+		t.Fatalf("empty mode with ephemeral delivery should remain allowed: %v", err)
 	}
 }

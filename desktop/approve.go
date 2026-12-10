@@ -142,11 +142,20 @@ func validateApproveTarget(target *pendingView) error {
 	if target == nil {
 		return errors.New("请求已不在（过期或被其它设备处理）")
 	}
-	if strings.EqualFold(strings.TrimSpace(target.Mode), protocol.ModeSign) {
+	mode := strings.ToLower(protocol.TrimSpaceOrFormat(target.Mode))
+	if mode == protocol.ModeSign || strings.TrimSpace(target.PublicKey) != "" {
 		return errors.New("SSH 签名请求请在手机上批准")
+	}
+	if mode != "" && mode != protocol.ModeWrite {
+		return errors.New("桌面端不支持该请求模式，请在手机上批准")
 	}
 	if protocol.IsBundleItemName(target.Item) {
 		return errors.New("批量请求请在 Android 上批准")
+	}
+	isItems := strings.EqualFold(protocol.TrimSpaceOrFormat(target.Item), protocol.ReservedListItem)
+	delivery := strings.ToLower(protocol.TrimSpaceOrFormat(target.Delivery))
+	if !isItems && delivery != protocol.DeliveryEphemeral {
+		return errors.New("落盘写入请求请在手机上批准")
 	}
 	return nil
 }

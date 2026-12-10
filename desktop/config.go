@@ -90,6 +90,14 @@ func cleanupLeakedApproverToken(cfg config, cliCfgPath string) (bool, error) {
 	if approverToken == "" || cfg.Role == "requester" || strings.TrimSpace(cliCfgPath) == "" {
 		return false, nil
 	}
+	linfo, err := os.Lstat(cliCfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	isSymlink := linfo.Mode()&os.ModeSymlink != 0
 	raw, err := os.ReadFile(cliCfgPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -97,17 +105,23 @@ func cleanupLeakedApproverToken(cfg config, cliCfgPath string) (bool, error) {
 		}
 		return false, err
 	}
+	defer cli.ClearBytes(raw)
+	cleaned, matched := stripMatchingPairingToken(string(raw), approverToken)
+	if !matched {
+		return false, nil
+	}
+	if isSymlink {
+		return false, errors.New("easyGet 配置文件是符号链接，真实目标仍含桌面 approver 令牌，请手动清理原文件并改配独立 requester 令牌")
+	}
 	targetPerm := os.FileMode(0o600)
 	if info, statErr := os.Stat(cliCfgPath); statErr == nil {
 		if narrowed := info.Mode().Perm() & 0o600; narrowed != 0 {
 			targetPerm = narrowed
 		}
 	}
-	cleaned, matched := stripMatchingPairingToken(string(raw), approverToken)
-	if !matched {
-		return false, nil
-	}
-	if err := writePrivateFile(cliCfgPath, []byte(cleaned), targetPerm); err != nil {
+	cleanedBytes := []byte(cleaned)
+	defer cli.ClearBytes(cleanedBytes)
+	if err := writePrivateFile(cliCfgPath, cleanedBytes, targetPerm); err != nil {
 		return false, err
 	}
 	return true, nil
