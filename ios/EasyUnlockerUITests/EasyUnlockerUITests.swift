@@ -179,6 +179,10 @@ final class EasyUnlockerUITests: XCTestCase {
     func ensureVault() {
         captureRecoveryCode()
         if app.buttons["创建保险库"].waitForExistence(timeout: 4) {
+            let confirm = app.switches["setup.confirmRecovery"]
+            if confirm.waitForExistence(timeout: 2), (confirm.value as? String) != "1" {
+                confirm.tap()
+            }
             app.buttons["创建保险库"].tap()
         }
         // 已锁：输入框藏在「用解锁密码/用恢复码」后面，先展开再输

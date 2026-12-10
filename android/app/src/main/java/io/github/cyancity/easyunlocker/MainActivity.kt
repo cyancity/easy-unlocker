@@ -2,6 +2,7 @@ package io.github.cyancity.easyunlocker
 
 import android.Manifest
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -79,9 +81,9 @@ class MainActivity : FragmentActivity() {
     private val saveRecovery = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         picking = false
         if (uri == null) return@registerForActivityResult
-        val code = vm.state.value.recoveryPreview
+        val code = vm.state.value.recoveryPreview.ifBlank { vm.state.value.legacyRecoveryCodeRevealed }
         if (code.isBlank()) {
-            vm.toast("恢复码仅在创建时可导出")
+            vm.toast("当前没有可导出的恢复码")
             return@registerForActivityResult
         }
         runCatching {
@@ -146,7 +148,15 @@ class MainActivity : FragmentActivity() {
                         picking = true
                         saveRecovery.launch("easy-unlocker-recovery.txt")
                     },
-                    onDismissLegacyRecoveryNotice = vm::dismissLegacyRecoveryNotice,
+                    onOpenLegacyRecovery = {
+                        if (vm.state.value.screen == Screen.Unlock) {
+                            confirmBiometric("验证本人以查看旧恢复码") { vm.openLegacyRecoveryMigration() }
+                        } else {
+                            vm.openLegacyRecoveryMigration()
+                        }
+                    },
+                    onCloseLegacyRecovery = vm::closeLegacyRecoveryMigration,
+                    onConfirmDeleteLegacyRecovery = vm::confirmDeleteLegacyRecoveryFiles,
                     onImportVault = {
                         picking = true
                         pickVault.launch(arrayOf("*/*"))
@@ -310,24 +320,32 @@ class MainActivity : FragmentActivity() {
             vm.toast(if (field == VaultField.NOTE) "这条没有备注" else "这条没有密码")
             return
         }
-        val clip = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        clip.setPrimaryClip(ClipData.newPlainText("easy-unlocker", value))
-        val gen = ++clipGen
-        main.postDelayed({
-            if (gen == clipGen) clip.clearPrimaryClip()
-        }, 30_000)
-        vm.toast("已复制 · 30 秒后清空剪贴板")
+        copySensitiveText("easy-unlocker", value, "已复制 · 30 秒后清空剪贴板")
     }
 
     private fun copyRecoveryCode(code: String) {
         if (code.isBlank()) return
+        copySensitiveText("easy-unlocker-recovery", code, "已复制恢复码 · 30 秒后清空剪贴板")
+    }
+
+    private fun copySensitiveText(label: String, value: String, toastMessage: String) {
         val clip = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        clip.setPrimaryClip(ClipData.newPlainText("easy-unlocker-recovery", code))
+        val data = ClipData.newPlainText(label, value).apply {
+            description.extras = PersistableBundle().apply {
+                val key = if (Build.VERSION.SDK_INT >= 33) {
+                    ClipDescription.EXTRA_IS_SENSITIVE
+                } else {
+                    "android.content.extra.IS_SENSITIVE"
+                }
+                putBoolean(key, true)
+            }
+        }
+        clip.setPrimaryClip(data)
         val gen = ++clipGen
         main.postDelayed({
             if (gen == clipGen) clip.clearPrimaryClip()
         }, 30_000)
-        vm.toast("已复制恢复码 · 30 秒后清空剪贴板")
+        vm.toast(toastMessage)
     }
 
     /** 读进内存就直接解析，不落盘、不留临时文件；带大小上限，避免整库导出把内存撑爆。 */
