@@ -29,6 +29,17 @@ const (
 	DeliveryFile      = "file"
 	DeliveryEphemeral = "ephemeral"
 
+	// ReservedListItem 与 ReservedBundleItem 是协议保留条目名。
+	ReservedListItem   = "#items"
+	ReservedBundleItem = "#bundle"
+
+	// MaxBundleItems 是单次批量请求最多携带的条目数。
+	MaxBundleItems = 16
+	// MaxLeaseTTLSeconds 是租约时长硬上限（8 小时）。
+	MaxLeaseTTLSeconds = 28800
+	// MaxEnvNameLen 是环境变量名最大长度。
+	MaxEnvNameLen = 128
+
 	StatusApproved = "approved"
 	StatusDenied   = "denied"
 	StatusExpired  = "expired"
@@ -67,6 +78,12 @@ type Request struct {
 	// RequestKey 是客户端生成的幂等键：长轮询被代理/断网掐断后，CLI 带同 key
 	// 重发即可续等原请求，不会在手机上重复出现。空 = 老客户端，断线即取消。
 	RequestKey string `json:"request_key,omitempty"`
+
+	// Items 仅在 item == "#bundle" 时非空，携带批量请求的变量与条目映射。
+	Items []BundleItem `json:"items,omitempty"`
+
+	// LeaseTTL 请求的本机内存租约时长（秒）；0 表示仅这次，上限 28800（8 小时）。
+	LeaseTTL int `json:"lease_ttl,omitempty"`
 }
 
 func (r Request) Validate(maxTTL int) error {
@@ -117,6 +134,15 @@ func (r Request) Validate(maxTTL int) error {
 	}
 	if r.CertTTL < 0 || r.CertTTL > maxCertTTLSeconds {
 		return fmt.Errorf("cert_ttl must be at most %d seconds", maxCertTTLSeconds)
+	}
+	if r.LeaseTTL < 0 || r.LeaseTTL > MaxLeaseTTLSeconds {
+		return fmt.Errorf("lease_ttl must be between 0 and %d seconds", MaxLeaseTTLSeconds)
+	}
+	if r.Mode == ModeSign && r.LeaseTTL > 0 {
+		return errors.New("lease_ttl is not allowed for sign mode")
+	}
+	if err := validateBundleFields(r); err != nil {
+		return err
 	}
 	// 服务端没有 CA：sign 只能由手机签发并密封回来，少了这两样请求永远批不下来。
 	if r.Mode == ModeSign {
