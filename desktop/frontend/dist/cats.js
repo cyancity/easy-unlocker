@@ -29,10 +29,10 @@ function classifyName(name, aliases) {
   return "login";
 }
 
-const catTile = (k, lg) => `<span class="cat-tile cat-${k}${lg ? " lg" : ""}" aria-hidden="true">${ic(catOf(k).icon)}</span>`;
-const catDot = (k) => `<span class="cat-dot cat-${k}" aria-hidden="true">${ic(catOf(k).icon)}</span>`;
-const navDot = (k) => `<span class="dot-cat cat-${k}" aria-hidden="true">${ic(catOf(k).icon)}</span>`;
-const monoTile = (it, lg) => `<span class="cat-tile mono-tile cat-${it.cat}${lg ? " lg" : ""}" aria-hidden="true">${esc(firstGlyph(it.name))}</span>`;
+const catTile = (k, lg) => { const c = catOf(k); return `<span class="cat-tile cat-${c.k}${lg ? " lg" : ""}" aria-hidden="true">${ic(c.icon)}</span>`; };
+const catDot = (k) => { const c = catOf(k); return `<span class="cat-dot cat-${c.k}" aria-hidden="true">${ic(c.icon)}</span>`; };
+const navDot = (k) => { const c = catOf(k); return `<span class="dot-cat cat-${c.k}" aria-hidden="true">${ic(c.icon)}</span>`; };
+const monoTile = (it, lg) => `<span class="cat-tile mono-tile cat-${catOf(it.cat).k}${lg ? " lg" : ""}" aria-hidden="true">${esc(firstGlyph(it.name))}</span>`;
 
 function countByCat(items) {
   const out = {};

@@ -3,16 +3,20 @@
 // import.js：.env 智能导入向导（选位置、扫描、核对、加密存入、完成）。
 // 扫描和核对只碰变量名；值到第 4 步才由后端在本机读一次。原 .env 文件只读，前端没有任何清空或改写入口。
 
+// 键是 .env 变量名，可能叫 toString、constructor、__proto__，所以用无原型对象。
+function dict() { return Object.create(null); }
+
 const imp = {
   step: 1, locs: null, repos: null, locErr: "", stats: {}, stage: 0, review: null, tab: "unsure",
-  decided: {}, take: {}, expanded: {}, ev: {}, result: null, ledgerOpen: false, scanning: false,
+  decided: dict(), take: dict(), expanded: dict(), ev: dict(), result: null, ledgerOpen: false, scanning: false,
 };
+let scanSeq = 0;
 const STEP_NAMES = ["选位置", "扫描", "核对", "加密存入"];
 const STEP_SUBS = { 1: "选要扫描的位置", 2: "扫描变量名和代码里的用法", 3: "看一眼拿不准的几条", 4: "在本机读值并加密存入", 5: "导入完成" };
 const SCAN_STAGES = ["files", "names", "config", "repos", "infer"];
 
 function impReset() {
-  Object.assign(imp, { step: 1, stats: {}, stage: 0, review: null, tab: "unsure", decided: {}, take: {}, expanded: {}, ev: {}, result: null, scanning: false });
+  Object.assign(imp, { step: 1, stats: {}, stage: 0, review: null, tab: "unsure", decided: dict(), take: dict(), expanded: dict(), ev: dict(), result: null, scanning: false });
 }
 
 async function loadLocations() {
@@ -110,10 +114,11 @@ function step3Html() {
     unsure.forEach((u, i) => {
       const c = choiceOf(u), touched = u.var in imp.decided;
       const lead = touched ? (c === "none" ? "你选了不收，留在 .env。" : `你选了“${catLabel(c)}”。`) : (u.guess_cat ? `猜的：${esc(u.guess)}` : esc(u.guess || "猜不出来，你认得吗？"));
-      const opts = Array.isArray(u.options) && u.options.length ? u.options : ["api", "token", "none"];
+      const allowed = (Array.isArray(u.options) ? u.options : []).filter((o) => o === "none" || CAT_KEYS.includes(o));
+      const opts = allowed.length ? allowed : ["api", "token", "none"];
       h += `<div class="q-row${c === "none" ? " off" : ""}"><div class="vn selectable">${esc(u.var)}</div><div class="where">${esc(u.where)}</div><div class="guess">${lead}</div>
         <div class="seg" role="radiogroup" id="seg-q${i}" aria-label="${esc(u.var)} 放进哪一类">${opts.map((o) =>
-          `<button type="button" role="radio" aria-checked="${c === o}" data-decide="${esc(u.var)}" data-to="${o}">${catLabel(o)}</button>`).join("")}</div></div>`;
+          `<button type="button" role="radio" aria-checked="${c === o}" data-decide="${esc(u.var)}" data-to="${esc(o)}">${catLabel(o)}</button>`).join("")}</div></div>`;
     });
   } else if (imp.tab === "sorted") {
     sortedList().forEach((g) => {
@@ -208,17 +213,18 @@ function enterImport() {
 }
 
 async function startScan() {
+  const seq = ++scanSeq;
   const paths = imp.locs.filter((l) => l.checked).map((l) => l.path);
   imp.step = 2; imp.stage = 0; imp.stats = {}; imp.scanning = true;
   renderImport();
   try {
     const review = (await B.importScan(paths)) || {};
-    if (!imp.scanning) return;
+    if (seq !== scanSeq) return;
     imp.review = review;
     imp.stats = Object.assign({}, imp.stats, review.stats || {});
-    imp.step = 3; imp.tab = "unsure"; imp.decided = {}; imp.take = {};
+    imp.step = 3; imp.tab = "unsure"; imp.decided = dict(); imp.take = dict();
   } catch (e) {
-    if (!imp.scanning) return;
+    if (seq !== scanSeq) return;
     toast(errText(e), true);
     imp.step = 1;
   }
@@ -235,7 +241,7 @@ function onScanProgress(p) {
 }
 
 async function store() {
-  const decisions = {};
+  const decisions = dict();
   unsureList().forEach((u) => { decisions[u.var] = choiceOf(u) || "none"; });
   Object.keys(imp.take).forEach((v) => { decisions[v] = "take"; });
   imp.step = 4;
@@ -279,7 +285,7 @@ function bindImport() {
     if (d.skip) { imp.locs.splice(+d.skip, 1); renderImport(); return; }
     const a = d.act;
     if (a === "scan") startScan();
-    else if (a === "cancelscan") { imp.scanning = false; B.importCancel().catch(() => {}); imp.step = 1; renderImport(); }
+    else if (a === "cancelscan") { scanSeq++; imp.scanning = false; B.importCancel().catch(() => {}); imp.step = 1; renderImport(); }
     else if (a === "back1") { impReset(); renderImport(); }
     else if (a === "store") store();
     else if (a === "tolib") { lib.flash = `刚收进 ${fmtNum((imp.result || {}).added)} 条凭据，按 6 类放好了。`; impReset(); libSetCat("all"); goto("library"); }

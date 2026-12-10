@@ -86,14 +86,23 @@ async function doSync() {
   } catch (e) { /* call() 已提示 */ }
 }
 
+// 锁库时先把明文和条目从界面拿掉，没到点的剪贴板也马上清。
+function wipeVaultUi() {
+  releaseHolds();
+  lib.detail = null; lib.sel = ""; lib.editNote = false;
+  ["lib-detail", "lib-list"].forEach((id) => { const el = $(id); if (el) el.innerHTML = ""; });
+  return B.flushClipClear();
+}
+
 async function doLock() {
+  await wipeVaultUi();
   try {
     await call("Lock");
     toast("库已锁上");
     state.items = []; state.itemsLoaded = false;
     await refreshStatus();
     showLock();
-  } catch (e) { /* call() 已提示 */ }
+  } catch (e) { if (page === "library") renderLibrary(); }
 }
 
 // ---------- 解锁 ----------
@@ -183,10 +192,11 @@ function bindRequest() {
     $("req-msg").textContent = "等待批准，可在手机或其他设备上批";
     try {
       const msg = await call("RequestValue", item, $("req-purpose").value.trim(), ttl);
-      toast(msg || "已复制到剪贴板");
+      B.scheduleClipClear();
+      toast(`${msg || "已复制到剪贴板"}，30 秒后清空剪贴板`);
       $("req-purpose").value = "";
     } catch (e2) { /* call() 已提示 */ }
-    $("req-msg").textContent = "批准后明文进剪贴板，不在本机留文件。";
+    $("req-msg").textContent = "批准后明文进剪贴板，30 秒后自动清空，不在本机留文件。";
     $("req-btn").disabled = false;
   };
 }
@@ -220,7 +230,7 @@ function bindDevices() {
   });
   $("unpair-btn").onclick = async () => {
     if (!await dialog({ title: "解除本机配对", body: "本机令牌作废、本地库缓存清空，等于退出登录。", confirmText: "解除配对", danger: true })) return;
-    try { await call("Unpair"); location.reload(); } catch (e) { /* call() 已提示 */ }
+    try { await B.flushClipClear(); await call("Unpair"); location.reload(); } catch (e) { /* call() 已提示 */ }
   };
 }
 
@@ -236,6 +246,7 @@ setInterval(() => {
 
 function bindRuntimeEvents() {
   B.on("vault:locked", () => {
+    wipeVaultUi();
     toast("屏幕已锁定，库已重新上锁");
     state.items = []; state.itemsLoaded = false;
     refreshStatus().then(() => { if (gated()) showLock(); });

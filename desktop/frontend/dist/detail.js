@@ -188,6 +188,16 @@ function holdOff(btn) {
   if (real) real.textContent = "";
 }
 
+function releaseHolds() {
+  holdSeq++;
+  document.querySelectorAll(".hold.holding").forEach(holdOff);
+  document.querySelectorAll(".f-row.revealed").forEach((row) => {
+    row.classList.remove("revealed");
+    const real = row.querySelector(".real");
+    if (real) real.textContent = "";
+  });
+}
+
 function bindHold(root) {
   root.addEventListener("pointerdown", (e) => {
     const h = e.target.closest("[data-hold]");
@@ -196,15 +206,15 @@ function bindHold(root) {
     if (h.setPointerCapture) h.setPointerCapture(e.pointerId);
     holdOn(h);
   });
-  const release = () => root.querySelectorAll(".hold.holding").forEach(holdOff);
-  ["pointerup", "pointercancel"].forEach((n) => document.addEventListener(n, release));
-  window.addEventListener("blur", release);
+  ["pointerup", "pointercancel", "visibilitychange"].forEach((n) => document.addEventListener(n, releaseHolds));
+  window.addEventListener("blur", releaseHolds);
+  root.addEventListener("focusout", (e) => {
+    const h = e.target.closest && e.target.closest("[data-hold]");
+    if (h && h.classList.contains("holding")) holdOff(h);
+  });
   root.addEventListener("keydown", (e) => {
     const h = e.target.closest && e.target.closest("[data-hold]");
     if (h && (e.key === " " || e.key === "Enter")) { e.preventDefault(); if (!e.repeat) holdOn(h); }
   });
-  root.addEventListener("keyup", (e) => {
-    const h = e.target.closest && e.target.closest("[data-hold]");
-    if (h && (e.key === " " || e.key === "Enter")) holdOff(h);
-  });
+  root.addEventListener("keyup", (e) => { if (e.key === " " || e.key === "Enter") releaseHolds(); });
 }

@@ -14,6 +14,7 @@
   const wait = (ms) => new Promise((r) => setTimeout(r, ms * cfg.speed));
   const listeners = {};
   const emit = (name, data) => (listeners[name] || []).forEach((fn) => fn(data));
+  window.__mockEmit = emit;
 
   window.runtime = {
     EventsOn(name, fn) { (listeners[name] = listeners[name] || []).push(fn); return () => {}; },

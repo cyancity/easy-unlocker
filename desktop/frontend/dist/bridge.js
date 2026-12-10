@@ -88,14 +88,23 @@ async function clipWrite(text) {
   throw new Error("剪贴板不可用");
 }
 
-// 30 秒后清空剪贴板：后端有专门方法时交给后端（可先比对再清），否则直接写空。
+// 清空剪贴板：后端有专门方法时交给后端（可先比对再清），否则直接写空。
+function clearClipNow() {
+  const p = has("clearClipboard") ? capCall("clearClipboard").catch(() => clipWrite("")) : clipWrite("");
+  return Promise.resolve(p).catch(() => {});
+}
+
 function scheduleClipClear() {
   clearTimeout(clipTimer);
-  clipTimer = setTimeout(() => {
-    clipTimer = null;
-    const p = has("clearClipboard") ? capCall("clearClipboard") : clipWrite("");
-    Promise.resolve(p).catch(() => {});
-  }, CLIP_CLEAR_MS);
+  clipTimer = setTimeout(() => { clipTimer = null; clearClipNow(); }, CLIP_CLEAR_MS);
+}
+
+// 锁库、解除配对前调用：还有没到点的清空任务就马上清。
+function flushClipClear() {
+  if (!clipTimer) return Promise.resolve();
+  clearTimeout(clipTimer);
+  clipTimer = null;
+  return clearClipNow();
 }
 
 const B = {
@@ -110,6 +119,8 @@ const B = {
     scheduleClipClear();
   },
   copyPlain: clipWrite,
+  scheduleClipClear,
+  flushClipClear,
   reveal: (key, field) => capCall("reveal", key, field),
   setPurpose: (key, text) => capCall("setPurpose", key, text),
   async importPendingCount() {
