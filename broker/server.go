@@ -41,27 +41,30 @@ type ServerConfig struct {
 	DeviceFile    string
 	FCM           *FCMClient
 	// Version 是构建时注入的 release tag（vYYYY.MM.DD[-n]），/v1/version 报给 CLI 做更新提示。
-	Version       string
+	Version string
 	// VaultFile 是 vault 同步密文的持久化文件；空则只驻留内存。
 	VaultFile string
 	// TrustProxyHeader 可选反代 IP 头（如 X-Forwarded-For / CF-Connecting-IP），用于记录 join 来源 IP。
 	TrustProxyHeader string
+	// JoinLinksFile 是 join-link 哈希表的持久化文件（仅存 SHA-256 哈希，不存明文 join_id）；空则仅内存。
+	JoinLinksFile string
 }
 
 type Server struct {
-	pairingToken  []byte
-	adminToken    []byte
-	decisionKey   []byte
-	store         SecretStore
-	notifier      Notifier
-	audit         AuditSink
-	maxTTL        time.Duration
-	notifyTimeout time.Duration
-	deviceFile    string
-	fcm           *FCMClient
+	pairingToken     []byte
+	adminToken       []byte
+	decisionKey      []byte
+	store            SecretStore
+	notifier         Notifier
+	audit            AuditSink
+	maxTTL           time.Duration
+	notifyTimeout    time.Duration
+	deviceFile       string
+	fcm              *FCMClient
 	maxPending       int
 	version          string
 	trustProxyHeader string
+	joinLinksFile    string
 	join             *joinState
 
 	mu        sync.Mutex
@@ -164,17 +167,17 @@ const (
 )
 
 type PendingView struct {
-	RequestID     string    `json:"request_id"`
-	Item          string    `json:"item"`
-	Mode          string    `json:"mode"`
-	Purpose       string    `json:"purpose"`
-	TTL           int       `json:"ttl"`
-	Target        string    `json:"target,omitempty"`
-	Requester     string    `json:"requester,omitempty"`
-	Delivery      string    `json:"delivery,omitempty"`
+	RequestID string `json:"request_id"`
+	Item      string `json:"item"`
+	Mode      string `json:"mode"`
+	Purpose   string `json:"purpose"`
+	TTL       int    `json:"ttl"`
+	Target    string `json:"target,omitempty"`
+	Requester string `json:"requester,omitempty"`
+	Delivery  string `json:"delivery,omitempty"`
 	// Field 是请求方要的栏（password / note）。空串 = 请求方没指定，批准端自己定。
-	Field        string    `json:"field,omitempty"`
-	Received     time.Time `json:"received_at"`
+	Field         string    `json:"field,omitempty"`
+	Received      time.Time `json:"received_at"`
 	Expires       time.Time `json:"expires_at"`
 	State         string    `json:"state"`
 	SealPublicKey string    `json:"seal_public_key,omitempty"`
@@ -185,7 +188,7 @@ type PendingView struct {
 	Items      []protocol.BundleItem `json:"items,omitempty"`
 	LeaseTTL   int                   `json:"lease_ttl,omitempty"`
 	DeviceID   string                `json:"device_id,omitempty"`
-	DeviceName string `json:"device_name,omitempty"`
+	DeviceName string                `json:"device_name,omitempty"`
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
@@ -209,30 +212,32 @@ func NewServer(config ServerConfig) (*Server, error) {
 		return nil, errors.New("cannot initialize decision signer")
 	}
 	s := &Server{
-		pairingToken:  []byte(config.PairingToken),
-		adminToken:    []byte(config.AdminToken),
-		decisionKey:   decisionKey,
-		store:         config.Store,
-		notifier:      config.Notifier,
-		audit:         config.Audit,
-		maxTTL:        config.MaxTTL,
-		notifyTimeout: config.NotifyTimeout,
-		deviceFile:    strings.TrimSpace(config.DeviceFile),
-		vaultFile:     strings.TrimSpace(config.VaultFile),
+		pairingToken:     []byte(config.PairingToken),
+		adminToken:       []byte(config.AdminToken),
+		decisionKey:      decisionKey,
+		store:            config.Store,
+		notifier:         config.Notifier,
+		audit:            config.Audit,
+		maxTTL:           config.MaxTTL,
+		notifyTimeout:    config.NotifyTimeout,
+		deviceFile:       strings.TrimSpace(config.DeviceFile),
+		vaultFile:        strings.TrimSpace(config.VaultFile),
 		fcm:              config.FCM,
 		version:          config.Version,
 		trustProxyHeader: strings.TrimSpace(config.TrustProxyHeader),
+		joinLinksFile:    strings.TrimSpace(config.JoinLinksFile),
 		join:             newJoinState(),
 		maxPending:       defaultMaxPending,
-		pending:       make(map[string]*pendingRequest),
-		pendingByKey:  make(map[string]*pendingRequest),
-		pairCodes:     make(map[string]pairCode),
-		offers:        make(map[string]pairOffer),
-		devices:       make(map[string]deviceRecord),
-		vaults:        make(map[string]vaultBlob),
+		pending:          make(map[string]*pendingRequest),
+		pendingByKey:     make(map[string]*pendingRequest),
+		pairCodes:        make(map[string]pairCode),
+		offers:           make(map[string]pairOffer),
+		devices:          make(map[string]deviceRecord),
+		vaults:           make(map[string]vaultBlob),
 	}
 	s.loadDevices()
 	s.loadVaults()
+	s.loadJoinLinks()
 	return s, nil
 }
 
@@ -374,7 +379,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	approveSig := s.decisionSignature(id, "approve")
 	// 批量请求禁用通知栏直达批准：必须打开 App 看完完整清单再生物识别。
-	if request.Item == protocol.ReservedBundleItem {
+	if protocol.IsBundleItemName(request.Item) {
 		approveSig = ""
 	}
 	pending := &pendingRequest{
@@ -583,7 +588,7 @@ func (s *Server) claimDecision(id, decision, signature, authorization, payload s
 		expected = pending.deny
 	}
 	sigOK := expected != "" && signature != "" && hmac.Equal([]byte(expected), []byte(signature))
-	if decision == "approve" && pending.request.Item == protocol.ReservedBundleItem {
+	if decision == "approve" && protocol.IsBundleItemName(pending.request.Item) {
 		sigOK = false
 	}
 	// 设备令牌决定只能批自己租户的请求；FCM sig 本来就绑定单个 request_id，

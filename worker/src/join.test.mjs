@@ -1,178 +1,456 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { sealToPublic } from "./box.ts";
+
+async function openSealed(privateKey, aad, wire) {
+  assert.ok(wire.startsWith("v2."));
+  const b64 = wire.slice(3);
+  const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+  const bin = atob(b64.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  const raw = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i);
+  const ephPub = await crypto.subtle.importKey("raw", raw.subarray(0, 32), { name: "X25519" }, false, []);
+  const shared = await crypto.subtle.deriveBits({ name: "X25519", public: ephPub }, privateKey, 256);
+  const hkdf = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveBits"]);
+  const enc = new TextEncoder();
+  const keyBytes = await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode("easy-unlocker/v2/box/"), info: enc.encode(aad) },
+    hkdf,
+    256,
+  );
+  const aesKey = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["decrypt"]);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.subarray(32, 44), additionalData: enc.encode(aad) }, aesKey, raw.subarray(44)));
+}
 import { buildFcmMessage } from "./fcm.ts";
-import { JOIN_MAX_PENDING_PER_LINK, JOIN_REQUEST_TTL_MS, JoinCore } from "./joinCore.ts";
+import {
+  JOIN_GRANT_TTL_MS,
+  JOIN_MAX_PENDING_PER_LINK,
+  JOIN_MAX_PER_IP_PER_HOUR,
+  JOIN_MAX_PER_LINK_PER_HOUR,
+  JOIN_REQUEST_TTL_MS,
+  JOIN_TERMINAL_RETENTION_MS,
+  JoinCore,
+} from "./joinCore.ts";
+import { routeJoinRequest } from "./joinHttp.ts";
 
-class MemoryStorage {
+class AsyncTransactionalStorage {
   map = new Map();
-  async get(key) {
-    return this.map.get(key);
+  txChain = Promise.resolve();
+
+  delay() {
+    return new Promise((r) => setTimeout(r, 2));
   }
-  async put(key, value) {
-    this.map.set(key, structuredClone(value));
+
+  rawOps() {
+    return {
+      get: async (k) => {
+        await this.delay();
+        const v = this.map.get(k);
+        return v === undefined ? undefined : structuredClone(v);
+      },
+      put: async (k, v) => {
+        await this.delay();
+        this.map.set(k, structuredClone(v));
+      },
+      delete: async (k) => {
+        await this.delay();
+        const keys = Array.isArray(k) ? k : [k];
+        for (const item of keys) this.map.delete(item);
+        return true;
+      },
+      list: async (opts) => {
+        await this.delay();
+        const prefix = opts?.prefix ?? "";
+        const out = new Map();
+        for (const [k, v] of this.map.entries()) {
+          if (k.startsWith(prefix)) out.set(k, structuredClone(v));
+        }
+        return out;
+      },
+    };
   }
-  async delete(key) {
-    if (Array.isArray(key)) {
-      for (const k of key) this.map.delete(k);
-    } else {
-      this.map.delete(key);
-    }
+
+  get(k) {
+    return this.rawOps().get(k);
   }
-  async list(opts) {
-    const out = new Map();
-    const prefix = opts?.prefix ?? "";
-    for (const [k, v] of this.map.entries()) {
-      if (k.startsWith(prefix)) out.set(k, structuredClone(v));
-    }
-    return out;
+  put(k, v) {
+    return this.rawOps().put(k, v);
+  }
+  delete(k) {
+    return this.rawOps().delete(k);
+  }
+  list(opts) {
+    return this.rawOps().list(opts);
+  }
+
+  transaction(closure) {
+    const run = this.txChain.then(() => closure(this.rawOps()));
+    this.txChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 }
 
-async function generateX25519B64Url() {
+async function generateX25519Pair() {
   const kp = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
-  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
-  let bin = "";
-  for (const b of raw) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+  const pubB64 = btoa(String.fromCharCode(...rawPub))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+  return { kp, pubB64 };
 }
 
-function makeCore(nowRef) {
-  const storage = new MemoryStorage();
-  const createdDevices = [];
+test("worker JoinCore concurrency & atomicity (B1 repro cases)", async () => {
+  const storage = new AsyncTransactionalStorage();
+  let deviceSeq = 0;
   const core = new JoinCore(storage, {
-    now: () => nowRef.now,
     seal: sealToPublic,
-    createRequesterDevice: async (tenant, name) => {
-      const token = `tok-${createdDevices.length + 1}`;
-      createdDevices.push({ tenant, name, token });
-      return { token, name };
+    prepareRequesterDevice: (tenant, name) => {
+      const token = `dev-tok-${++deviceSeq}`;
+      return { token, name, storageKey: `dev:${token}`, record: { tenant, name, role: "requester" } };
     },
-    approverPushTokens: async () => ["fcm-approver-1"],
+    approverPushTokens: async () => ["push-1"],
   });
-  return { core, storage, createdDevices };
-}
 
-test("worker JoinCore matches Go broker parity cases (approve, pub pin, burn, deny, expire, 429, rotate, fcm kind)", async () => {
-  const clock = { now: 1_700_000_000_000 };
-  const { core, createdDevices } = makeCore(clock);
-  const pub = await generateX25519B64Url();
+  const { kp, pubB64 } = await generateX25519Pair();
+  const { body: { join_id: joinId } } = await core.createOrRotateLink("t1", false);
 
-  // Create link (second call without rotate returns 409)
-  const link1 = await core.createOrRotateLink("tenant-a", false);
-  assert.equal(link1.status, 200);
-  const joinId = link1.body.join_id;
-  const dupLink = await core.createOrRotateLink("tenant-a", false);
-  assert.equal(dupLink.status, 409);
-
-  // Submit join
-  const sub = await core.submitJoin({
+  // 1. Concurrent pollJoin on approved session: strictly 1 gets approved + envelope, rest expired.
+  const sub1 = await core.submitJoin({
     joinId,
-    session: "worker-session-approve-001",
-    pub,
-    name: "vps-example",
-    remoteIp: "203.0.113.10",
+    session: "sess-race-poll-000001",
+    pub: pubB64,
+    name: "n1",
+    remoteIp: "198.51.100.1",
   });
-  assert.equal(sub.status, 200);
-  assert.deepEqual(sub.pushTokens, ["fcm-approver-1"]);
+  assert.equal(sub1.status, 200);
+  const dec1 = await core.decideJoin("t1", sub1.joinRequestId, "approve", pubB64);
+  assert.equal(dec1.status, 200);
+  const pollResults = await Promise.all(
+    Array.from({ length: 10 }, () => core.pollJoin("sess-race-poll-000001")),
+  );
+  const approvedPolls = pollResults.filter((r) => r.status === "approved" && r.envelope);
+  const expiredPolls = pollResults.filter((r) => r.status === "expired" && !r.envelope);
+  assert.equal(approvedPolls.length, 1);
+  assert.equal(expiredPolls.length, 9);
+  const opened = JSON.parse(new TextDecoder().decode(await openSealed(kp.privateKey, "sess-race-poll-000001", approvedPolls[0].envelope)));
+  assert.equal(opened.role, "requester");
 
-  // FCM join payload check
-  const fcm = buildFcmMessage("fcm-approver-1", {
-    kind: "join",
-    joinRequestId: sub.joinRequestId,
-    gateway: "https://broker.example.com/",
-  });
-  assert.equal(fcm.message.data.kind, "join");
-  assert.equal(fcm.message.data.join_request_id, sub.joinRequestId);
-  assert.equal(fcm.message.data.gateway, "https://broker.example.com");
-  assert.equal(fcm.message.data.request_id, undefined);
-
-  // List join requests
-  const list = await core.listJoinRequests("tenant-a");
-  assert.equal(list.length, 1);
-  assert.equal(list[0].remote_ip, "203.0.113.10");
-
-  // Wrong pub rejected
-  const badApprove = await core.decideJoin("tenant-a", list[0].id, "approve", "wrong-pub");
-  assert.equal(badApprove.status, 400);
-  assert.equal(createdDevices.length, 0);
-
-  // Matching pub approved -> read-once grant
-  const okApprove = await core.decideJoin("tenant-a", list[0].id, "approve", pub);
-  assert.equal(okApprove.status, 200);
-  assert.equal(createdDevices.length, 1);
-
-  const poll1 = await core.pollJoin("worker-session-approve-001");
-  assert.equal(poll1.status, "approved");
-  assert.ok(poll1.envelope && poll1.envelope.startsWith("v2."));
-
-  const poll2 = await core.pollJoin("worker-session-approve-001");
-  assert.equal(poll2.status, "expired");
-  assert.equal(poll2.envelope, undefined);
-
-  // Deny path
-  const subDeny = await core.submitJoin({
+  // 2. Concurrent decideJoin on same request: strictly 1 returns 200, rest 409, strictly 1 device stored.
+  const sub2 = await core.submitJoin({
     joinId,
-    session: "worker-session-deny-000002",
-    pub,
-    name: "node-deny",
-    remoteIp: "203.0.113.11",
+    session: "sess-race-dec-000002",
+    pub: pubB64,
+    name: "n2",
+    remoteIp: "198.51.100.2",
   });
-  assert.equal(subDeny.status, 200);
-  const denyRes = await core.decideJoin("tenant-a", subDeny.joinRequestId, "deny", "");
-  assert.equal(denyRes.status, 200);
-  assert.equal((await core.pollJoin("worker-session-deny-000002")).status, "denied");
+  const devsBefore = (await storage.list({ prefix: "dev:" })).size;
+  const decResults = await Promise.all(
+    Array.from({ length: 8 }, () => core.decideJoin("t1", sub2.joinRequestId, "approve", pubB64)),
+  );
+  const devsAfter = (await storage.list({ prefix: "dev:" })).size;
+  assert.equal(decResults.filter((r) => r.status === 200).length, 1);
+  assert.equal(decResults.filter((r) => r.status === 409).length, 7);
+  assert.equal(devsAfter - devsBefore, 1);
 
-  // Expire path
-  const subExp = await core.submitJoin({
+  // 3. Low-order all-zero X25519 pubkey rejected at submitJoin (400), AND sealing failure leaves 0 orphan devices.
+  const zeroPub = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  const subZero = await core.submitJoin({
     joinId,
-    session: "worker-session-exp-0000003",
-    pub,
-    name: "node-exp",
-    remoteIp: "203.0.113.12",
+    session: "sess-zero-pub-000003",
+    pub: zeroPub,
+    name: "n3",
+    remoteIp: "198.51.100.3",
   });
-  assert.equal(subExp.status, 200);
-  clock.now += JOIN_REQUEST_TTL_MS + 1000;
-  assert.equal((await core.pollJoin("worker-session-exp-0000003")).status, "expired");
+  assert.equal(subZero.status, 400);
 
-  // Rate limit: 3 active pending ok, 4th returns 429 and pushTokens=[]
-  for (let i = 0; i < JOIN_MAX_PENDING_PER_LINK; i++) {
-    const r = await core.submitJoin({
-      joinId,
-      session: `worker-session-rl-000000${i}`,
-      pub,
-      name: "rl",
-      remoteIp: `198.51.100.${i + 1}`,
+  const failingSealCore = new JoinCore(storage, {
+    seal: async () => {
+      throw new Error("simulated seal failure");
+    },
+    prepareRequesterDevice: (tenant, name) => {
+      const token = `orphan-tok-${++deviceSeq}`;
+      return { token, name, storageKey: `dev:${token}`, record: { tenant, name, role: "requester" } };
+    },
+    approverPushTokens: async () => ["push-1"],
+  });
+  const subSealFail = await failingSealCore.submitJoin({
+    joinId,
+    session: "sess-seal-fail-00004",
+    pub: pubB64,
+    name: "n4",
+    remoteIp: "198.51.100.4",
+  });
+  assert.equal(subSealFail.status, 200);
+  const devsBeforeFail = (await storage.list({ prefix: "dev:" })).size;
+  const failDec = await failingSealCore.decideJoin("t1", subSealFail.joinRequestId, "approve", pubB64);
+  assert.equal(failDec.status, 400);
+  assert.equal((await storage.list({ prefix: "dev:" })).size, devsBeforeFail);
+
+  // 4. Concurrent submitJoin: 8 parallel requests against max 3 pending per link -> strictly 3 pass, 5 get 429.
+  const { body: { join_id: joinId2 } } = await core.createOrRotateLink("t2", false);
+  const subRace = await Promise.all(
+    Array.from({ length: 8 }, (_, i) =>
+      core.submitJoin({
+        joinId: joinId2,
+        session: `sess-rl-concurrent-0${i}`,
+        pub: pubB64,
+        name: "n",
+        remoteIp: `203.0.113.${i + 1}`,
+      }),
+    ),
+  );
+  assert.equal(subRace.filter((r) => r.status === 200).length, JOIN_MAX_PENDING_PER_LINK);
+  assert.equal(subRace.filter((r) => r.status === 429).length, 5);
+});
+
+test("worker JoinCore security: I1 probing, I2 grant expiry, I3 rotate/delete, B2 no empty keys & prune, cross-tenant, FCM", async () => {
+  let now = 1_700_000_000_000;
+  const storage = new AsyncTransactionalStorage();
+  let seq = 0;
+  const core = new JoinCore(storage, {
+    now: () => now,
+    seal: sealToPublic,
+    prepareRequesterDevice: (tenant, name) => {
+      const token = `tok-${++seq}`;
+      return { token, name, storageKey: `dev:${token}`, record: { tenant, name, role: "requester" } };
+    },
+    approverPushTokens: async () => ["push-a"],
+  });
+  const { pubB64 } = await generateX25519Pair();
+  const { body: { join_id: joinIdA } } = await core.createOrRotateLink("tenant-a", false);
+
+  // I1: invalid join_id probes consume per-IP 10/hr quota and hit 429 on 11th request.
+  for (let i = 0; i < JOIN_MAX_PER_IP_PER_HOUR; i++) {
+    const res = await core.submitJoin({
+      joinId: "INVALIDJOIN000000000000000",
+      session: `sess-probe-ip-${String(i).padStart(6, "0")}`,
+      pub: pubB64,
+      name: "probe",
+      remoteIp: "198.51.100.99",
     });
-    assert.equal(r.status, 200);
+    assert.equal(res.status, 403);
   }
-  const r4 = await core.submitJoin({
-    joinId,
-    session: "worker-session-rl-0000099",
-    pub,
-    name: "rl",
+  const blockedProbe = await core.submitJoin({
+    joinId: joinIdA,
+    session: "sess-probe-ip-blocked1",
+    pub: pubB64,
+    name: "probe",
     remoteIp: "198.51.100.99",
   });
-  assert.equal(r4.status, 429);
-  assert.deepEqual(r4.pushTokens, []);
+  assert.equal(blockedProbe.status, 429);
 
-  // Rotate invalidates old link
+  // Cross-tenant isolation + I2 approved grant expires after 5m.
+  const subGrant = await core.submitJoin({
+    joinId: joinIdA,
+    session: "sess-grant-expire-001",
+    pub: pubB64,
+    name: "host-a",
+    remoteIp: "198.51.100.1",
+  });
+  assert.equal(subGrant.status, 200);
+  assert.equal((await core.listJoinRequests("tenant-b")).length, 0);
+  assert.equal((await core.decideJoin("tenant-b", subGrant.joinRequestId, "approve", pubB64)).status, 404);
+  assert.equal((await core.decideJoin("tenant-a", subGrant.joinRequestId, "approve", pubB64)).status, 200);
+  now += JOIN_GRANT_TTL_MS + 1000;
+  const expiredGrantPoll = await core.pollJoin("sess-grant-expire-001");
+  assert.equal(expiredGrantPoll.status, "expired");
+  assert.equal(expiredGrantPoll.envelope, undefined);
+
+  // I3: rotate invalidates old pending requests.
+  const subRot = await core.submitJoin({
+    joinId: joinIdA,
+    session: "sess-rotate-pend-0001",
+    pub: pubB64,
+    name: "host-r",
+    remoteIp: "198.51.100.2",
+  });
+  assert.equal(subRot.status, 200);
   const rotated = await core.createOrRotateLink("tenant-a", true);
   assert.equal(rotated.status, 200);
-  const oldAttempt = await core.submitJoin({
-    joinId,
-    session: "worker-session-old-link-01",
-    pub,
-    name: "old",
-    remoteIp: "198.51.100.200",
+  assert.equal((await core.listJoinRequests("tenant-a")).length, 0);
+  assert.equal((await core.decideJoin("tenant-a", subRot.joinRequestId, "approve", pubB64)).status, 404);
+  assert.equal((await core.pollJoin("sess-rotate-pend-0001")).status, "expired");
+
+  // Per-link 10/hr limit + B2 no empty jrate_ip keys written on 429.
+  const link2 = rotated.body.join_id;
+  for (let i = 0; i < JOIN_MAX_PER_LINK_PER_HOUR; i++) {
+    const s = await core.submitJoin({
+      joinId: link2,
+      session: `sess-link-hr-${String(i).padStart(7, "0")}`,
+      pub: pubB64,
+      name: "h",
+      remoteIp: `203.0.113.${i + 1}`,
+    });
+    assert.equal(s.status, 200);
+    await core.decideJoin("tenant-a", s.joinRequestId, "deny", "");
+  }
+  const ipKeysBefore429 = (await storage.list({ prefix: "jrate_ip:" })).size;
+  for (let i = 0; i < 5; i++) {
+    const r = await core.submitJoin({
+      joinId: link2,
+      session: `sess-link-429-${String(i).padStart(6, "0")}`,
+      pub: pubB64,
+      name: "h",
+      remoteIp: `203.0.113.${i + 100}`,
+    });
+    assert.equal(r.status, 429);
+  }
+  assert.equal((await storage.list({ prefix: "jrate_ip:" })).size, ipKeysBefore429);
+
+  // Delete link invalidates pending and pruneExpired removes stale keys.
+  const { body: { join_id: link3 } } = await core.createOrRotateLink("tenant-c", false);
+  const subDel = await core.submitJoin({
+    joinId: link3,
+    session: "sess-delete-link-0001",
+    pub: pubB64,
+    name: "del",
+    remoteIp: "198.51.100.7",
   });
-  assert.equal(oldAttempt.status, 403);
-  const newAttempt = await core.submitJoin({
-    joinId: rotated.body.join_id,
-    session: "worker-session-new-link-01",
-    pub,
-    name: "new",
-    remoteIp: "198.51.100.201",
+  assert.equal(subDel.status, 200);
+  assert.equal((await core.deleteLink("tenant-c")).removed, 1);
+  assert.equal((await core.listJoinRequests("tenant-c")).length, 0);
+
+  now += JOIN_REQUEST_TTL_MS + JOIN_TERMINAL_RETENTION_MS + 60 * 60 * 1000;
+  await core.pruneExpired(now);
+  assert.equal((await storage.list({ prefix: "jreq:" })).size, 0);
+  assert.equal((await storage.list({ prefix: "jses:" })).size, 0);
+  assert.equal((await storage.list({ prefix: "jrate_ip:" })).size, 0);
+  assert.equal((await storage.list({ prefix: "jrate_link:" })).size, 0);
+
+  // FCM kind=join payload verification.
+  const fcm = buildFcmMessage("fcm-tok", { kind: "join", joinRequestId: "join-req-99", gateway: "https://broker.example.com" });
+  assert.equal(fcm.message.data.kind, "join");
+  assert.equal(fcm.message.data.join_request_id, "join-req-99");
+  assert.equal(fcm.message.data.gateway, "https://broker.example.com");
+  assert.equal("approve_sig" in fcm.message.data, false);
+});
+
+test("worker HTTP routing enforces auth, CF-Connecting-IP only, empty poll 404, strict rotate type", async () => {
+  const storage = new AsyncTransactionalStorage();
+  let seq = 0;
+  const core = new JoinCore(storage, {
+    seal: sealToPublic,
+    prepareRequesterDevice: (tenant, name) => {
+      const token = `http-tok-${++seq}`;
+      return { token, name, storageKey: `dev:${token}`, record: { tenant, name, role: "requester" } };
+    },
+    approverPushTokens: async () => [],
   });
-  assert.equal(newAttempt.status, 200);
+  const audits = [];
+  const dispatch = async (req) => {
+    const path = new URL(req.url).pathname;
+    const resp = await routeJoinRequest(req, path, {
+      requireApproverTenant: async (r) => {
+        const auth = r.headers.get("authorization") ?? "";
+        return auth === "Bearer approver-tok" ? "t-http" : null;
+      },
+      callDo: async (doPath, body) => {
+        if (doPath === "/join-link-create") return await core.createOrRotateLink(body.tenant, Boolean(body.rotate));
+        if (doPath === "/join-link-delete") return await core.deleteLink(body.tenant);
+        if (doPath === "/join-submit") return await core.submitJoin(body);
+        if (doPath === "/join-poll") return await core.pollJoin(body.session);
+        if (doPath === "/join-list") return await core.listJoinRequests(body.tenant);
+        if (doPath === "/join-decide") return await core.decideJoin(body.tenant, body.id, body.decision, body.pub);
+        throw new Error(`unexpected doPath ${doPath}`);
+      },
+      sendJoinPush: async () => {},
+      audit: (event, fields) => audits.push({ event, ...fields }),
+    });
+    assert.notEqual(resp, null);
+    return resp;
+  };
+
+  // Requester / unauthenticated cannot create join-link.
+  const rUnauth = await dispatch(
+    new Request("https://broker.example.com/v1/device/join-link", {
+      method: "POST",
+      headers: { Authorization: "Bearer requester-tok" },
+    }),
+  );
+  assert.equal(rUnauth.status, 401);
+
+  // Non-boolean rotate rejected with 400 (I5).
+  const rBadRotate = await dispatch(
+    new Request("https://broker.example.com/v1/device/join-link", {
+      method: "POST",
+      headers: { Authorization: "Bearer approver-tok", "Content-Type": "application/json" },
+      body: JSON.stringify({ rotate: "true" }),
+    }),
+  );
+  assert.equal(rBadRotate.status, 400);
+
+  // Empty body succeeds.
+  const rLink = await dispatch(
+    new Request("https://broker.example.com/v1/device/join-link", {
+      method: "POST",
+      headers: { Authorization: "Bearer approver-tok" },
+    }),
+  );
+  assert.equal(rLink.status, 200);
+  const { join_id: joinId } = await rLink.json();
+
+  // Empty poll path returns 404 (I5).
+  const rEmptyPoll = await dispatch(new Request("https://broker.example.com/v1/pair/join/"));
+  assert.equal(rEmptyPoll.status, 404);
+
+  // Role injection returns 400; CF-Connecting-IP used while spoofed X-Forwarded-For ignored (B2).
+  const { pubB64 } = await generateX25519Pair();
+  const rRole = await dispatch(
+    new Request("https://broker.example.com/v1/pair/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ join_id: joinId, session: "sess-http-role-000001", pub: pubB64, name: "x", role: "approver" }),
+    }),
+  );
+  assert.equal(rRole.status, 400);
+
+  const rSub = await dispatch(
+    new Request("https://broker.example.com/v1/pair/join", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Forwarded-For": "10.9.9.9",
+        "CF-Connecting-IP": "198.51.100.42",
+      },
+      body: JSON.stringify({ join_id: joinId, session: "sess-http-valid-00001", pub: pubB64, name: "vps" }),
+    }),
+  );
+  assert.equal(rSub.status, 200);
+
+  const rList = await dispatch(
+    new Request("https://broker.example.com/v1/device/join-requests", {
+      headers: { Authorization: "Bearer approver-tok" },
+    }),
+  );
+  const list = await rList.json();
+  assert.equal(list.length, 1);
+  assert.equal(list[0].remote_ip, "198.51.100.42");
+
+  // Without CF-Connecting-IP, X-Forwarded-For is NOT trusted (falls back to "unknown").
+  const rNoCf = await dispatch(
+    new Request("https://broker.example.com/v1/pair/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "10.8.8.8" },
+      body: JSON.stringify({ join_id: joinId, session: "sess-http-nocf-000002", pub: pubB64, name: "vps2" }),
+    }),
+  );
+  assert.equal(rNoCf.status, 200);
+  const rList2 = await dispatch(
+    new Request("https://broker.example.com/v1/device/join-requests", {
+      headers: { Authorization: "Bearer approver-tok" },
+    }),
+  );
+  const list2 = await rList2.json();
+  assert.equal(list2.find((x) => x.session === "sess-http-nocf-000002").remote_ip, "unknown");
+
+  // Audit events recorded without leaking secrets.
+  const auditJson = JSON.stringify(audits);
+  assert.ok(auditJson.includes("join_link_created"));
+  assert.ok(auditJson.includes("join_request_created"));
+  assert.equal(auditJson.includes(joinId), false);
+  assert.equal(auditJson.includes(pubB64), false);
 });

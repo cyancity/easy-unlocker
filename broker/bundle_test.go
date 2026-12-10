@@ -205,6 +205,10 @@ func TestBrokerRejectsInvalidBundleAndLeaseRequests(t *testing.T) {
 
 	badPayloads := []string{
 		`{"item":"#bundle","mode":"write","purpose":"x","ttl":10,"delivery":"ephemeral","seal_public_key":"abc"}`,
+		`{"item":" #bundle ","mode":"write","purpose":"x","ttl":10}`,
+		`{"item":" #bundle ","mode":"write","purpose":"x","ttl":10,"delivery":"ephemeral","seal_public_key":"abc","items":[{"env":"A","item":"a"}]}`,
+		`{"item":"#BUNDLE","mode":"write","purpose":"x","ttl":10,"delivery":"ephemeral","seal_public_key":"abc","items":[{"env":"A","item":"a"}]}`,
+		`{"item":" #items ","mode":"write","purpose":"x","ttl":10}`,
 		`{"item":"normal","mode":"write","purpose":"x","ttl":10,"items":[{"env":"A","item":"a"}]}`,
 		`{"item":"normal","mode":"write","purpose":"x","ttl":10,"lease_ttl":28801}`,
 		`{"item":"#bundle","mode":"write","purpose":"x","ttl":10,"delivery":"file","seal_public_key":"abc","items":[{"env":"A","item":"a"}]}`,

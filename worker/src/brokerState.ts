@@ -81,9 +81,9 @@ function roleOf(device: DeviceRecord): "approver" | "requester" {
 
 const DEFAULT_TENANT = "default";
 
-/** 老记录没有 tenant 字段：归入 default 租户，零迁移（对齐 Go 的 deviceRecord.tenant()）。 */
+/** 老记录没有 tenant 字段（或空串）：归入 default 租户，零迁移（对齐 Go 的 deviceRecord.tenant()）。 */
 function tenantOf(device: DeviceRecord): string {
-  return device.tenant ?? DEFAULT_TENANT;
+  return device.tenant || DEFAULT_TENANT;
 }
 
 /** 一次性配对码：换一次设备令牌就作废；tenant 绑生成它的 approver 所在租户；
@@ -278,7 +278,6 @@ export class BrokerState extends DurableObject<Env> {
         }
       }
     }
-    if (next !== null) await this.ctx.storage.setAlarm(next);
     // 顺手清掉过期的配对码与扫码 offer（设备过期在 isDevice 里就地清理）
     const codes = await this.ctx.storage.list<PairCodeRecord>({ prefix: CODE_PREFIX });
     const stale = [...codes.entries()].filter(([, code]) => code.expiresAt <= now).map(([key]) => key);
@@ -286,6 +285,11 @@ export class BrokerState extends DurableObject<Env> {
     const offers = await this.ctx.storage.list<PairOfferRecord>({ prefix: OFFER_PREFIX });
     const staleOffers = [...offers.entries()].filter(([, offer]) => offer.expiresAt <= now).map(([key]) => key);
     if (staleOffers.length > 0) await this.ctx.storage.delete(staleOffers);
+    const joinNext = await this.joinCore().pruneExpired(now);
+    if (joinNext !== null && (next === null || joinNext < next)) {
+      next = joinNext;
+    }
+    if (next !== null) await this.ctx.storage.setAlarm(next);
   }
 
   /** 断线标记：连接断了不取消，记 detachedAt 进宽限期，等带同 key 的重连来清。 */
@@ -742,12 +746,11 @@ export class BrokerState extends DurableObject<Env> {
   private joinCore(): JoinCore {
     return new JoinCore(this.ctx.storage, {
       seal: sealToPublic,
-      createRequesterDevice: async (tenant, name) => {
+      prepareRequesterDevice: (tenant, name) => {
         const token = randomToken();
         const device = this.newDevice(name, "requester");
         device.tenant = tenant;
-        await this.ctx.storage.put(DEV_PREFIX + token, device);
-        return { token, name: device.name };
+        return { token, name: device.name, storageKey: DEV_PREFIX + token, record: device };
       },
       approverPushTokens: async (tenant) => {
         const devices = await this.ctx.storage.list<DeviceRecord>({ prefix: DEV_PREFIX });
@@ -755,6 +758,12 @@ export class BrokerState extends DurableObject<Env> {
           .filter((device) => roleOf(device) === "approver" && tenantOf(device) === tenant)
           .map((device) => (device.pushToken ?? "").trim())
           .filter((token) => token !== "");
+      },
+      scheduleAlarm: async (deadline) => {
+        const current = await this.ctx.storage.getAlarm();
+        if (current === null || deadline < current) {
+          await this.ctx.storage.setAlarm(deadline);
+        }
       },
     });
   }
