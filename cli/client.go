@@ -27,8 +27,27 @@ type Settings struct {
 	BrokerURL    string
 	PairingToken string
 	Requester    string
+	// LeaseTTL 默认租约时长（秒）；0 表示仅这次（产品默认）。
+	LeaseTTL int
 	// NoProxy 为 true 时绕过环境代理直连 broker（--no-proxy 或 EASYGET_NO_PROXY）。
 	NoProxy bool
+}
+
+// ParseLeaseDuration 解析租约时长字符串（如 "15m"、"2h"、"8h"、"0"），上限 8 小时。
+func ParseLeaseDuration(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "0" || trimmed == "0s" || strings.EqualFold(trimmed, "once") {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil || d < 0 || d%time.Second != 0 {
+		return 0, errors.New("租约时长格式无效（示例：15m、2h、8h，或 0 表示仅这次）")
+	}
+	sec := int(d / time.Second)
+	if sec > protocol.MaxLeaseTTLSeconds {
+		return 0, errors.New("租约时长不能超过 8h（28800 秒）")
+	}
+	return sec, nil
 }
 
 func LoadSettings(configPath string) (Settings, error) {
@@ -96,6 +115,12 @@ func loadConfigFile(path string, settings *Settings) error {
 			settings.PairingToken = value
 		case "requester":
 			settings.Requester = value
+		case "lease":
+			sec, err := ParseLeaseDuration(value)
+			if err != nil {
+				return err
+			}
+			settings.LeaseTTL = sec
 		}
 	}
 	return nil
