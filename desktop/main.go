@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/logger"
@@ -38,11 +39,14 @@ func main() {
 
 	app := NewApp()
 	err := wails.Run(&options.App{
-		Title:     "easy-unlocker",
-		Width:     1120,
-		Height:    760,
-		MinWidth:  820,
-		MinHeight: 600,
+		Title:     "Easy Unlocker",
+		Width:     1280,
+		Height:    820,
+		MinWidth:  960,
+		MinHeight: 640,
+		// Windows 上去掉系统标题栏，由前端 chrome.js 自绘（拖动、双击最大化、最小化/最大化/关闭）。
+		// 保留系统窗框装饰：阴影、圆角、边缘缩放和拖到屏幕边贴靠都还在。其他平台照旧用系统标题栏。
+		Frameless: goruntime.GOOS == "windows",
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},

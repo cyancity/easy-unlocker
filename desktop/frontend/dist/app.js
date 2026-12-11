@@ -269,6 +269,7 @@ window.addEventListener("resize", () => {
 });
 
 async function boot() {
+  initChrome();
   bindNav(); bindLibrary(); bindImport(); bindRestore(); bindLayer(); bindLock(); bindRequest(); bindDevices(); bindRuntimeEvents();
   if (!A) { showSetup(); return; }
   try {

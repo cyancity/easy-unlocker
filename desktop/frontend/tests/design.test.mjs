@@ -284,6 +284,6 @@ test("建议项：按住显示时按钮是主色浅底，悬停也不变灰；�
   });
   assert.equal(bg.got, bg.want);
   await page.mouse.up();
-  assert.match(await page.locator("#lib-detail").innerText(), /client\.ts 第 1284 行/);
+  assert.match(await page.locator("#lib-detail").innerText(), /client\.ts:1284/);
   await context.close();
 });

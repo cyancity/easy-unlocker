@@ -19,6 +19,11 @@
   window.runtime = {
     EventsOn(name, fn) { (listeners[name] = listeners[name] || []).push(fn); return () => {}; },
     ClipboardSetText(text) { log.push(["clipboard-set", text === "" ? "(空)" : "(非空)"]); return Promise.resolve(true); },
+    Environment() { return Promise.resolve({ buildType: "production", platform: cfg.platform || "windows", arch: "amd64" }); },
+    WindowIsMaximised() { return Promise.resolve(!!window.__mockMax); },
+    WindowToggleMaximise() { window.__mockMax = !window.__mockMax; log.push(["win", "toggle-max"]); },
+    WindowMinimise() { log.push(["win", "min"]); },
+    WindowHide() { log.push(["win", "hide"]); },
   };
 
   const U = (project, path, line, machine) => ({ project, path, line, machine });
@@ -91,6 +96,7 @@
 
   const legacy = {
     ConsumeStartupNotice: () => Promise.resolve(""),
+    CloseWindow: () => { log.push(["win", "close"]); return Promise.resolve(); },
     Version: () => Promise.resolve("v2.0.0-demo"),
     Status: () => Promise.resolve({
       paired, broker_url: paired ? "https://broker.example.com" : "", device_name: "主力机", role: "approver",

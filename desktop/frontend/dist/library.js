@@ -51,6 +51,8 @@ function itemRow(it, noSel) {
     <span class="txt"><div class="t1">${esc(it.name)}</div>${rowSub(it)}</span><span class="side">${rowChips(it)}</span></button>`;
 }
 
+// 凭据库的工具条是内容卡的顶行：左边搜索框和列表栏同宽，右边「导入」靠右。
+// 桌面上不再写大标题（侧栏已经写着凭据库和条数），窄窗口仍显示标题和返回。
 function libToolbar(mode) {
   const narrowHome = isNarrow() && lib.mScreen === "home";
   const title = lib.cat === "all" || narrowHome ? "凭据库" : catOf(lib.cat).name;
@@ -60,8 +62,9 @@ function libToolbar(mode) {
     : `共 ${fmtNum(state.items.length)} 条${pend ? `，${fmtNum(pend)} 条在等你批准` : ""}`;
   const back = isNarrow() && lib.mScreen === "list" ? `<button type="button" class="icon-btn" data-act="mhome" aria-label="回到分类">${ic("left")}</button>` : "";
   const search = mode === "list" ? `<label class="search"><span class="sr">搜索凭据</span>${ic("search")}<input id="lib-q" type="search" placeholder="搜名字、变量名或用途" value="${esc(lib.q)}" autocomplete="off"></label>` : "";
-  const primary = mode === "list" && B.has("importScan") ? `<button type="button" class="btn btn-primary" data-act="goimport">${ic("scan")}智能导入 .env</button>` : "";
-  return `<header class="toolbar glass">${back}<div class="titles"><h1>${title}</h1><div class="sub">${sub}</div></div>${search}<div class="tb-actions">${primary}</div></header>`;
+  const canEdit = mode === "list" || mode === "empty";
+  const imp = canEdit && B.has("importScan") ? `<button type="button" class="btn btn-sm btn-ghost" data-act="goimport" title="从这台电脑的 .env 收集">${ic("import")}<span class="lbl">导入</span></button>` : "";
+  return `<header class="toolbar lib-top"><div class="lt-left">${back}<div class="titles"><h1>${title}</h1><div class="sub">${sub}</div></div>${search}</div><div class="tb-actions">${imp}</div></header>`;
 }
 
 function libMode() {
@@ -94,12 +97,13 @@ function listHtml(mode) {
       `<button type="button" class="btn btn-ghost" data-act="retry">${ic("refresh")}重新读取</button>`);
   }
   if (mode === "empty") {
-    const imp = B.has("importScan") ? `<button type="button" class="btn btn-primary" data-act="goimport">${ic("scan")}智能导入 .env</button>` : "";
+    const imp = B.has("importScan") ? `<button type="button" class="btn btn-primary" data-act="goimport">${ic("scan")}从 .env 导入</button>` : "";
     return emptyBlock("vault", "库里还没有凭据", imp ? "从这台电脑的 .env 收进来最快，扫描时只读变量名。" : "在手机上添加，或者从旧设备把库恢复过来。",
       `${imp}<button type="button" class="btn ${imp ? "btn-ghost" : "btn-primary"}" data-act="gorestore">从旧设备恢复</button>`);
   }
   const list = visibleItems();
-  let h = `<div class="list-head"><span class="t">${title} <span class="muted">共 ${fmtNum(list.length)} 条</span></span></div>`;
+  const hint = lib.cat === "all" ? "" : ` · ${GROUPS.find((g) => g.g === catOf(lib.cat).g).name}`;
+  let h = `<div class="list-head"><span class="t">${title} <span class="muted">${fmtNum(list.length)} 条${hint}</span></span></div>`;
   if (!brokerOnline) {
     const at = state.status?.synced_at ? fmtWhen(state.status.synced_at) : "";
     h += `<div class="notice warn" role="status">${ic("alert")}<div class="grow"><b>没连上同步网关。</b>现在显示的是本机副本${at ? "（" + esc(at) + " 同步）" : ""}，可以照常复制；新改动连上后再同步。</div><button type="button" class="btn btn-sm btn-ghost" data-act="sync">${ic("refresh")}重新连接</button></div>`;
