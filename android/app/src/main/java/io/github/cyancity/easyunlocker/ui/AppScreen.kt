@@ -39,7 +39,6 @@ private sealed class Sheet {
     /** 批准页就地新建条目：requestId 与可选 rowIndex 绑定回写目标。 */
     data class PendingAdd(val requestId: String, val prefill: String, val forCA: Boolean, val rowIndex: Int = -1) : Sheet()
     data object AutoClose : Sheet()
-    data object AutoLock : Sheet()
     data object Password : Sheet()
     data object Export : Sheet()
     data class Menu(val id: String) : Sheet()
@@ -161,7 +160,7 @@ fun AppScreen(
     // 已换成 v2 的页面自己处理状态栏和手势条（玻璃顶栏铺到状态栏后面），不走下面那个留边的 Column。
     val vaultShown = state.screen == Screen.Vault
     val fullBleed = vaultShown || state.screen == Screen.Item || state.screen == Screen.Edit ||
-        state.screen == Screen.Pending || state.screen == Screen.Approved
+        state.screen == Screen.Pending || state.screen == Screen.Approved || state.screen == Screen.Settings
     val showBiometricBanner = VaultAuthFlow.shouldShowBiometricSealBanner(
         isUnlocked = state.screen != Screen.Setup && state.screen != Screen.Unlock,
         isOnboarding = state.screen == Screen.SetupSecurity,
@@ -264,6 +263,28 @@ fun AppScreen(
                 onOpenGateway = onSwitchToPending,
             )
         }
+        if (state.screen == Screen.Settings) {
+            SettingsScreen(
+                state = state,
+                showBiometricBanner = showBiometricBanner,
+                onEnableBiometricSeal = onEnableBiometricSeal,
+                onOpenLegacyRecovery = onOpenLegacyRecovery,
+                onAddGateway = { onGo(Screen.Pair) },
+                onGateways = { onGo(Screen.Pairings) },
+                onDevices = onOpenDevices,
+                onLeases = onOpenLeases,
+                onDiskWrites = onOpenDiskWrites,
+                onHistory = { onGo(Screen.History) },
+                onExport = { sheet = Sheet.Export },
+                onImport = onImport,
+                onImportVault = onImportVault,
+                onHaptics = onHaptics,
+                onSound = onSound,
+                onAutoClose = { sheet = Sheet.AutoClose },
+                onAutoLock = onAutoLock,
+                onPassword = { sheet = Sheet.Password },
+            )
+        }
         if (state.screen == Screen.Approved) {
             ApprovedScreen(state.lastApprovedItem, state.lastApprovedRequester, state.autoCloseSeconds) { onGo(Screen.Vault) }
         }
@@ -362,23 +383,7 @@ fun AppScreen(
                     onOpenLeases = onOpenLeases,
                     onOpenList = onOpenDiskWrites,
                 )
-                Screen.Settings -> SettingsPane(
-                    state = state,
-                    onGateways = { onGo(Screen.Pairings) },
-                    onDevices = onOpenDevices,
-                    onLeases = onOpenLeases,
-                    onDiskWrites = onOpenDiskWrites,
-                    onHistory = { onGo(Screen.History) },
-                    onExport = { sheet = Sheet.Export },
-                    onImport = onImport,
-                    onImportVault = onImportVault,
-                    onHaptics = onHaptics,
-                    onSound = onSound,
-                    onAutoClose = { sheet = Sheet.AutoClose },
-                    onAutoLock = { sheet = Sheet.AutoLock },
-                    onEnableBiometricSeal = onEnableBiometricSeal,
-                    onPassword = { sheet = Sheet.Password },
-                )
+                Screen.Settings -> {}
                 Screen.Import -> ImportPane(
                     state = state,
                     onToggle = onToggleImport,
@@ -489,10 +494,6 @@ fun AppScreen(
                         }
                         Sheet.AutoClose -> AutoCloseSheet(state.autoCloseSeconds) { sec ->
                             onAutoClose(sec)
-                            sheet = Sheet.None
-                        }
-                        Sheet.AutoLock -> AutoLockSheet(state.autoLock) { choice ->
-                            onAutoLock(choice)
                             sheet = Sheet.None
                         }
                         Sheet.Export -> ExportSheet(

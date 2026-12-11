@@ -18,6 +18,9 @@ enum class AutoLockTimeout(val key: String, val millis: Long?, val label: String
         else -> "切到后台 ${label}后上锁"
     }
 
+    /** 比 [other] 更宽松（在后台留得更久），永不最松。改宽松之前要先验一次指纹。 */
+    fun isLooserThan(other: AutoLockTimeout): Boolean = (millis ?: Long.MAX_VALUE) > (other.millis ?: Long.MAX_VALUE)
+
     companion object {
         val DEFAULT = FIVE_MINUTES
 

@@ -360,7 +360,18 @@ class MainActivity : FragmentActivity() {
                         if (next) chime()
                     },
                     onAutoClose = vm::setAutoCloseSeconds,
-                    onAutoLock = vm::setAutoLock,
+                    onAutoLock = { choice ->
+                        if (choice.isLooserThan(vm.state.value.autoLock)) {
+                            confirmBiometric(
+                                title = "放宽自动上锁",
+                                subtitle = "改成「${choice.label}」前先验一次指纹",
+                                requireBiometric = true,
+                                strongMissing = "放宽自动上锁要先验一次指纹，请先在系统设置里录入指纹",
+                            ) { via -> vm.setAutoLock(choice, via) }
+                        } else {
+                            vm.setAutoLock(choice)
+                        }
+                    },
                     onLock = vm::lockNow,
                     onSetPassword = { pw -> vm.setPassword(pw) },
                     onClearPassword = { vm.clearPassword() },
