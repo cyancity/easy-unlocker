@@ -14,7 +14,8 @@
 - [x] pending 转发 `put_payload` + request_key（仅 put 暴露），put 禁 approve sig 直批，密封 receipt 回传，`lease_grants` 资格扩展到 mode=put。
 - [x] pair offer 与 join request 的 E2E grant 在租户已有 intake key 时携带 `intake_pub`，作为首轮 pin 输入（不是抗主动恶意 Broker 的独立信任根）。
 - [x] Go broker 与 worker 单测/parity fixture；worker typecheck。
-- [ ] 待办：rebase 到 57dca03 后最终测试、提交、开 PR 并盯 CI。
+- [x] 已 rebase 到含 57dca03 的当前 main。
+- [ ] 待办：最终测试、开 PR 并盯 CI。
 
 ## 下一步（接手指南）
 先跑 `git status` 确认分支；Go 测试用 docker 镜像 `eu-go-test:local`，重命令套 `/home/ubuntu/handoff-files/heavy.sh`；worker 测试在 `worker/` 下 `npm test` 与 `npm run typecheck`（本机 npm remote tarball 被禁时可临时 symlink 其它 worktree 的相同 lockfile node_modules，勿提交）。

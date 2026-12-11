@@ -177,6 +177,53 @@ func TestPutRequestSizeLimits(t *testing.T) {
 	}
 }
 
+func TestPairOfferGrantCarriesRegisteredIntakeKey(t *testing.T) {
+	srv, ts, _, _ := newLeaseTestServer(t, "")
+	approver := pairTenantApprover(t, ts.URL, "phone-pair-offer", "tenant-pair-offer")
+	pub := "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
+	srv.mu.Lock()
+	srv.intakeKeys["tenant-pair-offer"] = intakeKeyRecord{IntakePub: pub, UpdatedAt: time.Now().UTC()}
+	srv.mu.Unlock()
+
+	kp, err := boxpayload.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kp.Clear()
+	session := "pair-offer-session-0001"
+	code, raw := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/pair/offer", approver, map[string]string{
+		"session": session, "pub": kp.PublicBase64(), "name": "linux-workstation", "role": "requester",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("pair offer status=%d body=%s", code, raw)
+	}
+	code, raw = doLeaseJSON(t, http.MethodGet, ts.URL+"/v1/pair/offer/"+session, "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("pair offer poll status=%d body=%s", code, raw)
+	}
+	var polled struct {
+		Envelope string `json:"envelope"`
+	}
+	if err := json.Unmarshal(raw, &polled); err != nil || polled.Envelope == "" {
+		t.Fatalf("bad pair offer poll body=%s err=%v", raw, err)
+	}
+	plain, err := boxpayload.Open(kp, session, polled.Envelope)
+	if err != nil {
+		t.Fatalf("open pair grant: %v", err)
+	}
+	var grant struct {
+		DeviceToken string `json:"device_token"`
+		Role        string `json:"role"`
+		IntakePub   string `json:"intake_pub"`
+	}
+	if err := json.Unmarshal(plain, &grant); err != nil {
+		t.Fatal(err)
+	}
+	if grant.DeviceToken == "" || grant.Role != "requester" || grant.IntakePub != pub {
+		t.Fatalf("unexpected pair grant: %+v", grant)
+	}
+}
+
 func TestVaultIntakeKeyEndpointAndPersistence(t *testing.T) {
 	vaultFile := t.TempDir() + "/vaults.json"
 	newServer := func(t *testing.T) (*Server, *httptest.Server) {

@@ -188,6 +188,23 @@ func (p PutPayload) Validate() error {
 	return validateNoControl(p.Origin, "origin", 128)
 }
 
+// ValidatePutPayloadForRequest is the approval-side cross-check against the
+// plaintext request metadata. The encrypted item is authoritative; a mismatch
+// means the requester tried to show the broker/approver a different name and
+// must be rejected rather than "helpfully" normalized.
+func ValidatePutPayloadForRequest(req Request, p PutPayload) error {
+	if req.Mode != ModePut {
+		return errors.New("request is not put mode")
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if req.Item != p.Item {
+		return errors.New("put payload item does not match request item")
+	}
+	return nil
+}
+
 // EncodePutPayload validates and JSON-encodes a payload before sealing to intake_pub.
 func EncodePutPayload(p PutPayload) ([]byte, error) {
 	if p.Version == 0 {

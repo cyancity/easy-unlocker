@@ -139,7 +139,7 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
 
 校验要点：`item`/`purpose` 必填；`ttl` 1 ≤ x ≤ broker `--max-ttl`（默认 1h）；`mode=sign` 强制 `public_key` + `seal_public_key` 且禁止 `lease_ttl > 0` 与 `lease_mode`；`item="#items"` 是 list 握手的保留名且禁止 `lease_ttl > 0` 与 `lease_mode`；`delivery != "ephemeral"`（落盘写入）硬禁 `lease_ttl > 0` 与 `lease_mode`（服务端返回 400）；`item="#bundle"` 是批量请求保留名（强制 `mode=write`、`delivery=ephemeral`、`seal_public_key` 与非空 `items`，且禁止通过通知栏 `sig` 直批）；`mode=put` 是写入保险库请求（禁止保留条目名、禁止 target/field/sign 字段、强制 `delivery=ephemeral`、`request_key` 至少 16 字节、`put_payload` 为 `v2.` 信封、`seal_public_key` 必填用于密封回执，且同样禁止通知栏 approve `sig` 直批）。非 put 请求禁止携带 `put_payload`。
 
-请求体上限：普通请求仍 ≤64KiB；只有合法 `mode=put` 可以到 256KiB（128KiB 明文 + JSON/base64/加密信封开销留出余量）。
+请求体上限：普通请求仍 ≤64KiB；只有合法 `mode=put` 可以到 256KiB。`value` 的 128KiB 是明文硬上限，不等于所有 128KiB 文本都一定能装进信封：JSON 转义会膨胀，客户端必须在密封前按实际 `put_payload` 长度预检 192KiB 信封上限并给出本地错误。
 
 常数区分：保留 `MaxLeaseTTLSeconds = 28800`（8 小时）给老版不可吊销内存租约，阻止未传 `lease_mode="revocable"` 的老客户端申请超长租约；新增 `MaxRevocableLeaseTTLSeconds = 2592000`（30 天），仅在 `lease_mode="revocable"`、`LeaseGrant` 与携带 `lease_id` 的 `BundlePayload` 路径生效。
 
@@ -191,7 +191,7 @@ intake_priv = HKDF-SHA256(ikm = vault_key,
 intake_pub  = X25519(intake_priv, basepoint)
 ```
 
-`put` 信封的 HKDF info/AAD 绑定串是 `easy-unlocker/v1/put/<request_key>`，而不是服务器分配的 request_id；这让 CLI 可以一次提交请求，同时防止 Broker 把同一密文绑到另一笔 `request_key` 重放。批准端必须用 PendingView 里的 `request_key` 作为同一绑定串解封。
+`put` 信封的 HKDF info/AAD 绑定串是 `easy-unlocker/v1/put/<request_key>`，而不是服务器分配的 request_id；这让 CLI 可以一次提交请求，同时防止 Broker 把同一密文绑到另一笔 `request_key` 重放。批准端必须用 PendingView 里的 `request_key` 作为同一绑定串解封，并且必须拒绝 `put_payload.item` 与外层 `request.item` 不一致的请求（防 Broker/审批页显示名混淆）。
 
 `intake_pub` 的分发遵循 TOFU/pin：配对 grant 能带则带；老机器首次 GET 后本地保存。之后若 Broker 返回不同公钥，客户端必须 fail-closed，绝不能自动换 pin。注意配对 grant 只是分发便利——现有协议里 Broker 是 grant 的生成者，因此它不能单独充当抗主动恶意 Broker 的信任根；首次 pin 的高保证路径仍是在批准端核对短指纹。
 
@@ -216,7 +216,7 @@ intake_pub  = X25519(intake_priv, basepoint)
 
 长轮询可能被代理 CONNECT 超时、断网、Wi-Fi 切换掐断。客户端给请求一个随机 `request_key` 后：
 
-- Broker 按 (request_key, tenant) 索引 pending；同租户带同 key 重发 → **续等原请求**（`request_reattached`），不重推 FCM，手机上不出现第二条
+- Broker 按 (request_key, tenant, device_id) 索引 pending；同租户带同 key 重发 → **续等原请求**（`request_reattached`），不重推 FCM，手机上不出现第二条
 - 客户端连接断开 → pending 标 `detached` 进 **15s 重连宽限期**（`request_detached`）；宽限期内未续才真取消（`request_cancelled`），手机待批准随之消失
 - 老客户端（无 request_key）行为不变：断开即取消。新客户端打老 Broker：重发会开新单重推——兼容但不优雅
 - CLI 行为：`Client.Request` 自动生成 key 并在传输错误时 1.5s 间隔重发直到 TTL；`--no-proxy`/`EASYGET_NO_PROXY` 可绕开环境代理直连

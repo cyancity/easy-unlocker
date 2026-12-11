@@ -38,6 +38,19 @@ func TestPutPayloadEncodeDecodeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPutPayloadMustMatchOuterRequestItem(t *testing.T) {
+	p := validPutPayload()
+	req := Request{Mode: ModePut}
+	req.Item = p.Item
+	if err := ValidatePutPayloadForRequest(req, p); err != nil {
+		t.Fatalf("matching put payload rejected: %v", err)
+	}
+	req.Item = "innocent-looking-name"
+	if err := ValidatePutPayloadForRequest(req, p); err == nil {
+		t.Fatal("outer/inner item mismatch must be rejected")
+	}
+}
+
 func TestPutPayloadStrictlyRejectsUnknownFields(t *testing.T) {
 	raw, err := EncodePutPayload(validPutPayload())
 	if err != nil {
