@@ -180,7 +180,7 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
 }
 ```
 
-校验要点：`value` 必填、合法 UTF-8、无 NUL、≤128KiB；`category` 仅 `login|totp|api|token|db|key`（对齐 vaultwrite 的六类），`field` 仅 `password|note`；`on_conflict` 仅 `fail|skip|overwrite`；`aliases` 至多 8 条且与主名去重；`filename` 若出现必须是不含路径分隔符的普通 basename；未知字段一律拒绝。明文只在 CLI 与已解锁批准端内存中出现，绝不进命令行参数、日志、Broker 或推送。
+校验要点：`value` 必填、合法 UTF-8、无 NUL、≤128KiB；`category` 仅 `login|totp|api|token|db|key`（对齐 vaultwrite 的六类），`field` 仅 `password|note`；`on_conflict` 仅 `fail|skip|overwrite`；`aliases` 至多 8 条且与主名去重；写入已有条目时非空列表是完整替换列表，字段省略或为空表示保留原 aliases（首版不提供清空全部 aliases 的 put 语义）；`filename` 若出现必须是不含路径分隔符的普通 basename；未知字段一律拒绝。明文只在 CLI 与已解锁批准端内存中出现，绝不进命令行参数、日志、Broker 或推送。
 
 `intake_pub` 由批准端从 `vault_key` 与 `vault_id` 确定性派生：
 
@@ -193,7 +193,7 @@ intake_pub  = X25519(intake_priv, basepoint)
 
 `put` 信封的 HKDF info/AAD 绑定串是 `easy-unlocker/v1/put/<request_key>`，而不是服务器分配的 request_id；这让 CLI 可以一次提交请求，同时防止 Broker 把同一密文绑到另一笔 `request_key` 重放。批准端必须用 PendingView 里的 `request_key` 作为同一绑定串解封，并且必须拒绝 `put_payload.item` 与外层 `request.item` 不一致的请求（防 Broker/审批页显示名混淆）。
 
-`intake_pub` 的分发遵循 TOFU/pin：配对码兑换、扫码配对 grant 与 join grant 能带则带；老机器首次 GET 后本地保存。之后若 Broker 返回不同公钥，客户端必须 fail-closed，绝不能自动换 pin。注意配对 grant 只是分发便利——现有协议里 Broker 是 grant 的生成者，因此它不能单独充当抗主动恶意 Broker 的信任根；首次 pin 的高保证路径仍是在批准端核对 6 位指纹。指纹算法：SHA-256(`easy-unlocker/v1/intake-fingerprint/` || raw_public_key)，取前 32 bit 大端整数 mod 1,000,000，按 `000 000` 两组显示；测试向量公钥 `asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4` 的指纹是 `077 405`。
+`intake_pub` 的分发遵循 TOFU/pin：配对码兑换、扫码配对 grant 与 join grant 能带则带；老机器首次 GET 后本地保存。之后若 Broker 返回不同公钥，客户端必须 fail-closed，绝不能自动换 pin。easyGet 把 pin 放在配置目录的 `intake.json`，按 `(broker, device_token)` 派生的 scope 隔离，并在每次 put 时用 stderr 显示 6 位指纹供核对。注意配对 grant 只是分发便利——现有协议里 Broker 是 grant 的生成者，因此它不能单独充当抗主动恶意 Broker 的信任根；首次 pin 的高保证路径仍是在批准端核对 6 位指纹。指纹算法：SHA-256(`easy-unlocker/v1/intake-fingerprint/` || raw_public_key)，取前 32 bit 大端整数 mod 1,000,000，按 `000 000` 两组显示；测试向量公钥 `asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4` 的指纹是 `077 405`。
 
 `mode=put` 批准后返回的是密封给请求 `seal_public_key` 的 `PutReceipt`（不含任何凭据值）：
 
@@ -210,7 +210,7 @@ intake_pub  = X25519(intake_priv, basepoint)
 }
 ```
 
-`lease_id` 与 `lease_ttl` 必须同时出现；`skipped` 不得签发租约。请求方申请 `--grant-lease` 时使用现有 `lease_mode="revocable"` + `lease_ttl` 请求字段，批准端仍在 `lease_grants` 中下发授权，Broker 只生成 `broker_share`；请求方本机已有原文，因此可以用与读取路径相同的 2-of-2 逻辑创建本地租约密文。
+`lease_id` 与 `lease_ttl` 必须同时出现；`skipped` 不得签发租约。`action` 必须服从密封 payload 里的 `on_conflict`：`fail` 只允许 `added`，`skip` 只允许 `added|skipped`，`overwrite` 只允许 `added|updated`；请求方必须拒绝违反该矩阵或条目/字段不匹配的回执。请求方申请 `--grant-lease` 时使用现有 `lease_mode="revocable"` + `lease_ttl` 请求字段，批准端仍在 `lease_grants` 中下发授权，Broker 只生成 `broker_share`；请求方本机已有原文，因此可以用与读取路径相同的 2-of-2 逻辑创建本地租约密文。
 
 #### 幂等续等（request_key）
 

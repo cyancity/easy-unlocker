@@ -24,6 +24,8 @@ USAGE
                                                             release to a PROCESS
   easyGet fill <item> --origin <url> --selector <css> --for "<reason>"
                                                             fill a trusted browser form directly
+  easyGet put <item> (--from-file <path> | --stdin | --from-env <ENV>) --for "<reason>"
+                                                            store one credential in the vault
   easyGet join <join-link> [--name <label>]                 request push-approved pairing
   easyGet lease ls | revoke <id> | revoke --all             inspect or revoke local revocable leases
   easyGet agent                                             run the legacy local AF_UNIX lease agent
@@ -65,6 +67,38 @@ MANIFEST (.easyget)
   Use --lease 15m|2h|8h|7d|30d (or config key "lease = 30d") to keep approved ephemeral values
   as revocable 2-of-2 encrypted leases (revocable anytime from phone/desktop; fail-closed offline);
   --lease-scope here binds the lease to the manifest directory.
+
+PUT (store a credential)
+  easyGet put reads the value only in memory from exactly one source:
+    --from-file <path>   a regular file (not a symlink/FIFO/directory)
+    --stdin              standard input (interactive TTY is rejected)
+    --from-env <ENV>     an environment variable
+  There is intentionally no --value flag: never place a credential in argv.
+
+  The value is sealed on this machine to the vault write-intake public key. The
+  broker forwards only ciphertext. The approval side returns a metadata-only
+  receipt, so success prints no secret. The intake-key fingerprint is printed
+  on stderr; verify it on the approval device in high-assurance use.
+
+  New items are written without an extra approval when an online approval device
+  supports put. Overwriting an existing item must be confirmed on the phone with
+  biometrics. --on-conflict is fail by default; use skip or overwrite explicitly.
+
+  File-like credentials such as google-services.json usually belong in note.
+  The default --field auto routes multi-line values, valid JSON objects/arrays
+  and values over 256 bytes to note, and short single-line values to password.
+  For --from-file the basename is kept as metadata; override with --filename
+  and --content-type when needed. Values must be UTF-8 text.
+
+PUT FLAGS
+  --field <auto|password|note>
+                       destination field; default auto routes structured/long values to note
+  --category <login|totp|api|token|db|key>
+                       vault category (default inferred from the item name)
+  --aliases <a,b>      up to 8 aliases; omission preserves existing aliases on update
+  --on-conflict <fail|skip|overwrite>
+                       default fail; overwrite is the only mode that can modify
+                       an existing item and requires phone biometric approval
 
 RELEASE MODES (choose exactly one)
   --write-to <path>   Writes the value to <path> (0600 on Unix; private ACL on
@@ -129,6 +163,14 @@ EXAMPLES
   easyGet env my-service-token --field note --write-to ~/.config/myapp/.env \
     --for 'service token for local dev'
 
+  # store a downloaded JSON credential without printing it
+  easyGet put android-google-services --from-file ~/Downloads/google-services.json \
+    --field note --category key --for 'store firebase config'
+
+  # store a token supplied through stdin without putting it in argv
+  your-secret-command | easyGet put OPENAI_API_KEY --stdin --category api \
+    --for 'store openai token'
+
 PAIRING
   New machines no longer need the global pairing token copied over.
   1. Phone app: Settings -> Devices -> Add device. It shows a one-time code
@@ -146,8 +188,8 @@ EXIT CODES
         or "easyGet list" with nothing cached yet
 
 NEVER
-  Do not print, log, echo or cat the released value, and do not paste it into a
-  chat. Read the exit status instead. Success prints only "已完成".
+  Do not print, log, echo or cat a released or submitted value, and do not paste it into a
+  chat. Read the exit status instead. Success output contains metadata only, never the value.
 
 SSH CERTIFICATES
   easyGet ssh <ca-item> --for "<reason>"

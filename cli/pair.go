@@ -193,6 +193,7 @@ type ClaimResult struct {
 	Name        string `json:"name"`
 	Role        string `json:"role"`
 	ExpiresAt   string `json:"expires_at"`
+	IntakePub   string `json:"intake_pub"`
 }
 
 // PairClaim 用一次性配对码换设备令牌。配对码由手机 App 生成（10 分钟、单次使用）。

@@ -72,14 +72,15 @@
 | `--write-env-key <KEY>`（`.env` 单键原子更新） | ✅ | 配合 `--write-to <path>` 使用，保留原文件其它行与注释，临时文件 + 原子替换（Windows 用 `MoveFileEx`），私有权限/ACL；`delivery=file` 每次必经手机确认且禁用 `--lease` |
 | `--field password\|note`（点名放哪栏） | ✅ | 请求方的建议，批准端可改；空 = 批准端按「有密码放密码、没密码放备注」自己定 |
 | `--ssh-user`/`--cert-ttl`/`--identity` | ✅ |
-| `pair --code`（绑租户） | ✅ | 设备名默认 `user@host`（可用 `--name` 覆盖），手机设备页显示的就是它 |
+| `pair --code`（绑租户） | ✅ | 设备名默认 `user@host`（可用 `--name` 覆盖），手机设备页显示的就是它；grant 携带 `intake_pub` 时同步写入本机 pin |
 | 显式传租户 | ➖ 设计上不需要（token 反查） |
 | `version` 子命令 + ping 报新版本 | ✅ | 版本经 release.sh `-X main.version=$TAG` 注入；`env/ssh/list` 成功后一天一次静默检查（`~/.config/easy-unlocker/.version-check`） |
 | Windows 原生配置 / 文件 / `--exec` | ✅ | NTFS 私有 ACL，保护失败则停止写入；cmd 语法，临时载体在子进程退出后删除；支持 PowerShell/.NET 文件读取。`version` / `--version` 不依赖配置 |
 | 项目清单批量运行（`.easyget` + `easyGet run`） | ✅ | 向上查找 `.easyget`，合并一次 `#bundle` 请求，直接 `exec` 注入多环境变量（不经 shell） |
 | 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED` 同 uid）；Windows 经 `SIO_AF_UNIX_GETPEERPID` 校验对端进程 Token SID；租约读写失败明确报错并回退正常审批；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
-| 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置 |
+| 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置；grant 携带 `intake_pub` 时同步写入本机 pin |
 | `.env` 批量导入（`easyGet import-env <file>`） | ✅ | 仅限负责人主力机：需 approver 令牌（`EASY_UNLOCKER_APPROVER_TOKEN`）和库的解锁密码。源文件只读打开、导入后原样保留；`internal/dotenv` 严格解析（引号、注释、`export`、BOM、CRLF，拒绝非法键名/控制符/超过 1MiB）；本地解密合并后重新加密，带 `expected_rev` 上传，409 只提示不覆盖；`--dry-run` 只打印去向账本（键名、6 类分组建议 login/totp/api/token/db/key，对齐 v2 设计稿分类色、新增/更新/未变/跳过），任何输出都不含值；冲突策略 `--on-conflict skip\|overwrite\|fail`，`.env` 内重复键不分大小写；overwrite 只改带 `origin:"dotenv"` 的单栏条目，不经别名、不碰手工条目，单行与多行互换时清空另一栏；写入条目带单调 `updated_at` 并清掉对应 `deleted` 墓碑；FIFO 等非普通文件直接拒绝不阻塞 |
+| `easyGet put`（agent 自助写入保险库） | ✅ | 只能从 `--from-file`/`--stdin`/`--from-env` 读值，刻意无 `--value`；本机 pin/校验 intake 公钥并显示 6 位指纹，put payload 端到端密封、receipt 只含元数据；默认 `--on-conflict fail`，`overwrite` 留给批准端手机生物识别；成功后无损更新本地 items 名缓存，任何 stdout/stderr 不含值；本行只表示 CLI 客户端完成，批准端自动写入仍待 Desktop/Android PR |
 
 ## Desktop（Wails，Windows/macOS）
 

@@ -252,6 +252,9 @@ func runJoin(settings cli.Settings, configPath string, args []string) error {
 		return err
 	}
 	path := cli.DefaultConfigPath(configPath)
+	if err := cli.PinIntakeKeyFromGrant(path, brokerURL, grant.DeviceToken, grant.IntakePub); err != nil {
+		return fmt.Errorf("配对信封里的 vault intake 公钥与本机 pin 冲突（%w）；未写入配置，请不要继续使用这台新设备", err)
+	}
 	if err := cli.WriteConfig(path, brokerURL, grant.DeviceToken); err != nil {
 		return err
 	}

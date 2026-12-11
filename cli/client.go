@@ -256,8 +256,8 @@ func (c Client) Request(ctx context.Context, request protocol.Request) (protocol
 	downgraded := false
 	for {
 		result, statusCode, err := c.doRequest(ctx, request)
-		// 仅当老 Broker 返回 400 且明确拒收未知字段/请求体时，去 lease_mode 并将 lease_ttl 钳制至 8h 重试一次。
-		if statusCode == http.StatusBadRequest && err == nil && request.LeaseMode != "" && !downgraded && isOldBrokerLeaseMode400(result) {
+		// 仅当非 put 请求遇到老 Broker 400 且明确拒收未知字段/请求体时，去 lease_mode 并将 lease_ttl 钳制至 8h 重试一次；put 必须 fail-closed。
+		if statusCode == http.StatusBadRequest && err == nil && request.LeaseMode != "" && request.Mode != protocol.ModePut && !downgraded && isOldBrokerLeaseMode400(result) {
 			downgraded = true
 			request.LeaseMode = ""
 			if request.LeaseTTL > protocol.MaxLeaseTTLSeconds {

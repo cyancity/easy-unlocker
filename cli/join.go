@@ -26,6 +26,7 @@ type JoinGrant struct {
 	DeviceToken string `json:"device_token"`
 	Role        string `json:"role"`
 	Name        string `json:"name"`
+	IntakePub   string `json:"intake_pub"`
 }
 
 // ParseJoinURL extracts (brokerURL, joinID) from https://<broker>/j/<join_id>.
