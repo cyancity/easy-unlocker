@@ -96,22 +96,49 @@ func stripManifestInlineComment(line string) string {
 }
 
 func parseManifestLine(line string) (protocol.BundleItem, error) {
-	// Extract optional trailing field=password|note token.
+	// Extract optional trailing field=/mount= tokens in either order.
 	field := ""
-	fields := strings.Fields(line)
-	if len(fields) > 0 && strings.HasPrefix(fields[len(fields)-1], "field=") {
-		rawField := strings.TrimPrefix(fields[len(fields)-1], "field=")
-		switch strings.ToLower(strings.TrimSpace(rawField)) {
-		case protocol.FieldPassword:
-			field = protocol.FieldPassword
-		case protocol.FieldNote:
-			field = protocol.FieldNote
-		default:
-			return protocol.BundleItem{}, fmt.Errorf("无效的 field=%q（只能是 password 或 note）", rawField)
+	mount := ""
+optionsLoop:
+	for {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			break
 		}
-		// Strip the trailing token from the original line cleanly.
-		lastIdx := strings.LastIndex(line, fields[len(fields)-1])
+		last := fields[len(fields)-1]
+		var kind, raw string
+		switch {
+		case strings.HasPrefix(last, "field="):
+			kind, raw = "field", strings.TrimPrefix(last, "field=")
+		case strings.HasPrefix(last, "mount="):
+			kind, raw = "mount", strings.TrimPrefix(last, "mount=")
+		default:
+			break optionsLoop
+		}
+		lastIdx := strings.LastIndex(line, last)
 		line = strings.TrimSpace(line[:lastIdx])
+		switch kind {
+		case "field":
+			if field != "" {
+				return protocol.BundleItem{}, errors.New("重复的 field= 选项")
+			}
+			switch strings.ToLower(strings.TrimSpace(raw)) {
+			case protocol.FieldPassword:
+				field = protocol.FieldPassword
+			case protocol.FieldNote:
+				field = protocol.FieldNote
+			default:
+				return protocol.BundleItem{}, fmt.Errorf("无效的 field=%q（只能是 password 或 note）", raw)
+			}
+		case "mount":
+			if mount != "" {
+				return protocol.BundleItem{}, errors.New("重复的 mount= 选项")
+			}
+			if err := ValidateMountFilename(raw); err != nil {
+				return protocol.BundleItem{}, fmt.Errorf("无效的 mount=%q（必须是安全文件名）", raw)
+			}
+			mount = raw
+		}
 	}
 
 	var envName, itemName string
@@ -121,7 +148,7 @@ func parseManifestLine(line string) (protocol.BundleItem, error) {
 	} else {
 		parts := strings.Fields(line)
 		if len(parts) != 1 {
-			return protocol.BundleItem{}, errors.New("语法错误：应为 VAR [= item] [field=password|note]")
+			return protocol.BundleItem{}, errors.New("语法错误：应为 VAR [= item] [field=password|note] [mount=<filename>]")
 		}
 		envName = parts[0]
 		itemName = envName
@@ -138,7 +165,7 @@ func parseManifestLine(line string) (protocol.BundleItem, error) {
 	if protocol.IsReservedItemName(itemName) {
 		return protocol.BundleItem{}, fmt.Errorf("条目名 %q 为保留名", itemName)
 	}
-	return protocol.BundleItem{Env: envName, Item: itemName, Field: field}, nil
+	return protocol.BundleItem{Env: envName, Item: itemName, Field: field, Mount: mount}, nil
 }
 
 // SelectManifestItems filters manifest entries by --only comma-separated env or item names.

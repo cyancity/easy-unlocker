@@ -16,6 +16,20 @@ import (
 // 只要命令里带引号就会解析错乱。改写进临时 .cmd 批处理文件再执行，
 // 内容逐字节保留，语义与 cmd /C 一致（含 &、>> 等）。
 func RunWithSecret(command string, secret []byte, item string, envName string) (int, error) {
+	return runWithSecret(command, secret, item, envName, "")
+}
+
+// RunWithSecretFileMount additionally mounts the secret as a named file inside a
+// private temporary directory. The selected env var then carries the file path,
+// not the raw value; EASYGET_SECRET_FD remains available for stream-like consumers.
+func RunWithSecretFileMount(command string, secret []byte, item string, envName string, mountFilename string) (int, error) {
+	if strings.TrimSpace(mountFilename) == "" {
+		return 0, errors.New("--mount-as 不能为空")
+	}
+	return runWithSecret(command, secret, item, envName, mountFilename)
+}
+
+func runWithSecret(command string, secret []byte, item string, envName string, mountFilename string) (int, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return 0, errors.New("--exec 的命令不能为空")
@@ -26,11 +40,26 @@ func RunWithSecret(command string, secret []byte, item string, envName string) (
 	if !envNamePattern.MatchString(envName) {
 		return 0, errors.New("--env-name 只能由字母、数字、下划线组成，且不能以数字开头")
 	}
-	file, err := namedSecretFile(secret)
-	if err != nil {
-		return 0, err
+	secretEnvValue := string(secret)
+	if strings.TrimSpace(mountFilename) != "" {
+		mounts, err := MountSecrets([]MountedSecret{{Env: envName, Filename: mountFilename, Value: secret}})
+		if err != nil {
+			return 0, err
+		}
+		defer mounts.Cleanup()
+		secretEnvValue = mounts.Paths[envName]
 	}
-	defer os.Remove(file)
+	fdPath := secretEnvValue
+	file := ""
+	if strings.TrimSpace(mountFilename) == "" {
+		var err error
+		file, err = namedSecretFile(secret)
+		if err != nil {
+			return 0, err
+		}
+		defer os.Remove(file)
+		fdPath = file
+	}
 
 	script, err := commandScript(command)
 	if err != nil {
@@ -40,23 +69,15 @@ func RunWithSecret(command string, secret []byte, item string, envName string) (
 
 	cmd := exec.Command("cmd", "/C", script)
 	cmd.Env = append(os.Environ(),
-		envName+"="+string(secret),
+		envName+"="+secretEnvValue,
 		itemEnvName+"="+item,
-		fdEnvName+"="+file,
+		fdEnvName+"="+fdPath,
 	)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	err = cmd.Run()
-	if err == nil {
-		return 0, nil
-	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return exit.ExitCode(), nil
-	}
-	return 0, errors.New("无法执行 --exec 的命令")
+	return runManagedCommand(cmd)
 }
 
 // commandScript 把用户命令写进临时 .cmd 文件，返回路径。

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -155,5 +156,38 @@ func TestManifestG7BOMInlineCommentsAndEmptyItem(t *testing.T) {
 				t.Fatalf("%s: err = %v, want line-numbered error", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestManifestMountOptionStaysLocal(t *testing.T) {
+	items, err := ParseManifestBytes([]byte(strings.Join([]string{
+		"GOOGLE_SERVICES_FILE = android-google-services field=note mount=google-services.json",
+		"SECOND_FILE = second-item mount=second.pem field=note # either option order",
+	}, "\n")), ".easyget")
+	if err != nil {
+		t.Fatalf("ParseManifestBytes: %v", err)
+	}
+	if items[0].Mount != "google-services.json" || items[0].Field != protocol.FieldNote {
+		t.Fatalf("item[0] = %+v", items[0])
+	}
+	if items[1].Mount != "second.pem" || items[1].Field != protocol.FieldNote {
+		t.Fatalf("item[1] = %+v", items[1])
+	}
+	encoded, err := json.Marshal(items[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "google-services.json") || strings.Contains(string(encoded), "mount") {
+		t.Fatalf("local mount metadata leaked into wire JSON: %s", encoded)
+	}
+
+	for _, raw := range []string{
+		"A_FILE = item mount=../secret.json",
+		"A_FILE = item mount=a mount=b",
+		"A_FILE = item field=note field=password",
+	} {
+		if _, err := ParseManifestBytes([]byte(raw), ".easyget"); err == nil {
+			t.Fatalf("invalid manifest accepted: %q", raw)
+		}
 	}
 }
