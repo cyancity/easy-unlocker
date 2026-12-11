@@ -6,11 +6,24 @@
 
 let lastPendingKey = "";
 
+const MAX_REVOCABLE_LEASE = 2592000;
+
 function fmtLeaseTtl(sec) {
   if (!sec || sec <= 0) return "";
+  if (sec >= 86400 && sec % 86400 === 0) return `${sec / 86400} 天`;
   if (sec % 3600 === 0) return `${sec / 3600} 小时`;
   if (sec % 60 === 0) return `${sec / 60} 分钟`;
   return `${sec} 秒`;
+}
+
+// 后端给的租约档位只取整数秒且不超过请求方上限；文字在前端按秒数重算，不用服务端字符串。
+function leaseOptionsOf(c, max) {
+  const seen = new Set();
+  return (Array.isArray(c.lease_options) ? c.lease_options : [])
+    .map((o) => Number(o && o.ttl))
+    .filter((t) => Number.isInteger(t) && t >= 0 && t <= max && t <= MAX_REVOCABLE_LEASE && !seen.has(t) && seen.add(t))
+    .sort((a, b) => a - b)
+    .map((t) => ({ ttl: t, label: t === 0 ? "仅这次" : fmtLeaseTtl(t) }));
 }
 
 function normalizeCard(r) {
@@ -19,12 +32,18 @@ function normalizeCard(r) {
     const bundleItems = Array.isArray(c.bundle_items) && c.bundle_items.length
       ? c.bundle_items
       : (Array.isArray(r.items) ? r.items : []);
+    const leaseTtl = c.lease_ttl > 0 ? +c.lease_ttl : 0;
+    const deliveryKind = String(c.delivery_kind || "");
+    // 落盘请求永远不给租约选择，哪怕后端卡片带了档位。
+    const revocable = !!c.revocable && !!c.approvable && deliveryKind === "memory" && String(c.kind) === "single";
     return {
       kind: String(c.kind),
       title: String(c.title || r.item || ""),
-      deliveryKind: String(c.delivery_kind || ""),
+      deliveryKind,
       target: String(c.target != null ? c.target : (r.target || "")),
-      leaseTtl: c.lease_ttl > 0 ? +c.lease_ttl : 0,
+      leaseTtl,
+      revocable,
+      leaseOptions: revocable ? leaseOptionsOf(c, leaseTtl) : [],
       items: bundleItems,
       approvable: !!c.approvable,
       blockReason: String(c.block_reason || ""),
@@ -64,6 +83,8 @@ function normalizeCard(r) {
     deliveryKind,
     target: String(r.target || "").trim(),
     leaseTtl,
+    revocable: false,
+    leaseOptions: [],
     items: Array.isArray(r.items) ? r.items : [],
     approvable: !blockReason,
     blockReason,
@@ -81,6 +102,7 @@ function pendingCard(r, freshIds) {
   const isEphemeral = card.deliveryKind === "memory";
   const isFileDelivery = !isSignReq && !isUnsupportedMode && !isItemsReq && !isBundleReq && !isMalformedReq && card.deliveryKind === "disk";
   const leaseLabel = isEphemeral ? fmtLeaseTtl(card.leaseTtl) : "";
+  const leasePick = card.revocable && card.leaseOptions.length > 1 && B.has("approveLease");
   const items = card.items;
 
   const metaParts = [
@@ -104,7 +126,7 @@ function pendingCard(r, freshIds) {
       metaParts.push(`<div><dt>目标路径</dt><dd class="warn">未指定路径（落盘）</dd></div>`);
     }
     if (leaseLabel) {
-      metaParts.push(`<div><dt>免批租约</dt><dd>${esc(leaseLabel)}</dd></div>`);
+      metaParts.push(`<div><dt>免批租约</dt><dd>${esc(card.revocable ? `请求最长 ${leaseLabel}，可吊销` : leaseLabel)}</dd></div>`);
     }
   }
   const meta = metaParts.join("\n    ");
@@ -115,7 +137,7 @@ function pendingCard(r, freshIds) {
   if (isMalformedReq) chipList.push(`<span class="chip danger-chip">保留名异常</span>`);
   if (isFileDelivery) chipList.push(`<span class="chip danger-chip">落盘写入</span>`);
   if (!isSignReq && !isUnsupportedMode && !isItemsReq && !isMalformedReq && isEphemeral) chipList.push(`<span class="chip ok">不落盘</span>`);
-  if (leaseLabel) chipList.push(`<span class="chip warn-chip">租约 ${esc(leaseLabel)}</span>`);
+  if (leaseLabel) chipList.push(`<span class="chip warn-chip">${card.revocable ? "可吊销租约" : "租约"} ${esc(leaseLabel)}</span>`);
   if (items.length > 0) chipList.push(`<span class="chip accent">${items.length} 条变量</span>`);
   const chips = chipList.join(" ");
 
@@ -126,6 +148,19 @@ function pendingCard(r, freshIds) {
           return `<li class="mono">${esc(it.env || "?")} = ${esc(it.item || "?")}${fieldSuffix}</li>`;
         }).join("")
       }</ul></div>`
+    : "";
+
+  const leaseBlock = leasePick
+    ? `<div class="req-lease">
+         <span class="req-lease-l">免认证时长</span>
+         <div class="seg plain lease-seg" role="radiogroup" aria-label="免认证时长">${
+           card.leaseOptions.map((o) => {
+             const on = o.ttl === card.leaseTtl;
+             return `<button type="button" role="radio" class="lease-opt${on ? " active" : ""}" aria-checked="${on}" data-lease="${o.ttl}">${esc(o.label)}</button>`;
+           }).join("")
+         }</div>
+         <span class="req-lease-hint">仅不写磁盘生效，随时可在「设备」页吊销</span>
+       </div>`
     : "";
 
   const body = !card.approvable
@@ -164,6 +199,7 @@ function pendingCard(r, freshIds) {
     <dl class="req-meta">${meta}</dl>
     ${chips ? `<div class="req-chips">${chips}</div>` : ""}
     ${itemsBlock}
+    ${leaseBlock}
     <div class="req-bar"><i></i></div>
     ${body}
   </article>`;
@@ -183,14 +219,25 @@ function bindCard(card, list) {
       b.classList.add("active");
     };
   });
+  const leaseSeg = card.querySelector(".lease-seg");
+  leaseSeg?.querySelectorAll(".lease-opt").forEach((b) => {
+    b.onclick = () => {
+      leaseSeg.querySelectorAll(".lease-opt").forEach((x) => {
+        x.classList.toggle("active", x === b);
+        x.setAttribute("aria-checked", String(x === b));
+      });
+    };
+  });
   card.querySelector(".approve-btn")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     const item = alt && !alt.hidden ? alt.querySelector(".approve-item").value : "";
     const field = alt && !alt.hidden ? alt.querySelector(".seg-btn.active").dataset.field : (card.dataset.fieldDefault || "secret");
+    const lease = leaseSeg ? Number(leaseSeg.querySelector('[aria-checked="true"]')?.dataset.lease || 0) : null;
     btn.disabled = true;
     try {
-      await call("Approve", rid, item, field);
-      toast(`已放行 ${item || r.item}`);
+      if (lease === null) await call("Approve", rid, item, field);
+      else await call("ApproveWithLease", rid, item, field, lease);
+      toast(lease > 0 ? `已放行 ${item || r.item}，${fmtLeaseTtl(lease)}内免认证` : `已放行 ${item || r.item}`);
       card.remove();
       refreshPending();
     } catch (e2) { btn.disabled = false; }
@@ -248,6 +295,7 @@ async function renderPending(freshIds = []) {
   const key = list.map((r) => [
     r.request_id, r.item, r.mode, r.delivery, r.target, r.lease_ttl, (r.items || []).length,
     r.card?.kind || "", r.card?.delivery_kind || "", r.card?.approvable ? "1" : "0", r.card?.block_reason || "", r.card?.lease_ttl || 0,
+    r.lease_mode || "", r.card?.revocable ? "1" : "0", (r.card?.lease_options || []).length,
   ].join(":")).join("|");
   if (!list.length) {
     wrap.innerHTML = `<div class="empty inline"><div><div class="ico">${ic("shield")}</div><h2>现在没有等待批准的请求</h2>

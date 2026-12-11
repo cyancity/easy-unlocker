@@ -44,3 +44,44 @@
 .self-row { display: flex; align-items: center; gap: 12px; margin-top: 24px; flex-wrap: wrap; }
 .self-row .grow { color: var(--muted); }
 .self-row .name { font-family: var(--mono); color: var(--fg); }
+
+/* 设备页：已授权租约与近期落盘记录（服务端字段只走 textContent，样式只用令牌） */
+.dev-sec { margin-top: 28px; }
+.sec-head { display: flex; align-items: baseline; gap: 6px 14px; flex-wrap: wrap; margin-bottom: 10px; }
+.sec-head h2 { font-size: var(--fs-sub); font-weight: var(--fw-strong); color: var(--fg); }
+.sec-head .sec-sub { color: var(--muted); }
+.lease-note { color: var(--muted); padding: 12px 4px; }
+.lease-group { border-top: 1px solid var(--hair); padding: 6px 0 10px; }
+.lease-group:last-child { border-bottom: 1px solid var(--hair); }
+.lease-head { display: flex; align-items: center; gap: 12px; min-height: var(--h-row); padding: 4px; }
+.lease-head .grow, .lease-row .grow, .dw-row .grow { min-width: 0; }
+.lease-head .t1 { font-weight: 600; overflow-wrap: anywhere; }
+.lease-head .t2, .lease-row .t2 { color: var(--muted); }
+.lease-rows, .dw-rows { list-style: none; display: flex; flex-direction: column; }
+.lease-row { display: flex; align-items: center; gap: 10px; padding: 8px 4px 8px 52px; }
+.lease-row + .lease-row { border-top: 1px solid var(--hair); }
+.lease-row .t1 { display: flex; gap: 4px 10px; flex-wrap: wrap; align-items: baseline; }
+.lease-row .t1 .mono, .dw-row .mono { font-family: var(--mono); overflow-wrap: anywhere; user-select: text; }
+.lease-alias { color: var(--muted); overflow-wrap: anywhere; }
+.lease-row .chip { flex: none; }
+.dw-list { border-top: 1px solid var(--hair); border-bottom: 1px solid var(--hair); }
+.dw-row { display: flex; align-items: flex-start; gap: 12px; padding: 10px 4px; }
+.dw-row + .dw-row { border-top: 1px solid var(--hair); }
+.dw-row .t1 { display: flex; gap: 4px 8px; flex-wrap: wrap; align-items: baseline; font-weight: 600; overflow-wrap: anywhere; }
+.dw-row .muted, .dw-sep { color: var(--muted); font-weight: 500; }
+.dw-path { color: var(--fg); margin-top: 2px; }
+.dw-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; color: var(--muted); }
+.req-lease { margin-top: 14px; padding: 12px 14px; border-radius: var(--r-ctrl); background: var(--accent-quiet); display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+.req-lease-l { font-weight: 600; color: var(--fg); }
+.req-lease-hint { color: var(--accent-text); }
+.req-lease .lease-seg { flex-wrap: wrap; }
+.req-lease .lease-seg button { height: 32px; }
+.req-lease .lease-seg button.active { background: var(--surface); }
+@media (max-width: 760px) {
+  .lease-row { padding-left: 4px; flex-wrap: wrap; }
+  .lease-row .grow { flex-basis: 100%; }
+  .lease-row .chip { margin-left: auto; }
+  .dw-row { flex-wrap: wrap; }
+  .dw-row .grow { flex-basis: 100%; }
+  .dw-side { flex-direction: row; align-items: center; flex-wrap: wrap; }
+}

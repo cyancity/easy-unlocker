@@ -148,3 +148,12 @@ test("改动只在 desktop/ 里（不碰 broker、worker、cli、android、ios�
   const changed = out.split("\n").map((s) => s.trim()).filter(Boolean);
   for (const f of changed) assert.ok(f.startsWith("desktop/"), `改到了 desktop 以外：${f}`);
 });
+
+test("租约与落盘记录区只用 DOM API 渲染服务端字段，不拼 HTML", () => {
+  const src = read("leases.js");
+  assert.doesNotMatch(src, /\.innerHTML|\.outerHTML|insertAdjacentHTML|document\.write/, "leases.js 不许拼 HTML");
+  assert.match(src, /textContent/);
+  const approve = read("approve.js");
+  assert.match(approve, /ApproveWithLease/, "审批卡要能带租约时长批准");
+  assert.match(approve, /仅不写磁盘生效，随时可在「设备」页吊销/);
+});

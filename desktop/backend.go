@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -114,7 +115,10 @@ type pendingView struct {
 	LeaseTTL   int                   `json:"lease_ttl"`
 	ExpiresAt  string                `json:"expires_at"`
 	ReceivedAt string                `json:"received_at"`
+	DeviceID   string                `json:"device_id"`
 	DeviceName string                `json:"device_name"`
+	// LeaseMode 为 "revocable" 时，批准端可授 2-of-2 可吊销租约（最长 30 天，仅不落盘）。
+	LeaseMode string `json:"lease_mode"`
 }
 
 func (c *brokerClient) pending() ([]pendingView, error) {
@@ -130,6 +134,67 @@ func (c *brokerClient) decide(requestID, decision, payload string) error {
 	}
 	_, err := c.call(http.MethodPost, "/v1/decision/"+requestID, body, nil)
 	return err
+}
+
+// decideWithLeases 批准并随决定下发 lease_grants（仅 approver 令牌、仅不落盘请求，网关会再校验一遍）。
+func (c *brokerClient) decideWithLeases(requestID, payload string, grants []protocol.LeaseGrant) error {
+	if err := protocol.ValidateLeaseGrants(grants); err != nil {
+		return errors.New("租约授权不合法")
+	}
+	body := protocol.Decision{Decision: "approve", Payload: payload, LeaseGrants: grants}
+	_, err := c.call(http.MethodPost, "/v1/decision/"+url.PathEscape(requestID), body, nil)
+	return err
+}
+
+// ---------- 可吊销租约与落盘审计 ----------
+
+var errLeaseAPIUnsupported = errors.New("网关版本过旧，暂不支持租约与落盘记录")
+
+func (c *brokerClient) leases(deviceID string) ([]protocol.LeaseView, error) {
+	path := "/v1/leases"
+	if id := strings.TrimSpace(deviceID); id != "" {
+		path += "?device_id=" + url.QueryEscape(id)
+	}
+	var out protocol.LeaseListResponse
+	status, err := c.call(http.MethodGet, path, nil, &out)
+	if status == http.StatusNotFound {
+		return nil, errLeaseAPIUnsupported
+	}
+	if out.Leases == nil {
+		out.Leases = []protocol.LeaseView{}
+	}
+	return out.Leases, err
+}
+
+// revokeLease 吊销选中的租约。选择器先 trim；全空时拒绝，绝不把空请求发给网关。
+func (c *brokerClient) revokeLease(req protocol.LeaseRevokeRequest) (int, error) {
+	req.ID = strings.TrimSpace(req.ID)
+	req.DeviceID = strings.TrimSpace(req.DeviceID)
+	req.VaultItemID = strings.TrimSpace(req.VaultItemID)
+	if req.ID == "" && req.DeviceID == "" && req.VaultItemID == "" && !req.All {
+		return 0, errors.New("没有选中要吊销的租约")
+	}
+	if req.ID != "" && !protocol.IsValidLeaseID(req.ID) {
+		return 0, errors.New("租约编号格式不对")
+	}
+	var out protocol.LeaseRevokeResponse
+	status, err := c.call(http.MethodPost, "/v1/leases/revoke", req, &out)
+	if status == http.StatusNotFound {
+		return 0, errLeaseAPIUnsupported
+	}
+	return out.Revoked, err
+}
+
+func (c *brokerClient) diskWriteEvents() ([]protocol.DiskWriteEvent, error) {
+	var out protocol.DiskWriteEventListResponse
+	status, err := c.call(http.MethodGet, "/v1/device/disk-write-events", nil, &out)
+	if status == http.StatusNotFound {
+		return nil, errLeaseAPIUnsupported
+	}
+	if out.Events == nil {
+		out.Events = []protocol.DiskWriteEvent{}
+	}
+	return out.Events, err
 }
 
 // ---------- vault 同步 ----------

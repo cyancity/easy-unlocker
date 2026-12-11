@@ -203,3 +203,93 @@ test("选中胶囊：正常时滑动拉伸，减少动效时直接到位", async
     await context.close();
   }
 });
+
+for (const v of VIEWS) {
+  test(`设备页的已授权租约和落盘记录在 ${v.width}x${v.height} ${v.theme} 下干净`, async () => {
+    const { page, errors, context } = await openApp(browser, v);
+    await nav(page, "devices");
+    await page.waitForSelector(".lease-group");
+    await page.waitForSelector(".dw-row");
+    await healthy(page, errors, `设备 ${v.width}`);
+    await context.close();
+  });
+}
+
+test("已授权租约按设备分组、写剩余时间，单条和整机都能一键吊销", async () => {
+  const { page, errors, context } = await openApp(browser, {});
+  await nav(page, "devices");
+  await page.waitForSelector(".lease-group");
+  const groups = await page.locator(".lease-group .lease-head .t1").allInnerTexts();
+  assert.deepEqual(groups, ["小号机", "构建服务器"]);
+  const first = await page.locator(".lease-group").first().innerText();
+  assert.match(first, /2 条租约/);
+  assert.match(first, /剩 29 天/);
+  assert.match(first, /剩 5 小时/, "不足一天按小时写");
+  assert.match(first, /请求名 hf/);
+  assert.match(first, /已免认证取用 14 次/);
+  assert.match(await page.locator(".lease-group").nth(1).innerText(), /备注，还没免认证取用过/);
+  const dw = await page.locator("#dw-list").innerText();
+  assert.match(dw, /构建服务器/);
+  assert.match(dw, /\/srv\/sellerpen\/\.env/);
+  assert.match(dw, /\[DATABASE_URL\]/);
+  assert.match(dw, /未回报，按申请路径记录/);
+
+  await page.click('.lease-row button[aria-label="吊销 OPENAI_API_KEY"]');
+  await page.click('#dialog-root [data-act="ok"]');
+  await page.waitForFunction(() => document.querySelectorAll(".lease-row").length === 2);
+  await page.click('.lease-revoke-all[aria-label="吊销 构建服务器 的全部租约"]');
+  assert.match(await page.locator("#dialog-root").innerText(), /设备本身不撤销/);
+  await page.click('#dialog-root [data-act="ok"]');
+  await page.waitForFunction(() => document.querySelectorAll(".lease-group").length === 1);
+  const log = await page.evaluate(() => window.__mockLog.filter((x) => String(x[0]).startsWith("revoke")));
+  assert.deepEqual(log, [["revoke-lease", "a1".padEnd(32, "0")], ["revoke-device-leases", "d4"]]);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("没有租约接口的旧后端：设备页不显示租约和落盘两块，设备列表照常", async () => {
+  const { page, errors, context } = await openApp(browser, { mock: { caps: "legacy" } });
+  await nav(page, "devices");
+  await page.waitForSelector(".dev-row");
+  assert.equal(await page.locator("#lease-sec").isHidden(), true);
+  assert.equal(await page.locator("#dw-sec").isHidden(), true);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("待批准：可吊销请求给四档免认证时长，默认请求方要的上限，选哪档就按哪档批；落盘请求没有租约选择", async () => {
+  const { page, errors, context } = await openApp(browser, {});
+  await page.evaluate(async () => {
+    const exp = new Date(Date.now() + 180e3).toISOString();
+    const opts = [0, 7200, 28800, 2592000].map((ttl) => ({ ttl, label: "x" }));
+    const pend = [
+      {
+        request_id: "lease-30d", item: "OPENAI_API_KEY", mode: "write", delivery: "ephemeral", ttl: 300, expires_at: exp, requester: "cli", lease_ttl: 2592000, lease_mode: "revocable",
+        card: { kind: "single", title: "OPENAI_API_KEY", delivery_kind: "memory", lease_ttl: 2592000, approvable: true, revocable: true, lease_options: opts, highlights: [] },
+      },
+      {
+        request_id: "disk-1", item: "DATABASE_URL", mode: "write", delivery: "file", target: "/srv/.env", ttl: 300, expires_at: exp, requester: "cli",
+        card: { kind: "single", title: "DATABASE_URL", delivery_kind: "disk", target: "/srv/.env", approvable: false, revocable: true, lease_options: opts, block_reason: "落盘写入请求请在手机上批准", highlights: [] },
+      },
+    ];
+    window.go.main.App.Pending = async () => pend.slice();
+    window.go.main.App.ApproveWithLease = async (rid, item, field, ttl) => { window.__mockLog.push(["approve-lease", rid, ttl]); pend.splice(0, 1); };
+    await refreshPending();
+  });
+  await page.waitForFunction(() => document.querySelectorAll(".req-card").length === 2);
+  const card = page.locator('.req-card[data-rid="lease-30d"]');
+  assert.deepEqual(await card.locator(".lease-opt").allInnerTexts(), ["仅这次", "2 小时", "8 小时", "30 天"]);
+  assert.equal(await card.locator('.lease-opt[aria-checked="true"]').innerText(), "30 天");
+  assert.match(await card.innerText(), /仅不写磁盘生效，随时可在「设备」页吊销/);
+  assert.equal(await page.locator('.req-card[data-rid="disk-1"] .lease-opt').count(), 0, "落盘请求不许出现租约选择");
+  assert.equal(await page.locator('.req-card[data-rid="disk-1"] .approve-btn').count(), 0);
+  await card.locator('.lease-opt[data-lease="7200"]').click();
+  assert.equal(await card.locator('.lease-opt[aria-checked="true"]').count(), 1);
+  await card.locator(".approve-btn").click();
+  await page.waitForFunction(() => window.__mockLog.some((x) => x[0] === "approve-lease"));
+  const log = await page.evaluate(() => window.__mockLog.filter((x) => x[0] === "approve-lease"));
+  assert.deepEqual(log, [["approve-lease", "lease-30d", 7200]]);
+  assert.match(await page.locator("#toast-root").innerText(), /2 小时内免认证/);
+  assert.deepEqual(errors, []);
+  await context.close();
+});

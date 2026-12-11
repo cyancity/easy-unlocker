@@ -213,6 +213,7 @@ async function refreshDevices() {
     <div class="grow"><div class="t1">${esc(d.name)}${d.current ? "（本机）" : ""}</div><div class="t2">${esc(ROLE_NAMES[d.role] || d.role || "未知角色")}，${esc(relTime(d.last_used_at))}</div></div>
     ${isApprover && !d.current ? `<button type="button" class="iconbtn" data-rename="${esc(d.id)}" data-name="${esc(d.name)}" aria-label="重命名 ${esc(d.name)}" title="重命名">${ic("pencil")}</button>` : ""}
     ${!d.current ? `<button type="button" class="iconbtn danger" data-revoke="${esc(d.id)}" data-name="${esc(d.name)}" aria-label="撤销 ${esc(d.name)}" title="撤销">${ic("x")}</button>` : ""}</div>`).join("");
+  refreshLeasePanels();
 }
 
 function bindDevices() {
@@ -220,7 +221,7 @@ function bindDevices() {
     const b = e.target.closest("button");
     if (!b) return;
     if (b.dataset.revoke) {
-      if (!await dialog({ title: "撤销设备", body: `撤销后 <b>${esc(b.dataset.name)}</b> 立即失能，需要重新配对。`, confirmText: "撤销", danger: true })) return;
+      if (!await dialog({ title: "撤销设备", body: `撤销后 <b>${esc(b.dataset.name)}</b> 立即失能，名下的免认证租约一并作废，需要重新配对。`, confirmText: "撤销", danger: true })) return;
       try { await call("RevokeDevice", b.dataset.revoke); toast("已撤销"); refreshDevices(); } catch (err) { /* call() 已提示 */ }
     } else if (b.dataset.rename) {
       const name = await dialogPrompt({ title: "重命名设备", label: "设备名称", value: b.dataset.name });

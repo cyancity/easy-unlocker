@@ -31,8 +31,48 @@ func (a *App) Pending() ([]pendingCardView, error) {
 }
 
 // Approve 把选中条目的密码（或备注）用请求的一次性公钥封回——v2 boxpayload，
-// 与手机端同一条密封路径。
+// 与手机端同一条密封路径。保留旧签名：可吊销请求走它时只放这一次，不签发长租约。
 func (a *App) Approve(requestID, itemName, field string) error {
+	return a.approve(requestID, itemName, field, leaseUnchosen)
+}
+
+// ApproveWithLease 同 Approve，另带批准端选的租约秒数（0 = 仅这次）。
+// 可吊销请求只能选卡片给出的档位；落盘、SSH、#items 请求带正数时长一律拒绝。
+func (a *App) ApproveWithLease(requestID, itemName, field string, leaseTTL int) error {
+	if leaseTTL < 0 {
+		return errors.New("租约时长无效")
+	}
+	return a.approve(requestID, itemName, field, leaseTTL)
+}
+
+// leaseUnchosen 表示调用方没选时长（旧前端）：老式租约照请求给，可吊销租约只放这一次。
+const leaseUnchosen = -1
+
+// resolveLeaseTTL 算出这次实际授予的租约秒数，以及是否签发可吊销租约。
+func resolveLeaseTTL(card approvalCard, chosen int) (int, bool, error) {
+	switch {
+	case card.Revocable && chosen == leaseUnchosen:
+		return 0, false, nil
+	case card.Revocable:
+		if !card.allowsLease(chosen) {
+			return 0, false, errors.New("租约时长不在可选范围内")
+		}
+		return chosen, chosen > 0, nil
+	case chosen > 0 && card.LeaseTTL == 0:
+		return 0, false, errors.New("这条请求不能授予租约（落盘写入每次都要批准）")
+	case chosen >= 0:
+		return min(chosen, card.LeaseTTL), false, nil
+	}
+	return card.LeaseTTL, false, nil
+}
+
+// approvedValue 是封进 v2 box 之前的明文与要随决定下发的租约授权。
+type approvedValue struct {
+	plain  []byte
+	grants []protocol.LeaseGrant
+}
+
+func (a *App) approve(requestID, itemName, field string, chosenLease int) error {
 	if err := a.requireApprover(); err != nil {
 		return err
 	}
@@ -60,6 +100,10 @@ func (a *App) Approve(requestID, itemName, field string) error {
 	if !card.Approvable {
 		return errors.New(card.BlockReason)
 	}
+	leaseTTL, revocable, err := resolveLeaseTTL(card, chosenLease)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(target.SealPublicKey) == "" {
 		return errors.New("这次请求没有传输公钥，请用新版 easyGet 重发")
 	}
@@ -67,65 +111,84 @@ func (a *App) Approve(requestID, itemName, field string) error {
 	if err != nil {
 		return errors.New("请求公钥无法解析")
 	}
-	var value []byte
+	var out approvedValue
 	err = a.withVault(func(v *vault) error {
 		if isCanonicalListItem(target.Item) {
-			value = a.itemListWire(v)
+			out.plain = a.itemListWire(v)
 			return nil
 		}
-		name := strings.TrimSpace(itemName)
-		if name == "" {
-			name = target.Item
-		}
-		item := v.matchItem(name)
-		if item == nil {
-			return errors.New("库里找不到这条凭据")
-		}
-		wanted := releaseField(field, target.Field, item)
-		var rawVal []byte
-		var protoField string
-		if wanted == "note" {
-			rawVal = []byte(item.Note)
-			protoField = protocol.FieldNote
-			if len(rawVal) == 0 {
-				return errors.New("这条没有备注可放")
-			}
-		} else {
-			rawVal = []byte(item.Secret)
-			protoField = protocol.FieldPassword
-			if len(rawVal) == 0 {
-				return errors.New("这条没有密码——若值在备注里，切到「备注」再批准")
-			}
-		}
-		if leaseTTL := card.LeaseTTL; leaseTTL > 0 {
-			encoded, encErr := protocol.EncodeBundlePayload(protocol.BundlePayload{
-				Items: []protocol.BundlePayloadItem{{
-					Env:   safeSingleEnvName(item.Name),
-					Item:  item.Name,
-					Field: protoField,
-					Value: string(rawVal),
-				}},
-				LeaseTTL: leaseTTL,
-			})
-			cli.ClearBytes(rawVal)
-			if encErr != nil {
-				return errors.New("租约载荷编码失败")
-			}
-			value = encoded
-			return nil
-		}
-		value = rawVal
-		return nil
+		var buildErr error
+		out, buildErr = buildApprovedValue(v, target, card, itemName, field, leaseTTL, revocable)
+		return buildErr
 	})
 	if err != nil {
 		return err
 	}
-	envelope, err := boxpayload.Seal(pub, requestID, value)
-	cli.ClearBytes(value)
+	envelope, err := boxpayload.Seal(pub, requestID, out.plain)
+	cli.ClearBytes(out.plain)
 	if err != nil {
 		return errors.New("密封失败")
 	}
+	if len(out.grants) > 0 {
+		return client.decideWithLeases(requestID, envelope, out.grants)
+	}
 	return client.decide(requestID, "approve", envelope)
+}
+
+// buildApprovedValue 在持有 a.mu 时调用：挑条目、挑栏位，按需包成带 lease_id 的 BundlePayload。
+func buildApprovedValue(v *vault, target *pendingView, card approvalCard, itemName, field string, leaseTTL int, revocable bool) (approvedValue, error) {
+	name := strings.TrimSpace(itemName)
+	if name == "" {
+		name = target.Item
+	}
+	item := v.matchItem(name)
+	if item == nil {
+		return approvedValue{}, errors.New("库里找不到这条凭据")
+	}
+	wanted := releaseField(field, target.Field, item)
+	var rawVal []byte
+	var protoField string
+	if wanted == "note" {
+		rawVal = []byte(item.Note)
+		protoField = protocol.FieldNote
+		if len(rawVal) == 0 {
+			return approvedValue{}, errors.New("这条没有备注可放")
+		}
+	} else {
+		rawVal = []byte(item.Secret)
+		protoField = protocol.FieldPassword
+		if len(rawVal) == 0 {
+			return approvedValue{}, errors.New("这条没有密码——若值在备注里，切到「备注」再批准")
+		}
+	}
+	// 请求方要了租约（哪怕批准端只放这一次）就回 BundlePayload，CLI 才能按 lease_ttl 判断。
+	if card.LeaseTTL == 0 {
+		return approvedValue{plain: rawVal}, nil
+	}
+	entry := protocol.BundlePayloadItem{
+		Env:   safeSingleEnvName(item.Name),
+		Item:  item.Name,
+		Field: protoField,
+		Value: string(rawVal),
+	}
+	cli.ClearBytes(rawVal)
+	var grants []protocol.LeaseGrant
+	if revocable {
+		leaseID, err := newLeaseID()
+		if err != nil {
+			return approvedValue{}, errors.New("无法生成租约编号")
+		}
+		entry.LeaseID = leaseID
+		grants = []protocol.LeaseGrant{leaseGrantFor(leaseID, target, item, protoField, leaseTTL)}
+	}
+	encoded, err := protocol.EncodeBundlePayload(protocol.BundlePayload{
+		Items:    []protocol.BundlePayloadItem{entry},
+		LeaseTTL: leaseTTL,
+	})
+	if err != nil {
+		return approvedValue{}, errors.New("租约载荷编码失败")
+	}
+	return approvedValue{plain: encoded, grants: grants}, nil
 }
 
 func safeSingleEnvName(itemName string) string {
