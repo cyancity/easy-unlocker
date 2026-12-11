@@ -16,7 +16,7 @@ func runBatch(settings cli.Settings, configPath string, args []string) (bool, er
 	flags := newCommonFlags("easyGet run", settings)
 	onlyFlag := flagsSetString(flags, "only", "", "comma-separated env or item names from .easyget")
 	itemsFlag := flagsSetString(flags, "items", "", "explicit NAME[=item],... (ignores .easyget)")
-	leaseFlag := flagsSetString(flags, "lease", "", "lease duration (e.g. 15m, 2h, 8h, or 0 for once)")
+	leaseFlag := flagsSetString(flags, "lease", "", "lease duration (e.g. 15m, 2h, 8h, 7d, 30d, or 0 for once)")
 	leaseScope := flagsSetString(flags, "lease-scope", "", "optional scope: \"here\" binds lease to manifest/current directory")
 	allowPartial := flags.Bool("allow-partial", false, "run command even if the phone unchecked some requested items")
 	if err := flags.Parse(flagArgs); err != nil {
@@ -37,7 +37,7 @@ func runBatch(settings cli.Settings, configPath string, args []string) (bool, er
 	}
 	leaseTTL := settings.LeaseTTL
 	if strings.TrimSpace(*leaseFlag) != "" {
-		leaseTTL, err = cli.ParseLeaseDuration(*leaseFlag)
+		leaseTTL, err = cli.ParseLeaseDurationWithMode(*leaseFlag, protocol.LeaseModeRevocable)
 		if err != nil {
 			return false, err
 		}
@@ -67,16 +67,27 @@ func executeRunWithAgent(
 ) (bool, error) {
 	agent := cli.NewAgentClientWithScope(configPath, settings.BrokerURL, settings.PairingToken)
 	resolved := make(map[string]string, len(items))
-	queries := make([]cli.LeaseQuery, len(items))
-	for i, it := range items {
-		queries[i] = cli.LeaseQuery{Env: it.Env, Item: it.Item, Field: it.Field}
-	}
-	if cached, err := agent.Get(queries, cwd); err == nil {
-		for k, v := range cached {
-			resolved[k] = v
+	var pendingLegacy []cli.LeaseQuery
+	for _, it := range items {
+		unlocked, hit, uerr := tryUnlockRevocableLease(settings, configPath, protocol.DeliveryEphemeral, it.Item, it.Field, cwd, flags.purpose)
+		if uerr != nil {
+			return false, uerr
 		}
-	} else if !errors.Is(err, cli.ErrAgentNotRunning) {
-		fmt.Fprintf(os.Stderr, "easyGet: 读取本机租约失败（%v），已回退到正常审批\n", err)
+		if hit {
+			resolved[it.Env] = string(unlocked)
+			cli.ClearBytes(unlocked)
+			continue
+		}
+		pendingLegacy = append(pendingLegacy, cli.LeaseQuery{Env: it.Env, Item: it.Item, Field: it.Field})
+	}
+	if len(pendingLegacy) > 0 {
+		if cached, err := agent.Get(pendingLegacy, cwd); err == nil {
+			for k, v := range cached {
+				resolved[k] = v
+			}
+		} else if !errors.Is(err, cli.ErrAgentNotRunning) {
+			fmt.Fprintf(os.Stderr, "easyGet: 读取本机租约失败（%v），已回退到正常审批\n", err)
+		}
 	}
 
 	var missing []protocol.BundleItem
@@ -98,8 +109,9 @@ func executeRunWithAgent(
 			Delivery:  protocol.DeliveryEphemeral,
 			Items:     missing,
 			LeaseTTL:  leaseTTL,
+			LeaseMode: protocol.LeaseModeRevocable,
 		}
-		raw, err := release(settings, req)
+		raw, resp, err := releaseWithResponse(settings, req)
 		if err != nil {
 			return usedBroker, err
 		}
@@ -117,15 +129,17 @@ func executeRunWithAgent(
 
 		var unapproved []string
 		// Only accept and cache entries that were explicitly requested in `missing`.
-		entriesToCache := make([]cli.LeaseEntryInput, 0, len(missing))
+		entriesToSave := make([]revocableSaveEntry, 0, len(missing))
 		for _, want := range missing {
 			if bi, ok := approvedByEnv[want.Env]; ok {
 				resolved[want.Env] = bi.Value
-				entriesToCache = append(entriesToCache, cli.LeaseEntryInput{
-					Env:   want.Env,
-					Item:  want.Item,
-					Field: want.Field,
-					Value: bi.Value,
+				entriesToSave = append(entriesToSave, revocableSaveEntry{
+					Env:            want.Env,
+					Item:           want.Item,
+					RequestedField: want.Field,
+					ReleasedField:  bi.Field,
+					LeaseID:        bi.LeaseID,
+					Value:          bi.Value,
 				})
 			} else {
 				unapproved = append(unapproved, want.Env)
@@ -136,9 +150,12 @@ func executeRunWithAgent(
 			return usedBroker, errors.New("部分条目未获批准，已取消执行")
 		}
 
-		if bundle.LeaseTTL > 0 && len(entriesToCache) > 0 {
-			if _, _, perr := agent.EnsureAndPut(configPath, entriesToCache, bundle.LeaseTTL, flags.requester, scopeDir); perr != nil {
-				fmt.Fprintf(os.Stderr, "easyGet: 写入本机租约失败（%v），本次仍正常执行，后续将回退到正常审批\n", perr)
+		if bundle.LeaseTTL > 0 && len(entriesToSave) > 0 {
+			legacyEntries := saveRevocableLeases(settings, configPath, protocol.DeliveryEphemeral, scopeDir, bundle.LeaseTTL, resp.Leases, entriesToSave)
+			if len(legacyEntries) > 0 {
+				if _, _, perr := agent.EnsureAndPut(configPath, legacyEntries, bundle.LeaseTTL, flags.requester, scopeDir); perr != nil {
+					fmt.Fprintf(os.Stderr, "easyGet: 写入本机租约失败（%v），本次仍正常执行，后续将回退到正常审批\n", perr)
+				}
 			}
 		}
 	}
