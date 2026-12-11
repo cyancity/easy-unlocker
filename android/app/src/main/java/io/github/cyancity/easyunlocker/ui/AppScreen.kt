@@ -2,7 +2,6 @@ package io.github.cyancity.easyunlocker.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -187,10 +186,14 @@ fun AppScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Tokens.bg).statusBarsPadding().navigationBarsPadding().imePadding()) {
+    Box(Modifier.fillMaxSize()) {
+        AmbientBackdrop()
         Column(
             Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(bottom = if (tabbed) Dimens.navClearance else 0.dp),
         ) {
             if ((state.legacyRecoveryFiles.isNotEmpty() || state.legacyRecoveryDeleteFailedPaths.isNotEmpty()) && state.screen != Screen.Setup) {
@@ -365,32 +368,25 @@ fun AppScreen(
             }
         }
         if (tabbed) {
-            Box(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 18.dp),
-            ) {
-                PillNav(
-                    active = when (state.screen) {
-                        Screen.Pending -> Screen.Pending
-                        Screen.Settings -> Screen.Settings
-                        else -> Screen.Vault
-                    },
-                    pendingCount = state.pendingBadge,
-                    onTab = { tab ->
-                        if (tab == Screen.Pending) onRefresh() else onGo(tab)
-                    },
-                )
-            }
+            EuPillTabBar(
+                selected = when (state.screen) {
+                    Screen.Pending -> EuTab.Pending
+                    Screen.Settings -> EuTab.Settings
+                    else -> EuTab.Vault
+                },
+                pendingCount = state.pendingBadge,
+                onTab = { tab -> if (tab == EuTab.Pending) onRefresh() else onGo(tab.screen) },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
         }
         if (state.toast.isNotBlank()) {
-            Box(
+            EuToast(
+                state.toast,
                 Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = if (tabbed) 96.dp else 32.dp),
-            ) {
-                ToastChip(state.toast)
-            }
+                    .navigationBarsPadding()
+                    .padding(bottom = if (tabbed) EuDimens.tabBar + EuDimens.tabBarBottom + 12.dp else 24.dp),
+            )
         }
         if (sheet != Sheet.None && sheetsAllowed) {
             Box(Modifier.fillMaxSize()) {
