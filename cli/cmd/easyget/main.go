@@ -51,7 +51,7 @@ func run(args []string) error {
 		return nil
 	}
 	if len(args) > 1 && isHelpArg(args[1]) &&
-		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent" || args[0] == "import-env" || args[0] == "put") {
+		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent" || args[0] == "import-env" || args[0] == "put" || args[0] == "mcp") {
 		printHelp()
 		return nil
 	}
@@ -119,6 +119,9 @@ func run(args []string) error {
 		}
 		return err
 	}
+	if args[0] == "mcp" {
+		return runMCP(settings, configPath, args[1:])
+	}
 	if args[0] == "pair" {
 		return runPair(settings, configPath, args[1:])
 	}
@@ -163,13 +166,22 @@ func release(settings cli.Settings, request protocol.Request) ([]byte, error) {
 
 // releaseWithResponse 走完长轮询并返回解封后的明文与完整 Response（含 request_id 与 leases）。
 func releaseWithResponse(settings cli.Settings, request protocol.Request) ([]byte, protocol.Response, error) {
+	return releaseWithResponseContext(context.Background(), settings, request)
+}
+
+// releaseWithResponseContext is releaseWithResponse with caller cancellation preserved.
+func releaseWithResponseContext(parent context.Context, settings cli.Settings, request protocol.Request) ([]byte, protocol.Response, error) {
 	boxKey, err := boxpayload.Generate()
 	if err != nil {
 		return nil, protocol.Response{}, errors.New("无法创建本次传输密钥")
 	}
 	defer boxKey.Clear()
 	request.SealPublicKey = boxKey.PublicBase64()
-	ctx, cancel := cli.RequestContext(request.TTL)
+	ttl := request.TTL
+	if ttl < 1 {
+		ttl = 1
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(ttl+15)*time.Second)
 	defer cancel()
 	client := cli.Client{BrokerURL: settings.BrokerURL, PairingToken: settings.PairingToken, NoProxy: settings.NoProxy}
 	response, err := client.Request(ctx, request)
@@ -184,10 +196,10 @@ func releaseWithResponse(settings cli.Settings, request protocol.Request) ([]byt
 		}
 		return cli.NormalizeSecret(value), response, nil
 	case protocol.StatusDenied:
-		fmt.Fprintln(os.Stdout, "已拒绝：手机端拒绝了本次请求")
+		fmt.Fprintln(os.Stderr, "已拒绝：手机端拒绝了本次请求")
 		return nil, protocol.Response{}, errors.New("request denied")
 	case protocol.StatusExpired:
-		fmt.Fprintln(os.Stdout, "已过期：批准超时")
+		fmt.Fprintln(os.Stderr, "已过期：批准超时")
 		return nil, protocol.Response{}, errors.New("request expired")
 	default:
 		return nil, protocol.Response{}, errors.New("凭据发放失败")

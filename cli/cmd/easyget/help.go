@@ -24,6 +24,7 @@ USAGE
                                                             release to a PROCESS
   easyGet fill <item> --origin <url> --selector <css> --for "<reason>"
                                                             fill a trusted browser form directly
+  easyGet mcp                                               run the metadata-safe MCP stdio server
   easyGet put <item> (--from-file <path> | --stdin | --from-env <ENV>) --for "<reason>"
                                                             store one credential in the vault
   easyGet join <join-link> [--name <label>]                 request push-approved pairing
@@ -199,6 +200,13 @@ EXAMPLES
   # store a token supplied through stdin without putting it in argv
   your-secret-command | easyGet put OPENAI_API_KEY --stdin --category api \
     --for 'store openai token'
+
+MCP (Model Context Protocol)
+  easyGet mcp speaks newline-delimited JSON-RPC 2.0 on stdio. stdout carries MCP
+  messages only; diagnostics go to stderr. The first implementation exposes
+  credentials_list for item names, aliases, cache freshness and active lease
+  metadata. It never exposes a plaintext secret. Execution and write tools are
+  added as separate small changes.
 
 PAIRING
   New machines no longer need the global pairing token copied over.
