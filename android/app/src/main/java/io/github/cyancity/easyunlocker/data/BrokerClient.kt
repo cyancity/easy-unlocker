@@ -218,13 +218,13 @@ class BrokerClient(
                 require(blob.isNotBlank()) { "Broker 返回的库为空" }
                 VaultPull.Fetched(blob, optStringStrict(o, "wrap"), parseRev(o))
             }
-            else -> throw RuntimeException("Broker $code")
+            else -> throw BrokerHttpException(code, "")
         }
 
         internal fun parseVaultPush(code: Int, text: String): VaultPush = when (code) {
             in 200..299 -> VaultPush.Stored(runCatching { parseRev(JSONObject(text)) }.getOrNull())
             409 -> VaultPush.Conflict(runCatching { parseRev(JSONObject(text)) }.getOrNull())
-            else -> throw RuntimeException("Broker $code")
+            else -> throw BrokerHttpException(code, "")
         }
 
         /** rev 是非负整数；老 Broker 不带这个字段，返回 null。 */

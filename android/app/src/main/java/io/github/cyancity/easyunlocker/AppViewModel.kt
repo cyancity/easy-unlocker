@@ -96,7 +96,15 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     loading = false,
     itemLeasePrompt = null,
     openDiskWriteEvent = null,
-    // RED: 旧行为——只清条目和表单
+    pairCode = "",
+    pairCodeExpiresAt = 0,
+    pairCodeRole = "",
+    joinLinkUrl = "",
+    vaultImportPrompt = false,
+    leases = emptyList(),
+    diskWriteEvents = emptyList(),
+    legacyRecoverySheetOpen = false,
+    legacyRecoveryCodeRevealed = "",
 )
 
 data class UiState(

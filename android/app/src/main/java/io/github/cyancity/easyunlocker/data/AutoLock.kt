@@ -102,9 +102,10 @@ class AutoLockController(private val clock: () -> Long) {
      * 返回 true = 后台已超时，该锁。弹层持锁且在宽限内回来的，接着填表，不锁。
      */
     fun onStart(): Boolean {
-        started = 1
-        // RED: 旧行为——不数 Activity，回前台超时就 lockNow 清掉持锁
-        val lock = timer.overdue(clock(), timeout.millis) != null
+        started++
+        if (started > 1) return false
+        // 从选择器回来时先按选文件的宽限判，再收起选择器标记。
+        val lock = due()
         picking = false
         timer.reset()
         return lock
@@ -112,18 +113,17 @@ class AutoLockController(private val clock: () -> Long) {
 
     /** 某个 Activity onStop。只有最后一个停下、且不是转屏之类的配置变更，才开始后台计时。 */
     fun onStop(changingConfigurations: Boolean) {
-        started = 0
-        // RED: 旧行为——选文件时完全不计时，转屏也算切后台
-        if (picking) return
+        started = (started - 1).coerceAtLeast(0)
+        if (started > 0 || changingConfigurations) return
         timer.onBackground(clock())
     }
 
     /** 后台定时器 / 闹钟到点：返回 true = 该锁。 */
-    fun check(): Boolean = inBackground && holds == 0 && timer.overdue(clock(), timeout.millis) != null
+    fun check(): Boolean = inBackground && due()
 
     /** 不改状态地问一句：现在该不该锁（通知点进来、新 ViewModel 起来时用）。 */
     fun dueNow(): Boolean {
-        if (true) return false // RED: 旧行为——点通知不查是否超时
+        if (!inBackground) return false
         val over = timer.overdue(clock(), limit()) ?: return false
         return !(holds > 0 && over < HOLD_GRACE_MS)
     }
@@ -143,7 +143,7 @@ class AutoLockController(private val clock: () -> Long) {
      * 唤醒闹钟该定在哪个 elapsedRealtime：Handler 在深睡里不走，到点必须能把手机叫醒清密钥。
      * 前台或永不返回 null。
      */
-    fun wakeAt(): Long? = null // RED: 旧行为——只有 Handler，没有深睡闹钟
+    fun wakeAt(): Long? = nextCheckIn()?.let { clock() + it }
 
     fun hold() {
         holds++
@@ -199,7 +199,7 @@ class ClipGuard {
 
     /** 锁库：只要还有没清的敏感值就清。 */
     fun onLock(): Boolean {
-        val wipe = false // RED: 旧行为——锁库不清剪贴板
+        val wipe = outstanding
         outstanding = false
         return wipe
     }
@@ -246,6 +246,6 @@ class RemoteLockLatch {
 
 /** 锁着的界面（解锁页 / 建库页）上不许留任何弹层。 */
 object LockedUi {
-    @Suppress("UNUSED_PARAMETER")
-    fun allowsSheets(screen: io.github.cyancity.easyunlocker.Screen): Boolean = true // RED: 旧行为——弹层不随锁库收起
+    fun allowsSheets(screen: io.github.cyancity.easyunlocker.Screen): Boolean =
+        screen != io.github.cyancity.easyunlocker.Screen.Unlock && screen != io.github.cyancity.easyunlocker.Screen.Setup
 }

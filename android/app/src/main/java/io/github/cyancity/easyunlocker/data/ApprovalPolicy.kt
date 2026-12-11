@@ -73,11 +73,11 @@ object ApprovalPolicy {
         isRevocableLease(req) && resolveApprovedLeaseTtl(req, req.selectedLeaseTtl) > 0
 
     /** 落盘与 30 天可吊销租约批准：每次都要强生物识别，不能用密码、系统 PIN 或无认证放行。 */
-    fun requiresBiometricConfirmation(req: PendingRequest): Boolean = isDiskWrite(req)
+    fun requiresBiometricConfirmation(req: PendingRequest): Boolean = isDiskWrite(req) || grantsLease(req)
 
     /** App 里改写已有条目（覆盖值）同样每次要强生物识别；新建不用。 */
     fun checkItemSave(overwriting: Boolean, via: String): String? =
-        null
+        if (overwriting && via != VIA_BIOMETRIC) "覆盖已有条目每次都必须通过指纹确认" else null
 
     /**
      * Maps BiometricPrompt authenticationType to an auditable fail-closed via string.

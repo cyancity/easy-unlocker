@@ -97,6 +97,8 @@ class VaultSyncer(private val repo: VaultRepository) {
         }
         return try {
             block()
+        } catch (e: BrokerHttpException) {
+            if (e.unauthorized) SyncResult.Unauthorized else SyncResult.Failed(e.message?.take(80) ?: "网络错误")
         } catch (e: Exception) {
             SyncResult.Failed(e.message?.take(80) ?: "网络错误")
         }
