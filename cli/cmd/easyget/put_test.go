@@ -139,7 +139,7 @@ func approvePutCmd(t *testing.T, baseURL, approver string, intake boxpayload.Key
 	if err != nil {
 		t.Fatal(err)
 	}
-	decision := protocol.Decision{Decision: "approve", Payload: sealed}
+	decision := protocol.Decision{Decision: "approve", DecisionKind: protocol.DecisionKindPutReceipt, Payload: sealed}
 	if leaseID != "" {
 		decision.LeaseGrants = []protocol.LeaseGrant{{ID: leaseID, Item: payload.Item, Field: payload.Field, RequestedField: payload.Field, TTL: leaseTTL}}
 	}

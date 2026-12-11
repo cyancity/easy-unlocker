@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -87,7 +88,11 @@ type Server struct {
 	intakeKeys map[string]intakeKeyRecord
 	// pendingByKey 按 request_key 索引 pending：断线重连时同 key 续等原请求。
 	pendingByKey map[string]*pendingRequest
+	// consumedPutKeys 在终态后再保留一小段窗口，防止同一密封 put 信封被重放成新 pending。
+	consumedPutKeys map[string]time.Time
 }
+
+const putRequestKeyReplayWindow = 15 * time.Minute
 
 // detachGrace 是断线宽限期：连接断开后 pending 再留这么久等客户端重连，
 // 真取消（Ctrl-C 走人）也最多在手机上多挂这一会儿就自清。
@@ -243,6 +248,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 		maxPending:         defaultMaxPending,
 		pending:            make(map[string]*pendingRequest),
 		pendingByKey:       make(map[string]*pendingRequest),
+		consumedPutKeys:    make(map[string]time.Time),
 		pairCodes:          make(map[string]pairCode),
 		offers:             make(map[string]pairOffer),
 		devices:            make(map[string]deviceRecord),
@@ -407,6 +413,11 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		pk := pendingResultKey(tenant, device.ID, key)
 		s.mu.Lock()
 		if prev, ok := s.pendingByKey[pk]; ok && prev.tenant == tenant && prev.deviceID == device.ID && prev.state == pendingStateWaiting {
+			if prev.request.Mode != request.Mode || prev.request.Item != request.Item {
+				s.mu.Unlock()
+				writeJSON(w, http.StatusConflict, protocol.Response{Status: "conflict", Message: "request_key already used for a different request"})
+				return
+			}
 			prev.detached = false
 			s.mu.Unlock()
 			_ = s.auditRequest(prev, "request_reattached", "", "client reconnected")
@@ -419,6 +430,23 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mu.Unlock()
+
+		if request.Mode == protocol.ModePut {
+			pk := pendingResultKey(tenant, device.ID, key)
+			now := time.Now().UTC()
+			s.mu.Lock()
+			for consumedKey, expires := range s.consumedPutKeys {
+				if !now.Before(expires) {
+					delete(s.consumedPutKeys, consumedKey)
+				}
+			}
+			if expires, consumed := s.consumedPutKeys[pk]; consumed && now.Before(expires) {
+				s.mu.Unlock()
+				writeJSON(w, http.StatusConflict, protocol.Response{Status: "conflict", Message: "put request_key was already consumed"})
+				return
+			}
+			s.mu.Unlock()
+		}
 	}
 
 	now := time.Now().UTC()
@@ -509,13 +537,27 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, protocol.Response{Status: protocol.StatusFailed, Message: "request not found"})
 		return
 	}
-	var decision protocol.Decision
-	if err := decodeJSON(r, &decision); err != nil {
+	defer r.Body.Close()
+	rawDecision, readErr := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
+	if readErr != nil || len(rawDecision) > maxRequestBody {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_decision", Message: "invalid decision body"})
+		return
+	}
+	decision, decodeErr := protocol.DecodeDecisionJSON(rawDecision)
+	if decodeErr != nil {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_decision", Message: "invalid decision body"})
 		return
 	}
 	if decision.Decision != "approve" && decision.Decision != "deny" {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_decision", Message: "invalid decision"})
+		return
+	}
+	if decision.DecisionKind != "" && decision.DecisionKind != protocol.DecisionKindPutReceipt {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_decision", Message: "invalid decision_kind"})
+		return
+	}
+	if decision.DecisionKind == protocol.DecisionKindPutReceipt && decision.Decision != "approve" {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_decision", Message: "put receipt decision kind requires approve"})
 		return
 	}
 	if decision.LeaseGrants != nil {
@@ -528,7 +570,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	pending, issuedLeases, statusCode, reason := s.claimDecisionWithLeases(id, decision.Decision, decision.Sig, r.Header.Get("Authorization"), decision.Payload, decision.LeaseGrants)
+	pending, issuedLeases, statusCode, reason := s.claimDecisionWithLeases(id, decision.Decision, decision.Sig, r.Header.Get("Authorization"), decision.Payload, decision.DecisionKind, decision.LeaseGrants)
 	if statusCode != http.StatusOK {
 		writeJSON(w, statusCode, protocol.Response{Status: "invalid_decision", Message: reason})
 		return
@@ -638,6 +680,7 @@ func (s *Server) expireRequest(pending *pendingRequest) {
 		s.mu.Lock()
 		if current, ok := s.pending[pending.id]; ok && current.state == pendingStateWaiting {
 			s.dropPendingLocked(pending)
+			s.consumePutRequestKeyLocked(pending, time.Now().UTC())
 			s.mu.Unlock()
 			s.sendResult(pending, protocol.Response{Status: protocol.StatusExpired, RequestID: pending.id}, "expired", "ttl elapsed")
 			return
@@ -649,11 +692,11 @@ func (s *Server) expireRequest(pending *pendingRequest) {
 }
 
 func (s *Server) claimDecision(id, decision, signature, authorization, payload string) (*pendingRequest, bool) {
-	pending, _, code, _ := s.claimDecisionWithLeases(id, decision, signature, authorization, payload, nil)
+	pending, _, code, _ := s.claimDecisionWithLeases(id, decision, signature, authorization, payload, "", nil)
 	return pending, code == http.StatusOK
 }
 
-func (s *Server) claimDecisionWithLeases(id, decision, signature, authorization, payload string, leaseGrants []protocol.LeaseGrant) (*pendingRequest, []protocol.LeaseIssued, int, string) {
+func (s *Server) claimDecisionWithLeases(id, decision, signature, authorization, payload, decisionKind string, leaseGrants []protocol.LeaseGrant) (*pendingRequest, []protocol.LeaseIssued, int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pending, ok := s.pending[id]
@@ -673,6 +716,13 @@ func (s *Server) claimDecisionWithLeases(id, decision, signature, authorization,
 	deviceOK := s.approverAuthorizedTenantLocked(authorization, pending.tenant)
 	if !sigOK && !deviceOK {
 		return nil, nil, http.StatusForbidden, "invalid or already used decision"
+	}
+	if decisionKind == protocol.DecisionKindPutReceipt {
+		if decision != "approve" || pending.request.Mode != protocol.ModePut {
+			return nil, nil, http.StatusBadRequest, "put receipt decision kind is only valid for put approvals"
+		}
+	} else if decision == "approve" && pending.request.Mode == protocol.ModePut {
+		return nil, nil, http.StatusBadRequest, "put approval requires decision_kind=put_receipt"
 	}
 	if leaseGrants != nil {
 		if code, reason := checkDecisionLeaseGrantsEligibility(decision, deviceOK, pending.request, pending.deviceID, payload); code != http.StatusOK {
@@ -1402,6 +1452,13 @@ func (s *Server) deviceAuthorized(authorization string) (deviceRecord, bool) {
 	return s.authorizedDeviceLocked(authorization)
 }
 
+func (s *Server) consumePutRequestKeyLocked(pending *pendingRequest, now time.Time) {
+	if pending == nil || pending.request.Mode != protocol.ModePut || pending.key == "" {
+		return
+	}
+	s.consumedPutKeys[pendingResultKey(pending.tenant, pending.deviceID, pending.key)] = now.Add(putRequestKeyReplayWindow)
+}
+
 func (s *Server) finish(pending *pendingRequest, response protocol.Response, event, reason string) {
 	s.mu.Lock()
 	current, ok := s.pending[pending.id]
@@ -1417,6 +1474,7 @@ func (s *Server) finish(pending *pendingRequest, response protocol.Response, eve
 		deviceID = pending.deviceID
 		expires = pending.expires
 		s.dropPendingLocked(pending)
+		s.consumePutRequestKeyLocked(pending, time.Now().UTC())
 	}
 	s.mu.Unlock()
 	if !ok || current != pending {
@@ -1491,6 +1549,7 @@ func (s *Server) detachPending(pending *pendingRequest) {
 		s.mu.Lock()
 		if current, ok := s.pending[pending.id]; ok && current == pending && pending.detached && pending.state == pendingStateWaiting {
 			s.dropPendingLocked(pending)
+			s.consumePutRequestKeyLocked(pending, time.Now().UTC())
 			s.mu.Unlock()
 			_ = s.auditRequest(pending, "request_cancelled", "cancelled", "client detached past grace")
 			return
@@ -1571,7 +1630,14 @@ func decodeJSON(r *http.Request, destination any) error {
 
 func decodeJSONLimit(r *http.Request, destination any, limit int64) error {
 	defer r.Body.Close()
-	decoder := json.NewDecoder(io.LimitReader(r.Body, limit))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > limit {
+		return errors.New("request body too large")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(destination); err != nil {
 		return err

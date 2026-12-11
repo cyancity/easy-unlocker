@@ -1,15 +1,14 @@
 package protocol
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -49,6 +48,7 @@ type PutPayload struct {
 	Category    string   `json:"category"`
 	Field       string   `json:"field"`
 	Value       string   `json:"value"`
+	CreatedAt   int64    `json:"created_at"`
 	Filename    string   `json:"filename,omitempty"`
 	ContentType string   `json:"content_type,omitempty"`
 	OnConflict  string   `json:"on_conflict"`
@@ -65,6 +65,21 @@ func PutBinding(requestKey string) string {
 // IntakeKeyPut 是 POST /v1/vault/intake-key 的请求体。
 type IntakeKeyPut struct {
 	IntakePub string `json:"intake_pub"`
+	// Replace must be explicit when overwriting a different existing tenant key.
+	Replace bool `json:"replace,omitempty"`
+}
+
+var allowedIntakeKeyPutKeys = map[string]bool{"intake_pub": true, "replace": true}
+
+func DecodeIntakeKeyPutJSON(raw []byte) (IntakeKeyPut, error) {
+	if _, err := ParseStrictJSONObject(raw, allowedIntakeKeyPutKeys); err != nil {
+		return IntakeKeyPut{}, err
+	}
+	var body IntakeKeyPut
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return IntakeKeyPut{}, err
+	}
+	return body, nil
 }
 
 // IntakeKeyResponse 是 intake key 查询与登记响应；它只是公钥，不含 vault key 材料。
@@ -103,6 +118,14 @@ func IntakePublicKeyFingerprint(encoded string) (string, error) {
 	n := binary.BigEndian.Uint32(sum[:4]) % 1000000
 	return fmt.Sprintf("%03d %03d", n/1000, n%1000), nil
 }
+
+const (
+	// PutPayloadMaxClockSkewSeconds is the approval-side freshness window. Brokers
+	// cannot read the sealed payload, so approval devices must enforce it in
+	// addition to validating presence/shape here.
+	PutPayloadMaxClockSkewSeconds = 300
+	maxPutPayloadCreatedAt        = 1<<53 - 1
+)
 
 func validConflictPolicy(value string) bool {
 	return value == PutConflictFail || value == PutConflictSkip || value == PutConflictOverwrite
@@ -162,16 +185,18 @@ func (p PutPayload) Validate() error {
 	if len(p.Aliases) > MaxPutAliases {
 		return fmt.Errorf("aliases must have at most %d entries", MaxPutAliases)
 	}
-	seen := map[string]struct{}{strings.ToLower(strings.TrimSpace(p.Item)): {}}
+	seen := []string{strings.TrimSpace(p.Item)}
 	for i, alias := range p.Aliases {
 		if err := validatePutName(alias, "alias"); err != nil {
 			return fmt.Errorf("aliases[%d]: %w", i, err)
 		}
-		key := strings.ToLower(strings.TrimSpace(alias))
-		if _, dup := seen[key]; dup {
-			return fmt.Errorf("aliases[%d]: duplicate item or alias", i)
+		trimmedAlias := strings.TrimSpace(alias)
+		for _, existing := range seen {
+			if strings.EqualFold(existing, trimmedAlias) {
+				return fmt.Errorf("aliases[%d]: duplicate item or alias", i)
+			}
 		}
-		seen[key] = struct{}{}
+		seen = append(seen, trimmedAlias)
 	}
 	switch p.Category {
 	case PutCategoryLogin, PutCategoryTOTP, PutCategoryAPI, PutCategoryToken, PutCategoryDB, PutCategoryKey:
@@ -184,8 +209,11 @@ func (p PutPayload) Validate() error {
 	if !utf8.ValidString(p.Value) || strings.IndexByte(p.Value, 0) >= 0 {
 		return errors.New("value must be UTF-8 without NUL bytes")
 	}
-	if len(p.Value) == 0 {
+	if len(p.Value) == 0 || strings.TrimSpace(p.Value) == "" {
 		return errors.New("value is required")
+	}
+	if p.CreatedAt <= 0 || p.CreatedAt > maxPutPayloadCreatedAt {
+		return errors.New("created_at is invalid")
 	}
 	if len(p.Value) > MaxPutPlaintextBytes {
 		return fmt.Errorf("value must be at most %d bytes", MaxPutPlaintextBytes)
@@ -205,6 +233,23 @@ func (p PutPayload) Validate() error {
 		return errors.New("on_conflict must be fail, skip or overwrite")
 	}
 	return validateNoControl(p.Origin, "origin", 128)
+}
+
+// ValidatePutPayloadFreshness is the approval-side replay window check. The
+// payload shape validation cannot know the approver's clock, so callers that
+// open a sealed put payload must invoke this before writing anything.
+func ValidatePutPayloadFreshness(p PutPayload, nowUnix int64) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	delta := nowUnix - p.CreatedAt
+	if delta < 0 {
+		delta = -delta
+	}
+	if delta > PutPayloadMaxClockSkewSeconds {
+		return errors.New("put payload is outside the freshness window")
+	}
+	return nil
 }
 
 // ValidatePutPayloadForRequest is the approval-side cross-check against the
@@ -235,24 +280,32 @@ func EncodePutPayload(p PutPayload) ([]byte, error) {
 	if p.OnConflict == "" {
 		p.OnConflict = PutConflictFail
 	}
+	if p.CreatedAt == 0 {
+		p.CreatedAt = time.Now().Unix()
+	}
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
 	return json.Marshal(p)
 }
 
-// decodePutJSON 严格解析单个 JSON 对象：拒绝未知字段、类型不符与尾随数据。
-func decodePutJSON(raw []byte, out any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
+var allowedPutPayloadKeys = map[string]bool{
+	"v": true, "kind": true, "item": true, "aliases": true, "category": true,
+	"field": true, "value": true, "created_at": true, "filename": true,
+	"content_type": true, "on_conflict": true, "origin": true,
+}
+
+var allowedPutReceiptKeys = map[string]bool{
+	"v": true, "kind": true, "item": true, "field": true, "action": true,
+	"vault_rev": true, "lease_id": true, "lease_ttl": true,
+}
+
+// decodePutJSON 严格解析单个 JSON 对象：先区分大小写拒绝未知键，再按目标类型解码。
+func decodePutJSON(raw []byte, out any, allowed map[string]bool) error {
+	if _, err := ParseStrictJSONObject(raw, allowed); err != nil {
 		return err
 	}
-	var trailing json.RawMessage
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return errors.New("trailing JSON data")
-	}
-	return nil
+	return json.Unmarshal(raw, out)
 }
 
 // DecodePutPayload strictly parses an opened payload. Unknown fields are rejected so a
@@ -262,7 +315,7 @@ func DecodePutPayload(raw []byte) (PutPayload, error) {
 		return PutPayload{}, errors.New("payload must be valid UTF-8")
 	}
 	var p PutPayload
-	if err := decodePutJSON(raw, &p); err != nil {
+	if err := decodePutJSON(raw, &p, allowedPutPayloadKeys); err != nil {
 		return PutPayload{}, errors.New("payload is not a valid put JSON")
 	}
 	if err := p.Validate(); err != nil {
@@ -337,7 +390,7 @@ func DecodePutReceipt(raw []byte) (PutReceipt, error) {
 		return PutReceipt{}, errors.New("receipt must be valid UTF-8")
 	}
 	var r PutReceipt
-	if err := decodePutJSON(raw, &r); err != nil {
+	if err := decodePutJSON(raw, &r, allowedPutReceiptKeys); err != nil {
 		return PutReceipt{}, errors.New("payload is not a valid put receipt JSON")
 	}
 	if err := r.Validate(); err != nil {
