@@ -108,13 +108,14 @@ async function submitAdd() {
   if (dup) { addError(`库里已经有「${dup.key}」，换个名称。`); $("add-name").focus(); return; }
   if (!secret.trim()) { addError(`${catOf(cat).secret}不能为空。`); $("add-secret").focus(); return; }
   addError("");
-  const seq = addSeq;
+  let seq = addSeq;
   setAddSaving(true);
   const stale = () => seq !== addSeq || gated();
   try {
     const it = await B.addItem({ name, category: cat, secret, username: v("add-user").trim(), site: v("add-site").trim(), purpose: v("add-purpose").trim() });
     if (stale()) return;
     dropAdd();
+    seq = addSeq; // 关面板是这次保存自己做的，换代后接着认这次结果；之后再锁库或重开面板仍会作废它
     lib.added.add(it.key || name);
     lib.q = "";
     if (lib.cat !== "all" && lib.cat !== cat) lib.cat = "all";

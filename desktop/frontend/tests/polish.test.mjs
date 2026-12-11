@@ -146,6 +146,10 @@ test("添加面板：在详情栏原位打开，保存后新行挂刚加，值�
   await page.click("#add-save");
   await page.waitForSelector('[data-sel="NEW_DEMO_KEY"] .chip.ok');
   assert.match(await page.locator('[data-sel="NEW_DEMO_KEY"]').innerText(), /刚加/);
+  // 保存后选中新条目、详情是它、弹成功提示（R2-1：之前代次判断误把自己的结果当过期丢掉）。
+  await page.waitForFunction(() => lib.sel === "NEW_DEMO_KEY");
+  await page.waitForFunction(() => /NEW_DEMO_KEY/.test(document.querySelector("#lib-detail h2")?.textContent || ""));
+  await page.waitForFunction(() => [...document.querySelectorAll("#toast-root .toast")].some((t) => /已添加/.test(t.textContent)));
   assert.equal(await page.locator(".add-panel").count(), 0);
   assert.ok(!(await page.evaluate(() => document.body.innerHTML.includes("demo-typed-value"))), "保存后值还留在页面上");
   const add = await page.evaluate(() => window.__mockLog.filter((x) => x[0] === "add-item").pop());
@@ -257,5 +261,20 @@ test("添加面板：点列表行关面板时，「添加」按钮不再是按�
   assert.equal(await page.locator('.lib-top [data-act="add"]').getAttribute("aria-pressed"), "true");
   await page.click("#lib-list .row");
   assert.equal(await page.locator('.lib-top [data-act="add"]').getAttribute("aria-pressed"), "false");
+  await context.close();
+});
+
+test("添加面板：空库手动添加第一条后，切回列表态，出现搜索框并选中它（R2-1）", async () => {
+  const { page, errors, context } = await openApp(browser, { mock: { fixture: "empty" } });
+  await nav(page, "library");
+  await page.click('#lib-list [data-act="add"]');
+  await page.selectOption("#add-cat", "api");
+  await page.fill("#add-name", "FIRST_KEY");
+  await page.fill("#add-secret", "demo-typed-value");
+  await page.click("#add-save");
+  await page.waitForSelector("#lib-q", { timeout: 3000 });
+  await page.waitForFunction(() => lib.sel === "FIRST_KEY");
+  assert.ok(!(await page.evaluate(() => document.body.innerHTML.includes("demo-typed-value"))));
+  assert.deepEqual(errors, []);
   await context.close();
 });
