@@ -51,12 +51,15 @@ fun AndroidComposeTestRule<*, out ComponentActivity>.shoot(
         val v by current
         ShotFrame(v) { content(v) }
     }
+    val log = File(shotsDir(), "progress.log")
     variants.forEach { v ->
+        log.appendText("${System.currentTimeMillis()} start $name-${v.tag}\n")
         current.value = v
         waitForIdle()
         mainClock.advanceTimeBy(1000)
         waitForIdle()
         capture(v, File(shotsDir(), "$name-${v.tag}.png"))
+        log.appendText("${System.currentTimeMillis()} done $name-${v.tag}\n")
     }
 }
 
