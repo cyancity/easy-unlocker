@@ -60,6 +60,8 @@ fun SettingsPane(
     state: UiState,
     onGateways: () -> Unit,
     onDevices: () -> Unit,
+    onLeases: () -> Unit,
+    onDiskWrites: () -> Unit,
     onHistory: () -> Unit,
     onExport: () -> Unit,
     onImport: () -> Unit,
@@ -96,6 +98,16 @@ fun SettingsPane(
                         else -> "${state.devices.size} 台已配对"
                     },
                     onClick = onDevices,
+                )
+                SettingRow(
+                    label = "已授权租约",
+                    value = if (state.leases.isEmpty()) "查看与一键吊销" else "${state.leases.size} 条活跃",
+                    onClick = onLeases,
+                )
+                SettingRow(
+                    label = "落盘记录",
+                    value = if (state.diskWriteEvents.isEmpty()) "近 7 天审计" else "${state.diskWriteEvents.size} 条",
+                    onClick = onDiskWrites,
                 )
                 SettingRow(
                     label = "指纹封存",
@@ -1097,6 +1109,7 @@ fun DevicesPane(
     onDismissCode: () -> Unit,
     onGenerateJoinLink: (Boolean) -> Unit,
     onDeleteJoinLink: () -> Unit,
+    onOpenLeases: () -> Unit,
     onToast: (String) -> Unit,
 ) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -1129,6 +1142,29 @@ fun DevicesPane(
                 onDelete = onDeleteJoinLink,
                 onToast = onToast,
             )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 16.dp)
+                    .clip(RoundedCornerShape(Dimens.rCard))
+                    .background(Tokens.surface)
+                    .border(1.dp, Tokens.border, RoundedCornerShape(Dimens.rCard))
+                    .clickable(role = Role.Button, onClick = onOpenLeases)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("已授权租约", color = Tokens.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (state.leases.isEmpty()) "按设备查看或一键吊销 30 天免认证租约" else "当前 ${state.leases.size} 条活跃租约 · 点击管理与吊销",
+                        color = Tokens.muted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+                Icon(UnlockerIcons.Chevron, contentDescription = null, tint = Tokens.dim, modifier = Modifier.size(15.dp))
+            }
             if (state.pairCode.isNotBlank()) {
                 Text(
                     if (state.pairCodeRole == "approver") "一次性配对码 · 桌面批准端" else "一次性配对码",

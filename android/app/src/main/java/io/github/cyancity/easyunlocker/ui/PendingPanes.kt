@@ -181,6 +181,7 @@ fun PendingPane(
                                     LeaseSelectorBlock(
                                         choices = singleLeases,
                                         selectedTtl = req.selectedLeaseTtl,
+                                        revocable = ApprovalPolicy.isRevocableLease(req),
                                         onSelect = { ttl -> onSelectLease(req.request_id, ttl) },
                                     )
                                 }
@@ -243,9 +244,10 @@ fun PendingPane(
             val ready = chosen != null &&
                 if (field == VaultField.NOTE) chosen.note.isNotBlank() else chosen.secret.isNotBlank()
             val diskWrite = ApprovalPolicy.isDiskWrite(req)
+            val leaseSuffix = if (!diskWrite && req.selectedLeaseTtl > 0) " · ${BundleWire.formatLeaseDuration(req.selectedLeaseTtl)}免批" else ""
             ActionsColumn {
                 PrimaryButton(
-                    if (diskWrite) "指纹确认写入磁盘" else "放出（不落盘）",
+                    if (diskWrite) "指纹确认写入磁盘" else "放出（不落盘）$leaseSuffix",
                     enabled = ready,
                     onClick = { onApprove(req.request_id) },
                 )

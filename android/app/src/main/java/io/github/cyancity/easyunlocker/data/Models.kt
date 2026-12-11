@@ -33,6 +33,76 @@ object Delivery {
     const val EPHEMERAL = "ephemeral"
 }
 
+/** 第三期可吊销 2-of-2 租约模式常量，与 internal/protocol/lease.go 对齐。 */
+object LeaseMode {
+    const val REVOCABLE = "revocable"
+    const val NO_DISK = "no_disk"
+}
+
+/** 批准端随 POST /v1/decision/{id} 下发的一条可吊销租约授权。 */
+data class LeaseGrant(
+    val id: String,
+    val item: String,
+    val vaultItem: String = "",
+    val vaultItemId: String = "",
+    val field: String = "",
+    val requestedField: String = "",
+    val ttl: Int,
+)
+
+/** GET /v1/leases 返回的活跃租约视图（永不含 broker_share）。 */
+data class ActiveLease(
+    val id: String,
+    val deviceId: String,
+    val deviceName: String = "",
+    val item: String,
+    val vaultItem: String = "",
+    val vaultItemId: String = "",
+    val field: String = "",
+    val requestedField: String = "",
+    val mode: String = LeaseMode.NO_DISK,
+    val createdAt: String = "",
+    val expiresAt: String = "",
+    val lastUsedAt: String = "",
+    val useCount: Int = 0,
+) {
+    fun remainingDays(nowMillis: Long = System.currentTimeMillis()): Int {
+        val exp = runCatching { java.time.Instant.parse(expiresAt) }.getOrNull() ?: return 0
+        val diff = exp.toEpochMilli() - nowMillis
+        if (diff <= 0L) return 0
+        return ((diff + 86_400_000L - 1L) / 86_400_000L).toInt().coerceAtLeast(1)
+    }
+
+    fun remainingLabel(nowMillis: Long = System.currentTimeMillis()): String {
+        val exp = runCatching { java.time.Instant.parse(expiresAt) }.getOrNull() ?: return "已过期"
+        val diffSec = (exp.toEpochMilli() - nowMillis) / 1000L
+        if (diffSec <= 0L) return "已过期"
+        return when {
+            diffSec >= 86_400L -> "剩余 ${(diffSec + 86_399L) / 86_400L} 天"
+            diffSec >= 3_600L -> "剩余 ${(diffSec + 3_599L) / 3_600L} 小时"
+            diffSec >= 60L -> "剩余 ${(diffSec + 59L) / 60L} 分钟"
+            else -> "剩余 ${diffSec} 秒"
+        }
+    }
+}
+
+/** GET /v1/device/disk-write-events{,/{id}} 返回的落盘审计事件。 */
+data class DiskWriteEvent(
+    val id: String,
+    val requestId: String,
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val item: String,
+    val path: String,
+    val envKey: String = "",
+    val status: String = "confirmed",
+    val approvedAt: String = "",
+    val writtenAt: String = "",
+    val createdAt: String = "",
+) {
+    val isUnconfirmed: Boolean get() = status.trim().lowercase() == "unconfirmed"
+}
+
 /**
  * CLI 请求「列出条目名」用的保留条目名，与 `cli/items.go` 的 ReservedListItem 必须一致。
  *
@@ -173,8 +243,14 @@ data class PendingRequest(
     val cert_ttl: Int = 0,
     /** 批量请求（#bundle）携带的条目映射。 */
     val items: List<BundleRequestItem> = emptyList(),
-    /** 请求方申请的本机内存租约时长（秒）；0 = 仅这次。 */
+    /** 请求方申请的租约时长（秒）；0 = 仅这次。 */
     val lease_ttl: Int = 0,
+    /** 租约模式：revocable = 第三期 2-of-2 可吊销租约（最高 30 天，仅不落盘）。 */
+    val leaseMode: String? = null,
+    /** 发起方设备 ID（来自已配对 requester 令牌；全局 pairing token 为空）。 */
+    val deviceId: String = "",
+    /** 发起方设备名。 */
+    val deviceName: String = "",
     val selectedItemId: String? = null,
     /** 本地选择：这次放出密码（password）还是备注（note）。不来自网关。 */
     val selectedField: String? = null,

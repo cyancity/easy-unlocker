@@ -5,10 +5,13 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 class BrokerClient(
     var brokerUrl: String,
     var deviceToken: String,
+    private val connectTimeoutMs: Int = 15000,
+    private val readTimeoutMs: Int = 15000,
 ) : VaultRemote {
     fun pair(pairingToken: String, name: String, vaultId: String = ""): String {
         val body = JSONObject().put("name", name).put("vault_id", vaultId).toString()
@@ -26,10 +29,51 @@ class BrokerClient(
         request("POST", "/v1/device/push-token", JSONObject().put("token", pushToken).toString(), deviceToken)
     }
 
-    fun decide(requestId: String, decision: String, payload: String?) {
-        val body = JSONObject().put("decision", decision)
-        if (!payload.isNullOrBlank()) body.put("payload", payload)
-        request("POST", "/v1/decision/$requestId", body.toString(), deviceToken)
+    fun decide(requestId: String, decision: String, payload: String?, leaseGrants: List<LeaseGrant> = emptyList()) {
+        val body = buildDecisionBody(decision, payload, leaseGrants)
+        request("POST", "/v1/decision/$requestId", body, deviceToken)
+    }
+
+    /** 拉取本租户活跃租约列表（可按 deviceId 过滤），响应永不含 broker_share。 */
+    fun leases(deviceId: String? = null): List<ActiveLease> {
+        val clean = deviceId?.trim().orEmpty()
+        val path = if (clean.isNotEmpty()) {
+            "/v1/leases?device_id=${URLEncoder.encode(clean, "UTF-8")}"
+        } else {
+            "/v1/leases"
+        }
+        val raw = request("GET", path, null, deviceToken)
+        return parseLeasesJson(raw)
+    }
+
+    /** 一键吊销单条 / 整机 / 某条目 / 全部租约，返回被吊销条数。 */
+    fun revokeLease(
+        id: String? = null,
+        deviceId: String? = null,
+        vaultItemId: String? = null,
+        all: Boolean = false,
+    ): Int {
+        val body = buildLeaseRevokeBody(id = id, deviceId = deviceId, vaultItemId = vaultItemId, all = all)
+        val raw = request("POST", "/v1/leases/revoke", body, deviceToken)
+        return JSONObject(raw).optInt("revoked", 0)
+    }
+
+    /** 拉取近 7 天最多 50 条落盘审计事件（倒序）。 */
+    fun diskWriteEvents(): List<DiskWriteEvent> {
+        val raw = request("GET", "/v1/device/disk-write-events", null, deviceToken)
+        return parseDiskWriteEventsJson(raw)
+    }
+
+    /** 拉取单条落盘审计事件详情；非法 ID 直接拦截不发网络请求，不存在返回 null。 */
+    fun diskWriteEvent(id: String): DiskWriteEvent? {
+        if (!isValidEventId(id)) return null
+        val path = "/v1/device/disk-write-events/$id"
+        val (code, text) = exchange("GET", path, null, deviceToken)
+        return when (code) {
+            404 -> null
+            in 200..299 -> parseDiskWriteEventJson(text)
+            else -> throw RuntimeException("Broker $code $text")
+        }
     }
 
     /**
@@ -160,6 +204,11 @@ class BrokerClient(
     }
 
     companion object {
+        private val EVENT_ID_RE = Regex("^[A-Za-z0-9_-]{1,128}$")
+
+        /** 严格白名单校验落盘事件 ID：仅允许 1..128 位 ASCII 字母/数字/_/-，拦截 . / .. / 斜杠 / 百分号 / 空白与控制字符。 */
+        fun isValidEventId(id: String): Boolean = EVENT_ID_RE.matches(id)
+
         internal fun parseVaultPull(code: Int, text: String): VaultPull = when (code) {
             304 -> VaultPull.NotModified
             404 -> VaultPull.Missing
@@ -190,11 +239,120 @@ class BrokerClient(
         private fun optStringStrict(o: JSONObject, key: String): String =
             (o.opt(key) as? String).orEmpty()
 
+        internal fun buildDecisionBody(
+            decision: String,
+            payload: String?,
+            leaseGrants: List<LeaseGrant> = emptyList(),
+        ): String {
+            val body = JSONObject().put("decision", decision)
+            if (!payload.isNullOrBlank()) body.put("payload", payload)
+            if (leaseGrants.isNotEmpty()) {
+                val arr = JSONArray()
+                leaseGrants.forEach { g ->
+                    val o = JSONObject()
+                        .put("id", g.id)
+                        .put("item", BundleWire.truncateUtf8Bytes(g.item, BundleWire.MAX_ITEM_NAME_BYTES))
+                        .put("ttl", g.ttl)
+                    if (g.vaultItem.isNotBlank()) {
+                        o.put("vault_item", BundleWire.truncateUtf8Bytes(g.vaultItem, BundleWire.MAX_ITEM_NAME_BYTES))
+                    }
+                    if (g.vaultItemId.isNotBlank()) {
+                        o.put("vault_item_id", BundleWire.truncateUtf8Bytes(g.vaultItemId, BundleWire.MAX_VAULT_ITEM_ID_BYTES))
+                    }
+                    if (g.field.isNotBlank()) o.put("field", g.field)
+                    if (g.requestedField.isNotBlank()) o.put("requested_field", g.requestedField)
+                    arr.put(o)
+                }
+                body.put("lease_grants", arr)
+            }
+            return body.toString()
+        }
+
+        internal fun buildLeaseRevokeBody(
+            id: String? = null,
+            deviceId: String? = null,
+            vaultItemId: String? = null,
+            all: Boolean = false,
+        ): String {
+            val idVal = id?.trim().orEmpty()
+            val devVal = deviceId?.trim().orEmpty()
+            val itemVal = vaultItemId?.trim().orEmpty()
+            require(all || idVal.isNotEmpty() || devVal.isNotEmpty() || itemVal.isNotEmpty()) {
+                "吊销租约至少需要一个筛选条件或 all=true"
+            }
+            val body = JSONObject()
+            if (idVal.isNotEmpty()) body.put("id", idVal)
+            if (devVal.isNotEmpty()) body.put("device_id", devVal)
+            if (itemVal.isNotEmpty()) body.put("vault_item_id", itemVal)
+            if (all) body.put("all", true)
+            return body.toString()
+        }
+
+        internal fun parseLeasesJson(raw: String): List<ActiveLease> {
+            val arr = JSONObject(raw).optJSONArray("leases") ?: JSONArray()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = optStringStrict(o, "id")
+                    if (id.isBlank()) continue
+                    add(
+                        ActiveLease(
+                            id = id,
+                            deviceId = optStringStrict(o, "device_id"),
+                            deviceName = optStringStrict(o, "device_name"),
+                            item = optStringStrict(o, "item"),
+                            vaultItem = optStringStrict(o, "vault_item"),
+                            vaultItemId = optStringStrict(o, "vault_item_id"),
+                            field = optStringStrict(o, "field"),
+                            requestedField = optStringStrict(o, "requested_field"),
+                            mode = optStringStrict(o, "mode").ifBlank { LeaseMode.NO_DISK },
+                            createdAt = optStringStrict(o, "created_at"),
+                            expiresAt = optStringStrict(o, "expires_at"),
+                            lastUsedAt = optStringStrict(o, "last_used_at"),
+                            useCount = o.optInt("use_count", 0),
+                        )
+                    )
+                }
+            }
+        }
+
+        internal fun parseDiskWriteEventsJson(raw: String): List<DiskWriteEvent> {
+            val arr = JSONObject(raw).optJSONArray("events") ?: JSONArray()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    parseDiskWriteEventObject(o)?.let { add(it) }
+                }
+            }
+        }
+
+        internal fun parseDiskWriteEventJson(raw: String): DiskWriteEvent? =
+            parseDiskWriteEventObject(JSONObject(raw))
+
+        private fun parseDiskWriteEventObject(o: JSONObject): DiskWriteEvent? {
+            val id = optStringStrict(o, "id")
+            if (id.isBlank()) return null
+            return DiskWriteEvent(
+                id = id,
+                requestId = optStringStrict(o, "request_id"),
+                deviceId = optStringStrict(o, "device_id"),
+                deviceName = optStringStrict(o, "device_name"),
+                item = optStringStrict(o, "item"),
+                path = optStringStrict(o, "path"),
+                envKey = optStringStrict(o, "env_key"),
+                status = optStringStrict(o, "status").ifBlank { "confirmed" },
+                approvedAt = optStringStrict(o, "approved_at"),
+                writtenAt = optStringStrict(o, "written_at"),
+                createdAt = optStringStrict(o, "created_at"),
+            )
+        }
+
         internal fun parsePendingJson(raw: String): List<PendingRequest> {
             val arr = JSONArray(raw)
             return buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
+                    val leaseMode = optStringStrict(o, "lease_mode").trim().takeIf { it.isNotEmpty() }
                     add(
                         PendingRequest(
                             request_id = optStringStrict(o, "request_id"),
@@ -213,7 +371,10 @@ class BrokerClient(
                             ssh_user = optStringStrict(o, "ssh_user"),
                             cert_ttl = o.optInt("cert_ttl"),
                             items = parseBundleItems(o.optJSONArray("items")),
-                            lease_ttl = BundleWire.clampLeaseTtl(o.optInt("lease_ttl")),
+                            lease_ttl = BundleWire.clampLeaseTtl(o.optInt("lease_ttl"), leaseMode),
+                            leaseMode = leaseMode,
+                            deviceId = optStringStrict(o, "device_id"),
+                            deviceName = optStringStrict(o, "device_name"),
                         )
                     )
                 }
@@ -247,8 +408,8 @@ class BrokerClient(
         val url = URL(brokerUrl.trimEnd('/') + path)
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = 15000
-            readTimeout = 15000
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             setRequestProperty("Authorization", "Bearer $bearer")
             if (body != null) {
                 doOutput = true

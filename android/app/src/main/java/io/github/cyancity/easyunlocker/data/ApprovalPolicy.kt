@@ -25,15 +25,39 @@ object ApprovalPolicy {
         return req.delivery.trim().lowercase() != Delivery.EPHEMERAL
     }
 
-    fun effectiveMaxLeaseTtl(req: PendingRequest): Int {
-        if (isDiskWrite(req) || req.mode == "sign" || ReservedItem.isListRequest(req.item)) {
-            return 0
-        }
-        return BundleWire.clampLeaseTtl(req.lease_ttl)
+    /** easyGet fill 面向外部网页 DOM，不纳入免认证租约。 */
+    fun isFillRequest(req: PendingRequest): Boolean {
+        val target = req.target.trim().lowercase()
+        return target.startsWith("browser-fill:") || target.startsWith("fill:")
     }
 
-    fun leaseOptionsFor(req: PendingRequest): List<Pair<Int, String>> =
-        BundleWire.leaseOptionsFor(effectiveMaxLeaseTtl(req))
+    /** 仅当 mode=="write"、已配对设备(deviceId 非空)、lease_mode=="revocable"、不落盘且非 fill/#items 时允许签发可吊销租约（最高 30 天）。 */
+    fun isRevocableLease(req: PendingRequest): Boolean =
+        req.mode == "write" &&
+            req.deviceId.isNotBlank() &&
+            BundleWire.isRevocableMode(req.leaseMode) &&
+            !isDiskWrite(req) &&
+            !ReservedItem.isListRequest(req.item) &&
+            !isFillRequest(req)
+
+    fun effectiveMaxLeaseTtl(req: PendingRequest): Int {
+        if (req.mode != "write" || isDiskWrite(req) || ReservedItem.isListRequest(req.item) || isFillRequest(req)) {
+            return 0
+        }
+        if (BundleWire.isRevocableMode(req.leaseMode) && req.deviceId.isBlank()) {
+            return 0
+        }
+        return BundleWire.clampLeaseTtl(req.lease_ttl, req.leaseMode)
+    }
+
+    /** 审批卡默认选中的租约时长：revocable 为 min(req.lease_ttl, 2592000)，落盘/fill/ssh 恒为 0。 */
+    fun defaultLeaseTtl(req: PendingRequest): Int = effectiveMaxLeaseTtl(req)
+
+    fun leaseOptionsFor(req: PendingRequest): List<Pair<Int, String>> {
+        val max = effectiveMaxLeaseTtl(req)
+        if (max <= 0) return emptyList()
+        return BundleWire.leaseOptionsFor(max, if (isRevocableLease(req)) LeaseMode.REVOCABLE else null)
+    }
 
     fun resolveApprovedLeaseTtl(req: PendingRequest, selectedTtl: Int): Int {
         val maxLease = effectiveMaxLeaseTtl(req)

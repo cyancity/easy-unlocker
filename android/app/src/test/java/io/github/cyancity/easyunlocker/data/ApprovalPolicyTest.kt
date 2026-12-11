@@ -195,4 +195,78 @@ class ApprovalPolicyTest {
         assertEquals("/srv/app/.env#WEBHOOK_SECRET", ApprovalPolicy.diskTargetLabel("/srv/app/.env#WEBHOOK_SECRET"))
         assertTrue(ApprovalPolicy.diskTargetLabel("   ").isNotBlank())
     }
+
+    @Test
+    fun revocable30DayLeaseOptionsOnlyAllowedForEphemeralNonFillNonSshRequests() {
+        val revocable30d = PendingRequest(
+            request_id = "r-30d",
+            item = "OPENAI_API_KEY",
+            mode = "write",
+            delivery = Delivery.EPHEMERAL,
+            lease_ttl = BundleWire.MAX_REVOCABLE_LEASE_TTL_SECONDS,
+            leaseMode = LeaseMode.REVOCABLE,
+            deviceId = "dev-1",
+        )
+        assertTrue(ApprovalPolicy.isRevocableLease(revocable30d))
+        assertEquals(2592000, ApprovalPolicy.effectiveMaxLeaseTtl(revocable30d))
+        assertEquals(2592000, ApprovalPolicy.defaultLeaseTtl(revocable30d))
+        val options = ApprovalPolicy.leaseOptionsFor(revocable30d)
+        assertEquals(
+            listOf(
+                0 to "仅这次",
+                7200 to "2 小时",
+                28800 to "8 小时",
+                2592000 to "30 天（仅不落盘）",
+            ),
+            options,
+        )
+
+        // Default selection clamps excessive requested TTL to 2592000.
+        val excessive = revocable30d.copy(lease_ttl = 9_999_999)
+        assertEquals(2592000, ApprovalPolicy.defaultLeaseTtl(excessive))
+        assertEquals(2592000, ApprovalPolicy.resolveApprovedLeaseTtl(excessive, 9_999_999))
+
+        // Shorter requested TTL (e.g. 7 days) is preserved as upper bound & default.
+        val sevenDays = revocable30d.copy(lease_ttl = 7 * 86400)
+        assertEquals(7 * 86400, ApprovalPolicy.defaultLeaseTtl(sevenDays))
+        assertEquals(listOf(0, 7200, 28800, 7 * 86400), ApprovalPolicy.leaseOptionsFor(sevenDays).map { it.first })
+
+        // Legacy non-revocable request remains capped at 8 hours (28800s).
+        val legacy = revocable30d.copy(leaseMode = null)
+        assertFalse(ApprovalPolicy.isRevocableLease(legacy))
+        assertEquals(28800, ApprovalPolicy.effectiveMaxLeaseTtl(legacy))
+        assertEquals(listOf(0, 900, 7200, 28800), ApprovalPolicy.leaseOptionsFor(legacy).map { it.first })
+    }
+
+    @Test
+    fun diskWriteFillSshListGlobalPairingTokenAndNonWriteModeStrictlyForbidRevocableLease() {
+        val base = PendingRequest(
+            request_id = "r-base",
+            item = "API_KEY",
+            mode = "write",
+            delivery = Delivery.EPHEMERAL,
+            lease_ttl = BundleWire.MAX_REVOCABLE_LEASE_TTL_SECONDS,
+            leaseMode = LeaseMode.REVOCABLE,
+            deviceId = "dev-1",
+        )
+        val forbidden = listOf(
+            base.copy(delivery = Delivery.FILE, target = "/app/.env"),
+            base.copy(delivery = "", target = "/app/.env"),
+            base.copy(delivery = "env_file", target = "/app/.env#API_KEY"),
+            base.copy(target = "browser-fill:https://example.com"),
+            base.copy(target = "fill:https://example.com"),
+            base.copy(mode = "sign", target = ""),
+            base.copy(mode = "", target = ""),
+            base.copy(mode = "read", target = ""),
+            base.copy(deviceId = "", target = ""),
+            base.copy(deviceId = "   ", target = ""),
+            base.copy(item = ReservedItem.LIST, target = ""),
+        )
+        forbidden.forEach { req ->
+            assertFalse("Expected revocable lease forbidden for $req", ApprovalPolicy.isRevocableLease(req))
+            assertEquals("Expected max lease 0 for $req", 0, ApprovalPolicy.effectiveMaxLeaseTtl(req))
+            assertTrue("Expected empty lease options for $req", ApprovalPolicy.leaseOptionsFor(req).isEmpty())
+            assertEquals("Expected resolved lease 0 for $req", 0, ApprovalPolicy.resolveApprovedLeaseTtl(req, 2592000))
+        }
+    }
 }

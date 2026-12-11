@@ -97,6 +97,16 @@ fun AppScreen(
     onRevokeDevice: (String, PairedDevice) -> Unit,
     onToast: (String) -> Unit,
     onOpenDevices: () -> Unit,
+    onOpenLeases: () -> Unit,
+    onRefreshLeases: () -> Unit,
+    onRevokeSingleLease: (String) -> Unit,
+    onRevokeDeviceLeases: (String) -> Unit,
+    onRevokeAllLeases: () -> Unit,
+    onRevokeItemLeases: (String) -> Unit,
+    onDismissItemLeasePrompt: () -> Unit,
+    onOpenDiskWrites: () -> Unit,
+    onRefreshDiskWrites: () -> Unit,
+    onOpenDiskWriteDetail: (String) -> Unit,
     onOpenHistory: (String) -> Unit,
     onRemember: (Boolean) -> Unit,
     onApprove: (String) -> Unit,
@@ -130,12 +140,14 @@ fun AppScreen(
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
 
-    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || sheet != Sheet.None || state.legacyRecoverySheetOpen) {
+    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoverySheetOpen || state.itemLeasePrompt != null) {
         when {
+            state.itemLeasePrompt != null -> onDismissItemLeasePrompt()
             state.legacyRecoverySheetOpen -> onCloseLegacyRecovery()
             sheet != Sheet.None -> sheet = Sheet.None
             state.screen == Screen.Import -> onCancelImport()
-            state.screen == Screen.Devices -> onGo(Screen.Settings)
+            state.screen == Screen.Devices || state.screen == Screen.Leases || state.screen == Screen.DiskWrites -> onGo(Screen.Settings)
+            state.screen == Screen.DiskWriteDetail -> onGo(Screen.DiskWrites)
             state.screen == Screen.Scan -> onGo(Screen.Devices)
             state.screen == Screen.Item || state.screen == Screen.Approved -> onGo(Screen.Vault)
             state.screen == Screen.Edit -> onGo(if (state.editingId != null) Screen.Item else Screen.Vault)
@@ -272,12 +284,37 @@ fun AppScreen(
                     onDismissCode = onClearPairCode,
                     onGenerateJoinLink = onGenerateJoinLink,
                     onDeleteJoinLink = onDeleteJoinLink,
+                    onOpenLeases = onOpenLeases,
                     onToast = onToast,
+                )
+                Screen.Leases -> LeasesPane(
+                    state = state,
+                    onBack = { onGo(Screen.Settings) },
+                    onRefresh = onRefreshLeases,
+                    onRevokeSingle = onRevokeSingleLease,
+                    onRevokeDevice = onRevokeDeviceLeases,
+                    onRevokeAll = onRevokeAllLeases,
+                )
+                Screen.DiskWrites -> DiskWritesPane(
+                    state = state,
+                    onBack = { onGo(Screen.Settings) },
+                    onRefresh = onRefreshDiskWrites,
+                    onOpenEvent = onOpenDiskWriteDetail,
+                )
+                Screen.DiskWriteDetail -> DiskWriteDetailPane(
+                    state = state,
+                    onBack = onOpenDiskWrites,
+                    onRevokeDeviceLeases = onRevokeDeviceLeases,
+                    onRevokeItemLeases = onRevokeItemLeases,
+                    onOpenLeases = onOpenLeases,
+                    onOpenList = onOpenDiskWrites,
                 )
                 Screen.Settings -> SettingsPane(
                     state = state,
                     onGateways = { onGo(Screen.Pairings) },
                     onDevices = onOpenDevices,
+                    onLeases = onOpenLeases,
+                    onDiskWrites = onOpenDiskWrites,
                     onHistory = { onGo(Screen.History) },
                     onExport = { sheet = Sheet.Export },
                     onImport = onImport,
@@ -477,6 +514,17 @@ fun AppScreen(
                         overwriting = state.screen != Screen.Setup,
                         onConfirm = onConfirmVaultImport,
                         onCancel = onCancelVaultImport,
+                    )
+                }
+            }
+        }
+        state.itemLeasePrompt?.let { prompt ->
+            Box(Modifier.fillMaxSize()) {
+                SheetScrim(onDismiss = onDismissItemLeasePrompt) {
+                    RevokeItemLeasesSheet(
+                        prompt = prompt,
+                        onRevoke = { onRevokeItemLeases(prompt.vaultItemId) },
+                        onDismiss = onDismissItemLeasePrompt,
                     )
                 }
             }

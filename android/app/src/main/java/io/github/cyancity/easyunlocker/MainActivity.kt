@@ -41,6 +41,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
+import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultField
@@ -257,6 +258,16 @@ class MainActivity : FragmentActivity() {
                     onRevokeDevice = { pairingId, device -> vm.revokeDevice(pairingId, device.id) },
                     onToast = vm::toast,
                     onOpenDevices = vm::openDevices,
+                    onOpenLeases = vm::openLeases,
+                    onRefreshLeases = { vm.loadLeases(silent = false) },
+                    onRevokeSingleLease = vm::revokeSingleLease,
+                    onRevokeDeviceLeases = vm::revokeDeviceLeases,
+                    onRevokeAllLeases = vm::revokeAllLeases,
+                    onRevokeItemLeases = vm::revokeItemLeases,
+                    onDismissItemLeasePrompt = vm::dismissItemLeasePrompt,
+                    onOpenDiskWrites = vm::openDiskWrites,
+                    onRefreshDiskWrites = { vm.loadDiskWriteEvents(silent = false) },
+                    onOpenDiskWriteDetail = vm::openDiskWriteDetail,
                     onOpenHistory = vm::openHistory,
                     onRemember = vm::setRememberAlias,
                     onApprove = { reqId ->
@@ -315,9 +326,9 @@ class MainActivity : FragmentActivity() {
                         chime()
                     }
                 }
-                // 请求批过 / 过期 / 撤销后，把通知栏里那条也收掉
+                // 请求批过 / 过期 / 撤销后，仅收掉审批渠道通知，绝不误删落盘审计通知
                 LaunchedEffect(state.clearNotifications) {
-                    if (state.clearNotifications > 0) Notifications.clearAll(this@MainActivity)
+                    if (state.clearNotifications > 0) Notifications.clearApprovalNotifications(this@MainActivity)
                 }
             }
         }
@@ -342,16 +353,27 @@ class MainActivity : FragmentActivity() {
 
     private fun handleDeepLink(intent: Intent?) {
         if (intent == null) return
-        val kind = intent.getStringExtra("kind")
+        val kind = intent.getStringExtra(Notifications.EXTRA_KIND)
         val joinId = intent.getStringExtra("join_request_id")
+        val rawEventId = intent.getStringExtra(Notifications.EXTRA_EVENT_ID).orEmpty()
+        val safeEventId = rawEventId.takeIf { BrokerClient.isValidEventId(it) }.orEmpty()
+        val isDiskWrite = kind == Notifications.KIND_DISK_WRITE ||
+            safeEventId.isNotEmpty() ||
+            intent.action == Notifications.ACTION_OPEN_DISK_WRITE
         val fromPush = intent.data?.scheme == "easyunlocker" ||
             !intent.getStringExtra("request_id").isNullOrBlank() ||
             !joinId.isNullOrBlank() ||
             kind == "join" ||
+            isDiskWrite ||
             intent.action == "OPEN_PENDING"
         if (fromPush) {
             skipUnlockVisual = true
-            vm.markFromNotification(intent.getStringExtra("gateway"), kind, joinId)
+            vm.markFromNotification(
+                gateway = intent.getStringExtra(Notifications.EXTRA_GATEWAY),
+                kind = if (isDiskWrite) Notifications.KIND_DISK_WRITE else kind,
+                joinRequestId = joinId,
+                diskWriteEventId = safeEventId.ifEmpty { null },
+            )
         }
     }
 
