@@ -2,6 +2,7 @@
 @media (max-width: 760px) {
   input, textarea, select, .search input { font-size: var(--fs-em); }
   .titlebar { display: none; }
+  .chrome-custom .scrim { top: 0; }
   .app, .chrome-custom .app { grid-template-columns: minmax(0, 1fr); padding: 0; gap: 0; height: 100dvh; }
   .sidebar { display: none; }
   .app > .main { grid-column: 1; grid-row: 1 / -1; }

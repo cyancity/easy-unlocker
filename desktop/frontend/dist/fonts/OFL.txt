@@ -1,5 +1,5 @@
 Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
-Noto Sans SC subset for Easy Unlocker: GB2312 + ASCII, wght axis limited to 400-600.
+Noto Sans SC subset for Easy Unlocker: GB2312 + U+0020-007E + Latin-1 + CJK/general punctuation + fullwidth forms, wght axis limited to 400-600.
 
 This Font Software is licensed under the SIL Open Font License,
 Version 1.1.

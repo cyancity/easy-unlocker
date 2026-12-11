@@ -115,6 +115,8 @@ body:not(.bare) .page.active { background: var(--card); border: 1px solid var(--
 #layer:empty { display: none; }
 .scrim { position: fixed; inset: 0; z-index: 40; background: var(--scrim); display: grid; place-items: center; padding: 16px; opacity: 0; transition: opacity var(--t-fast); }
 .scrim.open { opacity: 1; }
+/* 自绘标题栏时，遮罩和抽屉从标题栏下面开始，窗口按钮和拖动区始终能用 */
+.chrome-custom .scrim { top: var(--title-h); }
 .sheet { width: min(640px, 100%); max-height: min(640px, 92vh); border-radius: var(--r-sheet); display: flex; flex-direction: column; transform: scale(0.97); transition: transform var(--t-std) var(--ease); }
 .scrim.open .sheet { transform: scale(1); }
 .sheet-head { display: flex; align-items: center; gap: 10px; padding: 18px 14px 10px 22px; }
