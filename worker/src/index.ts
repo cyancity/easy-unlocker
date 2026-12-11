@@ -11,6 +11,7 @@ import {
   MAX_PUT_REQUEST_BODY_BYTES,
   isBundleItemName,
   normalizeBundleItems,
+  validateDecisionKind,
   validateRequest,
   validateVaultWriteAudit,
 } from "./protocol";
@@ -262,7 +263,7 @@ async function handleDecision(request: Request, env: Env, id: string): Promise<R
   if (body.decision !== "approve" && body.decision !== "deny") {
     return json(400, { status: "invalid_decision", message: "invalid decision" });
   }
-  if (body.decision_kind !== undefined && body.decision_kind !== DECISION_KIND_PUT_RECEIPT) {
+  if (validateDecisionKind(body.decision_kind) !== "") {
     return json(400, { status: "invalid_decision", message: "invalid decision_kind" });
   }
   if (body.decision_kind === DECISION_KIND_PUT_RECEIPT && body.decision !== "approve") {

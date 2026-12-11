@@ -123,8 +123,10 @@ interface ConsumedPutKeyRecord {
   expiresAt: number;
 }
 
-function consumedPutKeyStorageKey(tenant: string, deviceId: string, requestKey: string): string {
-  return CONSUMED_PUT_KEY_PREFIX + JSON.stringify([tenant || DEFAULT_TENANT, deviceId || "", requestKey]);
+function consumedPutKeyStorageKey(tenant: string, requestKey: string): string {
+  // 终态防重放按 (tenant, request_key)：活跃 pending 续等仍按设备隔离，但同一密封
+  // put 信封绝不能被同租户另一台设备在 ±300s 内重放成新 pending。
+  return CONSUMED_PUT_KEY_PREFIX + JSON.stringify([tenant || DEFAULT_TENANT, requestKey]);
 }
 
 function pairCode(): string {
@@ -347,14 +349,14 @@ export class BrokerState extends DurableObject<Env> {
 
   private async consumePutKey(txn: any, record: PendingRecord, now: number): Promise<void> {
     if (record.mode !== "put" || !record.requestKey) return;
-    await txn.put(consumedPutKeyStorageKey(record.tenant || DEFAULT_TENANT, record.deviceId || "", record.requestKey), {
+    await txn.put(consumedPutKeyStorageKey(record.tenant || DEFAULT_TENANT, record.requestKey), {
       expiresAt: now + PUT_REPLAY_WINDOW_MS,
     } satisfies ConsumedPutKeyRecord);
   }
 
   private async isConsumedPutKey(record: PendingRecord): Promise<boolean> {
     if (record.mode !== "put" || !record.requestKey) return false;
-    const key = consumedPutKeyStorageKey(record.tenant || DEFAULT_TENANT, record.deviceId || "", record.requestKey);
+    const key = consumedPutKeyStorageKey(record.tenant || DEFAULT_TENANT, record.requestKey);
     const consumed = await this.ctx.storage.get<ConsumedPutKeyRecord>(key);
     if (!consumed) return false;
     if (consumed.expiresAt > Date.now()) return true;

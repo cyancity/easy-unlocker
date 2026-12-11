@@ -88,7 +88,7 @@ type Server struct {
 	intakeKeys map[string]intakeKeyRecord
 	// pendingByKey 按 request_key 索引 pending：断线重连时同 key 续等原请求。
 	pendingByKey map[string]*pendingRequest
-	// consumedPutKeys 在终态后再保留一小段窗口，防止同一密封 put 信封被重放成新 pending。
+	// consumedPutKeys 在终态后再保留一小段窗口，按 (tenant, request_key) 防止同一密封 put 信封跨设备重放成新 pending。
 	consumedPutKeys map[string]time.Time
 }
 
@@ -438,7 +438,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 
 		if request.Mode == protocol.ModePut {
-			pk := pendingResultKey(tenant, device.ID, key)
+			pk := consumedPutResultKey(tenant, key)
 			now := time.Now().UTC()
 			s.mu.Lock()
 			for consumedKey, expires := range s.consumedPutKeys {
@@ -1458,11 +1458,17 @@ func (s *Server) deviceAuthorized(authorization string) (deviceRecord, bool) {
 	return s.authorizedDeviceLocked(authorization)
 }
 
+// consumedPutResultKey 只按租户与 request_key 防重放：随机 key 本无跨设备合法共享场景，
+// 而攻击者可能在终态后换一台同租户设备重放捕获到的同一密文。
+func consumedPutResultKey(tenant, reqKey string) string {
+	return tenant + "\x00" + reqKey
+}
+
 func (s *Server) consumePutRequestKeyLocked(pending *pendingRequest, now time.Time) {
 	if pending == nil || pending.request.Mode != protocol.ModePut || pending.key == "" {
 		return
 	}
-	s.consumedPutKeys[pendingResultKey(pending.tenant, pending.deviceID, pending.key)] = now.Add(putRequestKeyReplayWindow)
+	s.consumedPutKeys[consumedPutResultKey(pending.tenant, pending.key)] = now.Add(putRequestKeyReplayWindow)
 }
 
 func (s *Server) finish(pending *pendingRequest, response protocol.Response, event, reason string) {

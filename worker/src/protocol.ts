@@ -424,6 +424,13 @@ export function sanitizeDiskWritePath(raw: string): string {
   return cleaned === "" || utf8Bytes(cleaned) > MAX_DISK_WRITE_PATH_BYTES ? "" : cleaned;
 }
 
+/** decision_kind 是 capability 证明：缺省表示老读取批准，显式 null/空串/非字符串都不能按缺省放行。 */
+export function validateDecisionKind(value: unknown): string {
+  if (value === undefined) return "";
+  if (typeof value !== "string" || value === "" || value !== DECISION_KIND_PUT_RECEIPT) return "invalid decision_kind";
+  return "";
+}
+
 export function validateLeaseGrants(raw: unknown): { ok: true; grants: LeaseGrantInput[] } | { ok: false; error: string } {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_LEASE_GRANTS) {
     return { ok: false, error: "lease_grants must have 1..16 entries" };

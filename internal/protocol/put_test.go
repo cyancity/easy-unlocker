@@ -328,3 +328,40 @@ func TestDecisionJSONRejectsCaseMismatchedKeys(t *testing.T) {
 		t.Fatalf("valid strict decision rejected: %v", err)
 	}
 }
+
+func TestDecisionJSONRejectsNestedLeaseGrantUnknownAndUppercaseKeys(t *testing.T) {
+	validPrefix := `{"decision":"approve","payload":"v2.receipt","lease_grants":[{"id":"0123456789abcdef0123456789abcdef","item":"openai","ttl":300`
+	validSuffix := `}]}`
+	if _, err := DecodeDecisionJSON([]byte(validPrefix + validSuffix)); err != nil {
+		t.Fatalf("valid nested lease grant rejected: %v", err)
+	}
+	for name, fragment := range map[string]string{
+		"unknown nested key": `,"evil_unknown":true`,
+		"uppercase item key": `,"ITEM":"other"`,
+		"uppercase ttl key":  `,"TTL":600`,
+		"nested non object":  ``,
+	} {
+		raw := validPrefix + fragment + validSuffix
+		if name == "nested non object" {
+			raw = `{"decision":"approve","payload":"v2.receipt","lease_grants":[null]}`
+		}
+		if _, err := DecodeDecisionJSON([]byte(raw)); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+}
+
+func TestDecisionJSONRejectsExplicitEmptyDecisionKind(t *testing.T) {
+	for name, raw := range map[string]string{
+		"empty string": `{"decision":"approve","decision_kind":""}`,
+		"null":         `{"decision":"approve","decision_kind":null}`,
+		"non string":   `{"decision":"approve","decision_kind":1}`,
+	} {
+		if _, err := DecodeDecisionJSON([]byte(raw)); err == nil {
+			t.Fatalf("decision_kind %s accepted", name)
+		}
+	}
+	if _, err := DecodeDecisionJSON([]byte(`{"decision":"approve"}`)); err != nil {
+		t.Fatalf("absent decision_kind rejected: %v", err)
+	}
+}

@@ -281,6 +281,19 @@ func TestLeaseDecisionGrantsEligibilityAndEndToEndPersistence(t *testing.T) {
 	}); c != http.StatusBadRequest {
 		t.Fatalf("empty lease_grants status=%d, want 400", c)
 	}
+	// Nested lease_grants keys are security-sensitive too: unknown and case-mismatched
+	// keys must never be silently ignored by the Go broker while the worker rejects them.
+	for name, grant := range map[string]map[string]any{
+		"unknown nested key": {"id": lid1, "item": "openai", "ttl": 60, "evil_unknown": true},
+		"uppercase item key": {"id": lid1, "item": "openai", "ttl": 60, "ITEM": "other"},
+		"uppercase ttl key":  {"id": lid1, "item": "openai", "ttl": 60, "TTL": 120},
+	} {
+		if c, _ := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+note.RequestID, approverT1, map[string]any{
+			"decision": "approve", "payload": envV2, "lease_grants": []any{grant},
+		}); c != http.StatusBadRequest {
+			t.Fatalf("%s status=%d, want 400", name, c)
+		}
+	}
 	// Duplicate lease_id in lease_grants -> 400 (pending stays waiting).
 	if c, _ := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+note.RequestID, approverT1, protocol.Decision{
 		Decision: "approve", Payload: envV2, LeaseGrants: []protocol.LeaseGrant{
