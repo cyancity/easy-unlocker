@@ -205,8 +205,10 @@ fun PendingPane(
                     enabled = ready,
                     onClick = { onApprove(req.request_id) },
                 )
-                if (batchAllowed) {
+                if (batchAllowed && !ApprovalPolicy.requiresBiometricConfirmation(req)) {
                     PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
+                } else if (batchAllowed) {
+                    BiometricOnlyNote("签出租约每次都必须走指纹确认，不能使用密码")
                 }
                 DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
@@ -251,21 +253,28 @@ fun PendingPane(
                     enabled = ready,
                     onClick = { onApprove(req.request_id) },
                 )
-                if (!diskWrite) {
+                if (!ApprovalPolicy.requiresBiometricConfirmation(req)) {
                     PasswordApprove(state.hasPassword) { pw -> onApprovePassword(req.request_id, pw) }
                 } else if (state.hasPassword) {
-                    Text(
-                        "落盘请求每次都必须走指纹确认，不能使用密码或租约绕过",
-                        color = Tokens.muted,
-                        fontSize = 11.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    BiometricOnlyNote(
+                        if (diskWrite) "落盘请求每次都必须走指纹确认，不能使用密码或租约绕过" else "签出租约每次都必须走指纹确认，不能使用密码",
                     )
                 }
                 DeclineButton("拒绝这次请求") { onDeny(req.request_id) }
             }
         }
     }
+}
+
+@Composable
+private fun BiometricOnlyNote(text: String) {
+    Text(
+        text,
+        color = Tokens.muted,
+        fontSize = 11.sp,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+    )
 }
 
 /**
