@@ -96,6 +96,9 @@
   --fs-page: 20px;
   --fs-detail: 18px;
   --fs-name: 15px;
+  /* 凭据库列表专用的小字，全站只有这两处小于 14：列表头和分组头 13；行里名字下面的灰字（备注小标题、分类信息）12 */
+  --fs-meta: 13px;
+  --fs-row-sub: 12px;
 
   --r-thumb: 3px;
   --r-mark: 4px;
@@ -127,10 +130,23 @@
   --h-tab: 64px;
   --side-w: 240px;
   --list-w: 340px;
-  --gap: 8px;
+  /* 列表栏可拖动的范围：最窄 260、最宽 520，且详情栏至少留 480（详情按钮不收成图标、不出横向滚动） */
+  --list-min: 260px;
+  --list-max: 520px;
+  --detail-min: 480px;
+  /* 窗口四周和侧栏与内容卡之间的距离，随窗口宽在 12 到 20 之间 */
+  --gap: clamp(12px, 1.5vw, 20px);
   --bar-h: 52px;
   --bar-clear: 80px;
   --title-h: 36px;
+  /* 主内容区限宽：凭据库工作区、单列页内容列、导入向导内容列、空库小卡；卡片 = 内容列 + 左右各 --pane-pad */
+  --page-max: 1280px;
+  --col-w: 760px;
+  --wiz-w: 680px;
+  --empty-card: 560px;
+  --pane-pad: 32px;
+  --col-card: calc(var(--col-w) + 2 * var(--pane-pad));
+  --wiz-card: calc(var(--wiz-w) + 2 * var(--pane-pad));
 }
 
 [data-theme="dark"] {

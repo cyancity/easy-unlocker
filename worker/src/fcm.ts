@@ -78,7 +78,7 @@ async function accessToken(sa: ServiceAccount): Promise<string> {
 }
 
 export interface FcmPayloadOptions {
-  kind?: "request" | "join" | "disk_write";
+  kind?: "request" | "join" | "disk_write" | "vault_write";
   requestId?: string;
   joinRequestId?: string;
   eventId?: string;
@@ -88,7 +88,7 @@ export interface FcmPayloadOptions {
 export function buildFcmMessage(deviceToken: string, opts: FcmPayloadOptions) {
   const kind = opts.kind ?? "request";
   const gateway = opts.gateway.trim().replace(/\/+$/, "");
-  if (kind === "disk_write") {
+  if (kind === "disk_write" || kind === "vault_write") {
     // 方案 N2：data-only 高优推送，零敏感路径/条目名经过 Google FCM，由手机后台凭 event_id 拉取详情。
     const data: Record<string, string> = { kind, event_id: opts.eventId ?? "" };
     if (gateway !== "") data.gateway = gateway;
@@ -128,7 +128,7 @@ export async function sendFcm(
   deviceToken: string,
   requestId: string,
   gateway: string,
-  opts?: { kind?: "request" | "join" | "disk_write"; joinRequestId?: string; eventId?: string },
+  opts?: { kind?: "request" | "join" | "disk_write" | "vault_write"; joinRequestId?: string; eventId?: string },
 ): Promise<void> {
   if (!credentialsJson?.trim() || !deviceToken.trim()) return;
   const sa = JSON.parse(credentialsJson) as ServiceAccount;

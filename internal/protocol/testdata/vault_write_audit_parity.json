@@ -1,0 +1,359 @@
+{
+  "cases": [
+    {
+      "name": "valid full metadata",
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      },
+      "expect_ok": true
+    },
+    {
+      "name": "valid minimal metadata",
+      "body": {
+        "request_id": "req-2",
+        "item": "openai",
+        "action": "added",
+        "vault_rev": 1,
+        "field": "password"
+      },
+      "expect_ok": true
+    },
+    {
+      "name": "missing request id",
+      "body": {
+        "item": "openai",
+        "action": "added",
+        "vault_rev": 1
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reserved item",
+      "body": {
+        "request_id": "req-3",
+        "item": "#bundle",
+        "action": "added",
+        "vault_rev": 1
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "item_with_leading_whitespace",
+      "body": {
+        "request_id": "req-2",
+        "item": " leading",
+        "action": "added",
+        "vault_rev": 1
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "hash_prefixed_item_namespace_rejected",
+      "body": {
+        "request_id": "req-2",
+        "item": "#custom",
+        "action": "added",
+        "vault_rev": 1
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "missing_field",
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "unknown vault field",
+      "body": {
+        "request_id": "req-4",
+        "item": "openai",
+        "field": "secret",
+        "action": "added",
+        "vault_rev": 1
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "updated is outside this endpoint",
+      "body": {
+        "request_id": "req-5",
+        "item": "openai",
+        "action": "updated",
+        "vault_rev": 1
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "zero vault revision",
+      "body": {
+        "request_id": "req-6",
+        "item": "openai",
+        "action": "added",
+        "vault_rev": 0
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "vault revision above json safe integer",
+      "body": {
+        "request_id": "req-7",
+        "item": "openai",
+        "action": "added",
+        "vault_rev": 9007199254740992
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "control character in item",
+      "body": {
+        "request_id": "req-8",
+        "item": "bad\nitem",
+        "action": "added",
+        "vault_rev": 1
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "format character in requester device name",
+      "body": {
+        "request_id": "req-9",
+        "item": "openai",
+        "action": "added",
+        "vault_rev": 1,
+        "requester_device_name": "bad​name"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "invalid calendar time",
+      "body": {
+        "request_id": "req-10",
+        "item": "openai",
+        "action": "added",
+        "vault_rev": 1,
+        "written_at": "2026-02-30T16:00:00Z"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "offset hour 24 rejected despite Go time.Parse accepting it",
+      "body": {
+        "request_id": "req-12",
+        "item": "openai",
+        "action": "added",
+        "vault_rev": 1,
+        "written_at": "2026-12-11T16:00:00+24:00"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "offset minute 60 rejected despite Go time.Parse accepting it",
+      "body": {
+        "request_id": "req-13",
+        "item": "openai",
+        "action": "added",
+        "vault_rev": 1,
+        "written_at": "2026-12-11T16:00:00+23:60"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "year_zero_is_leap_valid",
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "0000-02-29T00:00:00Z"
+      },
+      "expect_ok": true
+    },
+    {
+      "name": "year_one_is_not_leap",
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "0001-02-29T00:00:00Z"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "year_1900_is_not_leap",
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "1900-02-29T00:00:00Z"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "year_2000_is_leap_valid",
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2000-02-29T00:00:00Z"
+      },
+      "expect_ok": true
+    },
+    {
+      "name": "item_at_vaultwrite_max_200_bytes",
+      "body": {
+        "request_id": "req-item_at_vaultwrite_max_200_bytes",
+        "item": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "action": "added",
+        "vault_rev": 1,
+        "field": "password"
+      },
+      "expect_ok": true
+    },
+    {
+      "name": "item_above_vaultwrite_max_200_bytes",
+      "body": {
+        "request_id": "req-item_above_vaultwrite_max_200_bytes",
+        "item": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "action": "added",
+        "vault_rev": 1,
+        "field": "password"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "oversized item",
+      "body": {
+        "request_id": "req-11",
+        "item": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "action": "added",
+        "vault_rev": 1
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "whitespace_only_vault_item_id",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": " ​\t",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "nul_in_vault_item_id",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item\u0000id",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "bidi_in_requester_device_name",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "dev‮name",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "request_id_edge_whitespace",
+      "expect_ok": false,
+      "body": {
+        "request_id": " req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "oversized_whitespace_vault_item_id",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "                                                                                                                                 ",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "requester_name_without_verifiable_id",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_name": "unverifiable",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    }
+  ]
+}

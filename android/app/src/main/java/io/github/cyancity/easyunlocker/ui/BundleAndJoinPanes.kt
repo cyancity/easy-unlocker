@@ -20,7 +20,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import io.github.cyancity.easyunlocker.VaultSession
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -325,7 +326,7 @@ fun JoinLinkCard(
     onDelete: () -> Unit,
     onToast: (String) -> Unit,
 ) {
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     Column(
         Modifier
             .fillMaxWidth()
@@ -353,7 +354,7 @@ fun JoinLinkCard(
             )
             Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FieldPill("复制", selected = true) {
-                    clipboard.setText(AnnotatedString(joinLinkUrl))
+                    VaultSession.copySensitive(context, "easy-unlocker-join", joinLinkUrl)
                     onToast("加入链接已复制")
                 }
                 FieldPill("轮换", selected = false) { onGenerate(true) }

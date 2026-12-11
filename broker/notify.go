@@ -8,7 +8,7 @@ import "context"
 // ApproveSig / DenySig 留给「能把决策一起带出去」的推送通道；Broker 负责生成，
 // 真正的校验在 claimDecision（签名或设备令牌，二者取一）。
 type Notification struct {
-	// Kind 为 "request"（缺省）、"join" 或 "disk_write"。
+	// Kind 为 "request"（缺省）、"join"、"disk_write" 或 "vault_write"。
 	Kind          string
 	RequestID     string
 	JoinRequestID string

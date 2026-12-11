@@ -5,7 +5,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import io.github.cyancity.easyunlocker.VaultSession
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import io.github.cyancity.easyunlocker.UiState
+import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.HistoryEntry
 import io.github.cyancity.easyunlocker.data.ImportOption
 import io.github.cyancity.easyunlocker.data.PairedDevice
@@ -69,6 +71,7 @@ fun SettingsPane(
     onHaptics: (Boolean) -> Unit,
     onSound: (Boolean) -> Unit,
     onAutoClose: () -> Unit,
+    onAutoLock: () -> Unit,
     onEnableBiometricSeal: () -> Unit,
     onPassword: () -> Unit,
 ) {
@@ -118,6 +121,11 @@ fun SettingsPane(
                     label = "解锁密码",
                     value = if (state.hasPassword) "已设置" else "未设置",
                     onClick = onPassword,
+                )
+                SettingRow(
+                    label = "自动上锁",
+                    value = state.autoLock.summary,
+                    onClick = onAutoLock,
                 )
                 SettingRow(
                     label = "批准记录",
@@ -983,6 +991,45 @@ fun AutoCloseSheet(current: Int, onPick: (Int) -> Unit) {
     }
 }
 
+@Composable
+fun AutoLockSheet(current: AutoLockTimeout, onPick: (AutoLockTimeout) -> Unit) {
+    Text("自动上锁", color = Tokens.fg, fontSize = 17.sp, fontWeight = W650, lineHeight = 24.sp, modifier = Modifier.padding(start = 6.dp, end = 6.dp))
+    Text(
+        "从切到后台开始计时。划掉 App 或重启手机后都要重新解锁；批准落盘、签出租约和覆盖条目仍每次验证指纹。",
+        color = Tokens.muted,
+        fontSize = 12.sp,
+        lineHeight = 18.sp,
+        modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 12.dp),
+    )
+    val options = AutoLockTimeout.entries
+    HairList {
+        options.forEachIndexed { i, option ->
+            val on = current == option
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .clickable(role = Role.Button, onClick = { onPick(option) })
+                    .padding(vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    option.label,
+                    color = Tokens.fg,
+                    fontSize = 16.sp,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                )
+                if (option == AutoLockTimeout.NEVER) {
+                    Text("直到关闭 App", color = Tokens.muted, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp))
+                }
+                Spacer(Modifier.weight(1f))
+                if (on) Text("当前", color = Tokens.okText, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+            }
+            if (i != options.lastIndex) Box(Modifier.fillMaxWidth().height(1.dp).background(Tokens.border))
+        }
+    }
+}
+
 // ---------- 设备管理：本机（审批端）与外部设备（请求端）分开 ----------
 
 private fun deviceMeta(device: PairedDevice): String {
@@ -1122,7 +1169,7 @@ fun DevicesPane(
             logoutArmed = false
         }
     }
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val codeLeft = ((state.pairCodeExpiresAt - now) / 1000).coerceAtLeast(0)
     val activeId = state.activePairingId
 
@@ -1206,7 +1253,7 @@ fun DevicesPane(
                         fontSize = 12.sp,
                         fontWeight = W650,
                         modifier = Modifier.clickable(role = Role.Button) {
-                            clipboard.setText(AnnotatedString(state.pairCode))
+                            VaultSession.copySensitive(context, "easy-unlocker-pair", state.pairCode)
                             copied = true
                             onToast("配对码已复制")
                         },

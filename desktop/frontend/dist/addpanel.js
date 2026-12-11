@@ -58,6 +58,7 @@ function dropAdd() {
   setAddPressed(false);
   const el = $("lib-detail");
   if (el && el.querySelector(".add-panel")) el.innerHTML = "";
+  libShape();
 }
 
 function openAdd() {

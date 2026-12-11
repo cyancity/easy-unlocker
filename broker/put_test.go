@@ -79,6 +79,18 @@ func TestPutPendingDisablesDirectSigAndReturnsSealedReceipt(t *testing.T) {
 		t.Fatalf("legacy put approve without decision_kind status=%d, want 400", code)
 	}
 
+	// 显式空 decision_kind 与缺失不同：空串/null/非字符串都不是合法 capability 证明，
+	// Go 与 worker 都必须 fail-closed，不能把它当成老客户端缺省。
+	for name, body := range map[string]map[string]any{
+		"empty string": {"decision": "approve", "decision_kind": "", "payload": "v2.receipt"},
+		"null":         {"decision": "approve", "decision_kind": nil, "payload": "v2.receipt"},
+		"non string":   {"decision": "approve", "decision_kind": 1, "payload": "v2.receipt"},
+	} {
+		if c, _ := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+note.RequestID, approver, body); c != http.StatusBadRequest {
+			t.Fatalf("decision_kind %s status=%d, want 400", name, c)
+		}
+	}
+
 	code, raw = doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+note.RequestID, approver, map[string]string{
 		"decision": "approve", "decision_kind": protocol.DecisionKindPutReceipt, "payload": "v2.sealed-put-receipt",
 	})
@@ -97,6 +109,23 @@ func TestPutPendingDisablesDirectSigAndReturnsSealedReceipt(t *testing.T) {
 	replayResp, replayBody := postRequest(t, ts.URL, requester, putReq)
 	if replayResp.StatusCode != http.StatusConflict || replayBody.Status != "conflict" {
 		t.Fatalf("replayed put request_key status=%d body=%+v, want 409 conflict", replayResp.StatusCode, replayBody)
+	}
+
+	// 终态防重放按 (tenant, request_key) 记账：同租户另一台 requester 也不能把
+	// 捕获到的同一密封信封在 ±300s 内重放成新的 pending。活跃 pending 续等仍按设备隔离。
+	otherRequester, otherDeviceID := claimTenantRequester(t, ts.URL, approver, "put-requester-cross-device")
+	if otherDeviceID == "" || otherDeviceID == deviceID {
+		t.Fatalf("cross-device requester pairing got unexpected device id %q", otherDeviceID)
+	}
+	cancelReplay, crossReplay := startAsyncRequest(t, ts.URL, otherRequester, putReq)
+	defer cancelReplay()
+	select {
+	case replayed := <-crossReplay:
+		if replayed.Status != "conflict" {
+			t.Fatalf("cross-device replay response=%+v, want conflict", replayed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cross-device replay was accepted as a new pending instead of conflict")
 	}
 }
 

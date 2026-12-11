@@ -1,6 +1,7 @@
 package io.github.cyancity.easyunlocker
 
 import android.content.Context
+import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 
 class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("easy_unlocker", Context.MODE_PRIVATE)
@@ -47,4 +48,9 @@ class Prefs(context: Context) {
     var autoCloseSeconds: Int
         get() = sp.getInt("auto_close_seconds", 3)
         set(value) { sp.edit().putInt("auto_close_seconds", value.coerceIn(0, 60)).apply() }
+
+    /** 切到后台多久后锁库；默认 5 分钟。 */
+    var autoLock: AutoLockTimeout
+        get() = AutoLockTimeout.fromKey(sp.getString("auto_lock", null))
+        set(value) { sp.edit().putString("auto_lock", value.key).apply() }
 }
