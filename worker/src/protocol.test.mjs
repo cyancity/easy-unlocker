@@ -60,11 +60,13 @@ test("worker PendingView exposes items and lease_ttl and disables direct sig app
     certTTL: 0,
     items: [{ env: "OPENAI_API_KEY", item: "openai", field: "password" }],
     leaseTTL: 7200,
+    leaseMode: "revocable",
     deviceId: "dev1",
     deviceName: "workstation",
   });
   assert.deepEqual(view.items, [{ env: "OPENAI_API_KEY", item: "openai", field: "password" }]);
   assert.equal(view.lease_ttl, 7200);
+  assert.equal(view.lease_mode, "revocable");
   assert.equal(allowsDirectSigApproval(RESERVED_BUNDLE_ITEM, "approve"), false);
   assert.equal(allowsDirectSigApproval(" #bundle ", "approve"), false);
   assert.equal(allowsDirectSigApproval("#BUNDLE", "approve"), false);

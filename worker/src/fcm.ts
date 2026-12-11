@@ -78,14 +78,28 @@ async function accessToken(sa: ServiceAccount): Promise<string> {
 }
 
 export interface FcmPayloadOptions {
-  kind?: "request" | "join";
+  kind?: "request" | "join" | "disk_write";
   requestId?: string;
   joinRequestId?: string;
+  eventId?: string;
   gateway: string;
 }
 
 export function buildFcmMessage(deviceToken: string, opts: FcmPayloadOptions) {
   const kind = opts.kind ?? "request";
+  const gateway = opts.gateway.trim().replace(/\/+$/, "");
+  if (kind === "disk_write") {
+    // 方案 N2：data-only 高优推送，零敏感路径/条目名经过 Google FCM，由手机后台凭 event_id 拉取详情。
+    const data: Record<string, string> = { kind, event_id: opts.eventId ?? "" };
+    if (gateway !== "") data.gateway = gateway;
+    return {
+      message: {
+        token: deviceToken,
+        data,
+        android: { priority: "HIGH" },
+      },
+    };
+  }
   const data: Record<string, string> = { kind };
   let body = "有一条待批准的请求";
   if (kind === "join") {
@@ -94,7 +108,7 @@ export function buildFcmMessage(deviceToken: string, opts: FcmPayloadOptions) {
   } else {
     data.request_id = opts.requestId ?? "";
   }
-  if (opts.gateway.trim() !== "") data.gateway = opts.gateway.trim().replace(/\/+$/, "");
+  if (gateway !== "") data.gateway = gateway;
   return {
     message: {
       token: deviceToken,
@@ -108,13 +122,13 @@ export function buildFcmMessage(deviceToken: string, opts: FcmPayloadOptions) {
   };
 }
 
-/** 推送待批准通知或新设备加入通知。凭据没配或设备没注册 token 时静默跳过（跟 Go 版一致）。 */
+/** 推送待批准通知、新设备加入通知或落盘审计通知。凭据没配或设备没注册 token 时静默跳过（跟 Go 版一致）。 */
 export async function sendFcm(
   credentialsJson: string | undefined,
   deviceToken: string,
   requestId: string,
   gateway: string,
-  opts?: { kind?: "request" | "join"; joinRequestId?: string },
+  opts?: { kind?: "request" | "join" | "disk_write"; joinRequestId?: string; eventId?: string },
 ): Promise<void> {
   if (!credentialsJson?.trim() || !deviceToken.trim()) return;
   const sa = JSON.parse(credentialsJson) as ServiceAccount;
@@ -125,6 +139,7 @@ export async function sendFcm(
     kind: opts?.kind ?? "request",
     requestId,
     joinRequestId: opts?.joinRequestId,
+    eventId: opts?.eventId,
     gateway,
   });
   const token = await accessToken(sa);

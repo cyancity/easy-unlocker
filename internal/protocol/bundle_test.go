@@ -119,9 +119,10 @@ func TestValidateBundleRequestRules(t *testing.T) {
 
 	t.Run("lease_ttl bounds and sign mode guard", func(t *testing.T) {
 		req := baseRequest()
+		req.Delivery = DeliveryEphemeral
 		req.LeaseTTL = MaxLeaseTTLSeconds
 		if err := req.Validate(3600); err != nil {
-			t.Fatalf("max lease_ttl should pass on single write request: %v", err)
+			t.Fatalf("max lease_ttl should pass on ephemeral write request: %v", err)
 		}
 		req.LeaseTTL = -1
 		if err := req.Validate(3600); err == nil {
@@ -129,7 +130,29 @@ func TestValidateBundleRequestRules(t *testing.T) {
 		}
 		req.LeaseTTL = MaxLeaseTTLSeconds + 1
 		if err := req.Validate(3600); err == nil {
-			t.Fatal("lease_ttl above 28800 should fail")
+			t.Fatal("lease_ttl above 28800 without lease_mode=revocable should fail")
+		}
+		req.LeaseMode = LeaseModeRevocable
+		req.LeaseTTL = MaxRevocableLeaseTTLSeconds
+		if err := req.Validate(3600); err != nil {
+			t.Fatalf("30d revocable lease should pass: %v", err)
+		}
+		req.LeaseTTL = MaxRevocableLeaseTTLSeconds + 1
+		if err := req.Validate(3600); err == nil {
+			t.Fatal("lease_ttl above 30d should fail")
+		}
+
+		// D1: non-ephemeral delivery forbids lease_ttl and lease_mode.
+		diskReq := baseRequest()
+		diskReq.Delivery = DeliveryFile
+		diskReq.LeaseTTL = 60
+		if err := diskReq.Validate(3600); err == nil {
+			t.Fatal("file delivery must reject lease_ttl > 0")
+		}
+		diskReq.LeaseTTL = 0
+		diskReq.LeaseMode = LeaseModeRevocable
+		if err := diskReq.Validate(3600); err == nil {
+			t.Fatal("file delivery must reject lease_mode")
 		}
 
 		signReq := Request{
