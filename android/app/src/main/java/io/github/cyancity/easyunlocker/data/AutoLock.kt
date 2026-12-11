@@ -15,7 +15,7 @@ enum class AutoLockTimeout(val key: String, val millis: Long?, val label: String
     val hint: String get() = when (this) {
         IMMEDIATE -> "切到后台立即上锁"
         NEVER -> "关闭 App 前保持解锁"
-        else -> "切到后台 $label 后上锁"
+        else -> "切到后台 ${label}后上锁"
     }
 
     companion object {
