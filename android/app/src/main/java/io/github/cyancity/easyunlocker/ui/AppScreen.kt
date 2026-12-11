@@ -160,7 +160,8 @@ fun AppScreen(
     // 已换成 v2 的页面自己处理状态栏和手势条（玻璃顶栏铺到状态栏后面），不走下面那个留边的 Column。
     val vaultShown = state.screen == Screen.Vault
     val fullBleed = vaultShown || state.screen == Screen.Item || state.screen == Screen.Edit ||
-        state.screen == Screen.Pending || state.screen == Screen.Approved || state.screen == Screen.Settings
+        state.screen == Screen.Pending || state.screen == Screen.Approved || state.screen == Screen.Settings ||
+        state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail
     val showBiometricBanner = VaultAuthFlow.shouldShowBiometricSealBanner(
         isUnlocked = state.screen != Screen.Setup && state.screen != Screen.Unlock,
         isOnboarding = state.screen == Screen.SetupSecurity,
@@ -285,6 +286,34 @@ fun AppScreen(
                 onPassword = { sheet = Sheet.Password },
             )
         }
+        if (state.screen == Screen.Leases) {
+            LeasesPane(
+                state = state,
+                onBack = { onGo(Screen.Settings) },
+                onRefresh = onRefreshLeases,
+                onRevokeSingle = onRevokeSingleLease,
+                onRevokeDevice = onRevokeDeviceLeases,
+                onRevokeAll = onRevokeAllLeases,
+            )
+        }
+        if (state.screen == Screen.DiskWrites) {
+            DiskWritesPane(
+                state = state,
+                onBack = { onGo(Screen.Settings) },
+                onRefresh = onRefreshDiskWrites,
+                onOpenEvent = onOpenDiskWriteDetail,
+            )
+        }
+        if (state.screen == Screen.DiskWriteDetail) {
+            DiskWriteDetailPane(
+                state = state,
+                onBack = onOpenDiskWrites,
+                onRevokeDeviceLeases = onRevokeDeviceLeases,
+                onRevokeItemLeases = onRevokeItemLeases,
+                onOpenLeases = onOpenLeases,
+                onOpenList = onOpenDiskWrites,
+            )
+        }
         if (state.screen == Screen.Approved) {
             ApprovedScreen(state.lastApprovedItem, state.lastApprovedRequester, state.autoCloseSeconds) { onGo(Screen.Vault) }
         }
@@ -361,28 +390,9 @@ fun AppScreen(
                     onOpenLeases = onOpenLeases,
                     onToast = onToast,
                 )
-                Screen.Leases -> LeasesPane(
-                    state = state,
-                    onBack = { onGo(Screen.Settings) },
-                    onRefresh = onRefreshLeases,
-                    onRevokeSingle = onRevokeSingleLease,
-                    onRevokeDevice = onRevokeDeviceLeases,
-                    onRevokeAll = onRevokeAllLeases,
-                )
-                Screen.DiskWrites -> DiskWritesPane(
-                    state = state,
-                    onBack = { onGo(Screen.Settings) },
-                    onRefresh = onRefreshDiskWrites,
-                    onOpenEvent = onOpenDiskWriteDetail,
-                )
-                Screen.DiskWriteDetail -> DiskWriteDetailPane(
-                    state = state,
-                    onBack = onOpenDiskWrites,
-                    onRevokeDeviceLeases = onRevokeDeviceLeases,
-                    onRevokeItemLeases = onRevokeItemLeases,
-                    onOpenLeases = onOpenLeases,
-                    onOpenList = onOpenDiskWrites,
-                )
+                Screen.Leases -> {}
+                Screen.DiskWrites -> {}
+                Screen.DiskWriteDetail -> {}
                 Screen.Settings -> {}
                 Screen.Import -> ImportPane(
                     state = state,
