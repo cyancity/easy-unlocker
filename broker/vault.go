@@ -2,6 +2,7 @@ package broker
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -112,8 +113,14 @@ func (s *Server) handleVaultIntakeKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Unlock()
-	var body protocol.IntakeKeyPut
-	if err := decodeJSONLimit(r, &body, 4<<10); err != nil {
+	defer r.Body.Close()
+	raw, readErr := io.ReadAll(io.LimitReader(r.Body, (4<<10)+1))
+	if readErr != nil || len(raw) > 4<<10 {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid body"})
+		return
+	}
+	body, decodeErr := protocol.DecodeIntakeKeyPutJSON(raw)
+	if decodeErr != nil {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid body"})
 		return
 	}
@@ -124,6 +131,11 @@ func (s *Server) handleVaultIntakeKey(w http.ResponseWriter, r *http.Request) {
 	record := intakeKeyRecord{IntakePub: body.IntakePub, UpdatedAt: time.Now().UTC()}
 	s.mu.Lock()
 	previous, existed := s.intakeKeys[tenant]
+	if existed && previous.IntakePub != body.IntakePub && !body.Replace {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, protocol.Response{Status: "conflict", Message: "intake key replacement requires replace=true"})
+		return
+	}
 	s.intakeKeys[tenant] = record
 	err := s.saveIntakeKeysLocked()
 	if err != nil {
@@ -137,6 +149,17 @@ func (s *Server) handleVaultIntakeKey(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot persist intake key"})
 		return
+	}
+	if !existed || previous.IntakePub != body.IntakePub {
+		event := "vault_intake_key_registered"
+		if existed {
+			event = "vault_intake_key_replaced"
+		}
+		fingerprint, fpErr := protocol.IntakePublicKeyFingerprint(body.IntakePub)
+		if fpErr != nil {
+			fingerprint = "unavailable"
+		}
+		_ = s.audit.Record(AuditEvent{Event: event, Device: caller.ID, Tenant: tenant, Result: "ok", Reason: "fingerprint " + fingerprint})
 	}
 	writeJSON(w, http.StatusOK, protocol.IntakeKeyResponse{IntakePub: record.IntakePub, UpdatedAt: record.UpdatedAt.Format(time.RFC3339)})
 }

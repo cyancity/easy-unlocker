@@ -20,6 +20,7 @@ export const MAX_PUT_REQUEST_BODY_BYTES = 256 * 1024;
 export const MAX_PUT_ALIASES = 8;
 export const PUT_PAYLOAD_VERSION = 1;
 export const PUT_PAYLOAD_KIND = "put";
+export const DECISION_KIND_PUT_RECEIPT = "put_receipt";
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const LEASE_ID_RE = /^[0-9a-f]{32}$/;
@@ -73,6 +74,23 @@ export function validateEnvName(name: string): string {
   if (name === "" || utf8Bytes(name) > MAX_ENV_NAME_LEN || !ENV_NAME_RE.test(name)) {
     return "invalid env name";
   }
+  return "";
+}
+
+
+function hasControlOrFormat(value: string): boolean {
+  return /[\p{Cc}\p{Cf}]/u.test(value);
+}
+
+/** 对齐 Go validatePutName：写入条目名走 vaultwrite 的 200 字节/字符边界。 */
+function validatePutName(name: string, what: string): string {
+  if (trimSpaceOrFormat(name) !== name || name.trim() !== name) {
+    return `${what} must not have leading or trailing whitespace`;
+  }
+  if (trimSpaceOrFormat(name) === "") return `${what} is required`;
+  if (utf8Bytes(name) > 200) return `${what} is too long`;
+  if (name.startsWith("#") || isReservedItemName(name)) return `${what} cannot be a reserved name`;
+  if (hasControlOrFormat(name)) return `${what} contains control or format characters`;
   return "";
 }
 
@@ -221,8 +239,13 @@ export function validateRequest(body: unknown, maxTTL: number): string {
 
   if (modeF.value !== "put" && putPayloadF.value !== "") return "put_payload is only allowed for put mode";
   if (modeF.value === "put") {
-    if (isReservedItemName(rawItem)) return "put item cannot be a reserved name";
-    if (utf8Bytes(reqKeyF.value) < 16 || reqKeyF.value.trim() !== reqKeyF.value) {
+    const putNameErr = validatePutName(rawItem, "item");
+    if (putNameErr !== "") return putNameErr;
+    if (
+      utf8Bytes(reqKeyF.value) < 16 ||
+      trimSpaceOrFormat(reqKeyF.value) !== reqKeyF.value ||
+      hasControlOrFormat(reqKeyF.value)
+    ) {
       return "put mode requires a random request_key of at least 16 bytes";
     }
     if (putPayloadF.value.trim() === "") return "put_payload is required for put mode";
@@ -243,6 +266,36 @@ export function validateRequest(body: unknown, maxTTL: number): string {
     if (sealPubF.value.trim() === "") return "seal_public_key is required for sign";
   }
   return "";
+}
+
+
+export interface PendingIdempotencyIdentity {
+  requestKey?: string;
+  tenant?: string;
+  deviceId?: string;
+  mode: string;
+  item: string;
+  state: string;
+  expiresAt: number;
+}
+
+/** 对齐 Go pendingResultKey 语义：request_key 只在同租户、同发起设备内幂等；
+ * 同设备同 key 但 mode/item 不同是冲突，跨设备同 key 必须完全无关。 */
+export function pendingIdempotencyMatch(
+  record: PendingIdempotencyIdentity,
+  input: { key: string; tenant: string; deviceId: string; mode: string; item: string },
+  now: number,
+): "match" | "conflict" | "none" {
+  if (
+    record.requestKey !== input.key ||
+    (record.tenant || "default") !== input.tenant ||
+    (record.deviceId || "") !== input.deviceId ||
+    record.state !== "waiting" ||
+    record.expiresAt <= now
+  ) {
+    return "none";
+  }
+  return record.mode === input.mode && record.item === input.item ? "match" : "conflict";
 }
 
 export function normalizeBundleItems(raw: unknown): BundleItem[] | undefined {

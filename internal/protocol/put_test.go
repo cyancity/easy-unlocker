@@ -17,6 +17,7 @@ func validPutPayload() PutPayload {
 		Category:    PutCategoryKey,
 		Field:       FieldNote,
 		Value:       `{"project_info":{"project_id":"example"}}`,
+		CreatedAt:   1700000000,
 		Filename:    "google-services.json",
 		ContentType: "application/json",
 		OnConflict:  PutConflictFail,
@@ -78,6 +79,8 @@ func TestPutPayloadValidationBoundaries(t *testing.T) {
 		{"hash item", func(p *PutPayload) { p.Item = "#prod-token" }},
 		{"edge whitespace item", func(p *PutPayload) { p.Item = " prod-token" }},
 		{"empty value", func(p *PutPayload) { p.Value = "" }},
+		{"whitespace-only value", func(p *PutPayload) { p.Value = " \t\n" }},
+		{"missing created_at", func(p *PutPayload) { p.CreatedAt = 0 }},
 		{"oversized value", func(p *PutPayload) { p.Value = strings.Repeat("x", MaxPutPlaintextBytes+1) }},
 		{"nul value", func(p *PutPayload) { p.Value = "a\x00b" }},
 		{"missing category", func(p *PutPayload) { p.Category = "" }},
@@ -88,15 +91,59 @@ func TestPutPayloadValidationBoundaries(t *testing.T) {
 		{"slash filename", func(p *PutPayload) { p.Filename = "dir/google-services.json" }},
 		{"control content type", func(p *PutPayload) { p.ContentType = "application/json\n" }},
 		{"duplicate alias", func(p *PutPayload) { p.Aliases = []string{"google-services.json", " GOOGLE-SERVICES.JSON "} }},
+		{"unicode fold alias collision", func(p *PutPayload) { p.Item = "secret"; p.Aliases = []string{"ſecret"} }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := validPutPayload()
 			tc.mutate(&p)
-			if _, err := EncodePutPayload(p); err == nil {
+			if err := p.Validate(); err == nil {
 				t.Fatal("invalid payload accepted")
 			}
 		})
+	}
+}
+
+func TestPutPayloadFreshnessWindow(t *testing.T) {
+	p := validPutPayload()
+	p.CreatedAt = 1700000000
+	if err := ValidatePutPayloadFreshness(p, 1700000000+PutPayloadMaxClockSkewSeconds); err != nil {
+		t.Fatalf("boundary-new payload rejected: %v", err)
+	}
+	if err := ValidatePutPayloadFreshness(p, 1700000000-PutPayloadMaxClockSkewSeconds); err != nil {
+		t.Fatalf("boundary-old payload rejected: %v", err)
+	}
+	if err := ValidatePutPayloadFreshness(p, 1700000000+PutPayloadMaxClockSkewSeconds+1); err == nil {
+		t.Fatal("future payload outside freshness window accepted")
+	}
+	if err := ValidatePutPayloadFreshness(p, 1700000000-PutPayloadMaxClockSkewSeconds-1); err == nil {
+		t.Fatal("stale payload outside freshness window accepted")
+	}
+}
+
+func TestPutJSONDecodersRejectCaseMismatchedKeys(t *testing.T) {
+	raw, err := EncodePutPayload(validPutPayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upper := strings.Replace(string(raw), `"value"`, `"VALUE"`, 1)
+	if upper == string(raw) {
+		t.Fatal("test payload did not contain value key")
+	}
+	if _, err := DecodePutPayload([]byte(upper)); err == nil {
+		t.Fatal("case-mismatched put payload key accepted")
+	}
+
+	receiptRaw, err := EncodePutReceipt(PutReceipt{Item: "item", Field: FieldPassword, Action: PutActionAdded, VaultRev: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperReceipt := strings.Replace(string(receiptRaw), `"vault_rev"`, `"VAULT_REV"`, 1)
+	if upperReceipt == string(receiptRaw) {
+		t.Fatal("test receipt did not contain vault_rev key")
+	}
+	if _, err := DecodePutReceipt([]byte(upperReceipt)); err == nil {
+		t.Fatal("case-mismatched put receipt key accepted")
 	}
 }
 
@@ -149,6 +196,14 @@ func TestPutRequestValidation(t *testing.T) {
 		{"non v2 payload", func(r *Request) { r.PutPayload = "v1.AAAA" }},
 		{"missing request key", func(r *Request) { r.RequestKey = "" }},
 		{"short request key", func(r *Request) { r.RequestKey = "abc" }},
+		{"NEL-padded request key", func(r *Request) { r.RequestKey = "\u0085" + r.RequestKey }},
+		{"BOM-padded request key", func(r *Request) { r.RequestKey += "\ufeff" }},
+		{"embedded control request key", func(r *Request) { r.RequestKey = r.RequestKey[:8] + "\u200b" + r.RequestKey[8:] }},
+		{"hash item", func(r *Request) { r.Item = "#evil" }},
+		{"edge whitespace item", func(r *Request) { r.Item = " leading-space " }},
+		{"newline item", func(r *Request) { r.Item = "line1\nline2" }},
+		{"zero width item", func(r *Request) { r.Item = "zwsp\u200bname" }},
+		{"201 byte item", func(r *Request) { r.Item = strings.Repeat("x", 201) }},
 		{"file delivery", func(r *Request) { r.Delivery = DeliveryFile }},
 		{"missing receipt seal key", func(r *Request) { r.SealPublicKey = "" }},
 		{"target", func(r *Request) { r.Target = "/tmp/x" }},
@@ -262,5 +317,14 @@ func TestPutReceiptRoundTripAndValidation(t *testing.T) {
 	unknown, _ := json.Marshal(obj)
 	if _, err := DecodePutReceipt(unknown); err == nil {
 		t.Fatal("receipt with unknown field must be rejected")
+	}
+}
+
+func TestDecisionJSONRejectsCaseMismatchedKeys(t *testing.T) {
+	if _, err := DecodeDecisionJSON([]byte(`{"DECISION":"approve"}`)); err == nil {
+		t.Fatal("case-mismatched decision key accepted")
+	}
+	if _, err := DecodeDecisionJSON([]byte(`{"decision":"approve","decision_kind":"put_receipt"}`)); err != nil {
+		t.Fatalf("valid strict decision rejected: %v", err)
 	}
 }

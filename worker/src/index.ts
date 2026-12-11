@@ -7,6 +7,7 @@ import type { RequesterAuth } from "./leaseHttp";
 import { routeLeaseRequest } from "./leaseHttp";
 import {
   ALLOWED_REQUEST_KEYS,
+  DECISION_KIND_PUT_RECEIPT,
   MAX_PUT_REQUEST_BODY_BYTES,
   isBundleItemName,
   normalizeBundleItems,
@@ -182,11 +183,17 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
     state: "waiting" as const,
   };
 
-  const { pushTokens, reused } = await callDo<{ pushTokens: string[]; reused?: PendingRecord }>(
+  const { pushTokens, reused, conflict, replayed } = await callDo<{ pushTokens: string[]; reused?: PendingRecord; conflict?: boolean; replayed?: boolean }>(
     env,
     "/create",
     { record },
   );
+  if (conflict) {
+    return json(409, { status: "conflict", message: "request_key already used for a different request" });
+  }
+  if (replayed) {
+    return json(409, { status: "conflict", message: "put request_key was already consumed" });
+  }
   // 幂等续等命中：客户端断线重连，沿用原记录，不重推通知（对齐 Go 的 request_reattached）。
   const effective = reused ?? record;
   const effectiveId = effective.id;
@@ -247,18 +254,25 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
 
 async function handleDecision(request: Request, env: Env, id: string): Promise<Response> {
   if (request.method !== "POST") return methodNotAllowed();
-  const body = await readJson(request, ["decision", "sig", "payload", "lease_grants"]);
+  const body = await readJson(request, ["decision", "decision_kind", "sig", "payload", "lease_grants"]);
   if (body === null) {
     return json(400, { status: "invalid_decision", message: "invalid decision body" });
   }
   if (body.decision !== "approve" && body.decision !== "deny") {
     return json(400, { status: "invalid_decision", message: "invalid decision" });
   }
+  if (body.decision_kind !== undefined && body.decision_kind !== DECISION_KIND_PUT_RECEIPT) {
+    return json(400, { status: "invalid_decision", message: "invalid decision_kind" });
+  }
+  if (body.decision_kind === DECISION_KIND_PUT_RECEIPT && body.decision !== "approve") {
+    return json(400, { status: "invalid_decision", message: "put receipt decision kind requires approve" });
+  }
   const result = await callDo<{ ok: boolean; status?: number; reason?: string }>(env, "/decide", {
     id,
     decision: body.decision,
     sig: str(body.sig),
     payload: str(body.payload),
+    decisionKind: str(body.decision_kind),
     leaseGrants: body.lease_grants,
     gateway: new URL(request.url).origin,
     deviceToken: bearerToken(request.headers.get("authorization")),

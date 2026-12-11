@@ -24,6 +24,10 @@ interface IntakeKeyRecord {
 }
 
 export type IntakeKeyResult = { found: false } | { found: true; intakePub: string; updatedAt: number };
+export type IntakeKeyPutResult =
+  | { outcome: "invalid" }
+  | { outcome: "conflict" }
+  | { outcome: "ok"; intakePub: string; updatedAt: number; action: "registered" | "replaced" | "unchanged" };
 
 // RFC 7748 low-order points。joinCore.ts 也有一份；测试直接用 node 跑 TS，跨文件
 // extensionless runtime import 解析不了，所以这里保持小型纯函数副本并靠 parity 测试对齐。
@@ -88,11 +92,19 @@ export async function intakeKeyGet(storage: KVStorage, tenant: unknown): Promise
   return { found: true, intakePub: record.intakePub, updatedAt: record.updatedAt };
 }
 
-export async function intakeKeyPut(storage: KVStorage, tenant: unknown, intakePub: unknown): Promise<IntakeKeyResult> {
-  if (!validateIntakePublicKey(intakePub)) return { found: false };
-  const record = { intakePub, updatedAt: Date.now() } satisfies IntakeKeyRecord;
-  await storage.put(intakeTenantKey(tenant), record);
-  return { found: true, intakePub, updatedAt: record.updatedAt };
+export async function intakeKeyPut(storage: KVStorage, tenant: unknown, intakePub: unknown, replace: unknown): Promise<IntakeKeyPutResult> {
+  if (!validateIntakePublicKey(intakePub) || (replace !== undefined && replace !== null && typeof replace !== "boolean")) {
+    return { outcome: "invalid" };
+  }
+  const key = intakeTenantKey(tenant);
+  return await storage.transaction(async (txn) => {
+    const previous = await txn.get<IntakeKeyRecord>(key);
+    if (previous && previous.intakePub !== intakePub && replace !== true) return { outcome: "conflict" as const };
+    const action = !previous ? "registered" : previous.intakePub === intakePub ? "unchanged" : "replaced";
+    const record = { intakePub, updatedAt: Date.now() } satisfies IntakeKeyRecord;
+    await txn.put(key, record);
+    return { outcome: "ok" as const, intakePub, updatedAt: record.updatedAt, action };
+  });
 }
 
 export async function vaultGet(storage: KVStorage, tenant: unknown): Promise<VaultGetResult> {
@@ -232,13 +244,26 @@ export async function handleVaultIntakeKey(request: Request, deps: VaultIntakeKe
   if (device.role !== "approver") {
     return jsonResp(401, { status: "unauthorized", message: "approver device required" });
   }
-  const body = await deps.readJsonLimit(request, ["intake_pub"], MAX_INTAKE_KEY_BODY);
+  const body = await deps.readJsonLimit(request, ["intake_pub", "replace"], MAX_INTAKE_KEY_BODY);
   if (body === null || !validateIntakePublicKey(body.intake_pub)) {
     return jsonResp(400, { status: "invalid_request", message: "invalid intake_pub" });
   }
-  const put = await deps.callDo<IntakeKeyResult>("/intake-key-put", { tenant: device.tenant, intakePub: body.intake_pub });
-  if (!put.found) {
+  if (body.replace !== undefined && typeof body.replace !== "boolean") {
+    return jsonResp(400, { status: "invalid_request", message: "replace must be a boolean" });
+  }
+  const put = await deps.callDo<IntakeKeyPutResult>("/intake-key-put", {
+    tenant: device.tenant,
+    intakePub: body.intake_pub,
+    replace: body.replace === true,
+  });
+  if (put.outcome === "conflict") {
+    return jsonResp(409, { status: "conflict", message: "intake key replacement requires replace=true" });
+  }
+  if (put.outcome !== "ok") {
     return jsonResp(400, { status: "invalid_request", message: "invalid intake_pub" });
+  }
+  if (put.action !== "unchanged") {
+    console.log(JSON.stringify({ event: put.action === "replaced" ? "vault_intake_key_replaced" : "vault_intake_key_registered", tenant: device.tenant, result: "ok" }));
   }
   return jsonResp(200, { intake_pub: put.intakePub, updated_at: new Date(put.updatedAt).toISOString() });
 }
