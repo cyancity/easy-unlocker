@@ -3,9 +3,9 @@ import type { Outcome, PendingRecord } from "./brokerState";
 import type { Env } from "./env";
 import { sendFcm } from "./fcm";
 import { routeJoinRequest } from "./joinHttp";
-import type { RequesterAuth } from "./leaseHttp";
+import type { DeviceAuth, RequesterAuth } from "./leaseHttp";
 import { routeLeaseRequest } from "./leaseHttp";
-import { ALLOWED_REQUEST_KEYS, isBundleItemName, normalizeBundleItems, validateRequest } from "./protocol";
+import { ALLOWED_REQUEST_KEYS, isBundleItemName, normalizeBundleItems, validateRequest, validateVaultWriteAudit } from "./protocol";
 import { bearer, bearerToken, decisionSignature } from "./sign";
 import { handleVault } from "./vault";
 
@@ -479,6 +479,18 @@ async function requireApproverTenant(request: Request, env: Env): Promise<string
   return authz.ok ? (authz.tenant ?? "default") : null;
 }
 
+async function requireApproverDevice(request: Request, env: Env): Promise<DeviceAuth | null> {
+  const deviceToken = bearerToken(request.headers.get("authorization"));
+  if (deviceToken === "") return null;
+  const authz = await callDo<{ ok: boolean; id?: string; name?: string; role?: string; tenant?: string }>(
+    env,
+    "/device-authorized",
+    { deviceToken },
+  );
+  if (!authz.ok || !authz.id || authz.role !== "approver") return null;
+  return { id: authz.id, name: authz.name ?? "", tenant: authz.tenant || "default" };
+}
+
 async function requireRequesterDevice(request: Request, env: Env): Promise<RequesterAuth | null> {
   const deviceToken = bearerToken(request.headers.get("authorization"));
   if (deviceToken === "") return null;
@@ -524,6 +536,7 @@ export default {
       if (joinResp !== null) return joinResp;
       const leaseResp = await routeLeaseRequest(request, path, {
         requireApproverTenant: (req) => requireApproverTenant(req, env),
+        requireApproverDevice: (req) => requireApproverDevice(req, env),
         requireRequesterDevice: (req) => requireRequesterDevice(req, env),
         callDo: <T>(doPath: string, body: unknown) => callDo<T>(env, doPath, body),
         sendDiskWritePush: (pushToken, gateway, eventId) =>
@@ -531,6 +544,12 @@ export default {
             kind: "disk_write",
             eventId,
           }),
+        sendVaultWritePush: (pushToken, gateway, eventId) =>
+          sendFcm(env.EASY_UNLOCKER_FCM_CREDENTIALS, pushToken, "", gateway, {
+            kind: "vault_write",
+            eventId,
+          }),
+        validateVaultWriteAudit,
       });
       if (leaseResp !== null) return leaseResp;
       if (path === "/v1/device/pair-code") return await handlePairCode(request, env);

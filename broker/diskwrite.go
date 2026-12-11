@@ -4,9 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net/http"
-	"regexp"
 	"sort"
-	"strconv"
 	"time"
 
 	"github.com/cyancity/easy-unlocker/internal/protocol"
@@ -47,33 +45,12 @@ type diskWriteAlert struct {
 	eventID string
 }
 
-var strictRFC3339Re = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$`)
-
 func randomHex128() (string, error) {
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(raw), nil
-}
-
-func parseStrictRFC3339(raw string) (time.Time, bool) {
-	m := strictRFC3339Re.FindStringSubmatch(raw)
-	if m == nil {
-		return time.Time{}, false
-	}
-	if m[7] != "" {
-		oh, _ := strconv.Atoi(m[8])
-		om, _ := strconv.Atoi(m[9])
-		if oh > 23 || om > 59 {
-			return time.Time{}, false
-		}
-	}
-	ts, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return ts.UTC(), true
 }
 
 func shouldIssueDiskWriteTicket(mode, delivery, item string) bool {
@@ -230,7 +207,7 @@ func (l *leaseState) recordDiskWriteAudit(tenant, deviceID string, req protocol.
 	now := l.now()
 	writtenAt := now
 	if req.WrittenAt != "" {
-		parsed, ok := parseStrictRFC3339(req.WrittenAt)
+		parsed, ok := protocol.ParseStrictRFC3339(req.WrittenAt)
 		if !ok {
 			return http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid written_at"}, "", false
 		}
@@ -346,9 +323,27 @@ func (l *leaseState) pruneExpired(now time.Time) []diskWriteAlert {
 	for k, hits := range l.dwPushRate {
 		saveRateHits(l.dwPushRate, k, pruneWindow(hits, cutoff))
 	}
+	for k, hits := range l.vwAuditRate {
+		saveRateHits(l.vwAuditRate, k, pruneWindow(hits, cutoff))
+	}
+	for k, hits := range l.vwPushRate {
+		saveRateHits(l.vwPushRate, k, pruneWindow(hits, cutoff))
+	}
 	for id, ev := range l.events {
 		if !ev.ExpiresAt.After(now) {
 			delete(l.events, id)
+			dirty = true
+		}
+	}
+	for id, ev := range l.vaultWriteEvents {
+		if !ev.ExpiresAt.After(now) {
+			delete(l.vaultWriteEvents, id)
+			dirty = true
+		}
+	}
+	for key, rec := range l.vaultWriteRequests {
+		if !rec.ExpiresAt.After(now) {
+			delete(l.vaultWriteRequests, key)
 			dirty = true
 		}
 	}
