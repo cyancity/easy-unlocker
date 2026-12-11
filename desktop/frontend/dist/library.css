@@ -9,7 +9,7 @@
 .content > .pane { background: transparent; border: 0; border-radius: 0; }
 .content > .lib-detail { border-left: 1px solid var(--hair); overflow-x: hidden; container: detail / inline-size; }
 .list-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 4px; }
-.list-head .t { font-weight: var(--fw-strong); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list-head .t { font-weight: var(--fw-mid); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-head .t .muted { font-weight: var(--fw-body); }
 .lib-detail > * { max-width: 860px; }
 .rows { padding: 0 6px 8px; }
@@ -20,8 +20,8 @@
 .row .mono-tile { width: 32px; height: 32px; border-radius: var(--r-tile); font-size: var(--fs-body); }
 .row[aria-selected="true"] { background: var(--fg-soft-h); }
 .row .txt { flex: 1; min-width: 0; }
-.row .t1 { font-size: var(--fs-name); font-weight: var(--fw-mid); line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row .t2 { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .t1 { font-size: var(--fs-name); font-weight: var(--fw-mid); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .t2 { color: var(--muted); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row .t2.mono { font-family: var(--mono); }
 .row .side { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .group-head { display: flex; align-items: center; gap: 8px; padding: 12px 10px 4px; color: var(--muted); }
