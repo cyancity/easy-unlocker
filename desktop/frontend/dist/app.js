@@ -10,7 +10,7 @@ let reqTtl = 900;
 
 function goto(p) {
   if (page === "restore" && p !== "restore") stopQr();
-  if (p !== "library") lib.flash = "";
+  if (p !== "library") { lib.flash = ""; if (lib.adding) dropAdd(); }
   page = p;
   document.body.classList.toggle("bare", p === "restore" || p === "lock");
   document.body.style.overflow = "";
@@ -92,6 +92,7 @@ function wipeVaultUi() {
   lib.detail = null; lib.sel = ""; lib.editNote = false; lib.fresh = null;
   ["lib-detail", "lib-list", "device-list"].forEach((id) => { const el = $(id); if (el) el.innerHTML = ""; });
   wipeLeasePanels();
+  dropAdd(); lib.added.clear();
   return B.flushClipClear();
 }
 
@@ -269,6 +270,7 @@ window.addEventListener("resize", () => {
 });
 
 async function boot() {
+  initChrome();
   bindNav(); bindLibrary(); bindImport(); bindRestore(); bindLayer(); bindLock(); bindRequest(); bindDevices(); bindRuntimeEvents();
   if (!A) { showSetup(); return; }
   try {

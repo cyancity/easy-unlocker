@@ -9,6 +9,7 @@ const CAPS = {
   reveal: "RevealItem",
   clearClipboard: "ClearClipboard",
   setPurpose: "SetItemPurpose",
+  addItem: "AddItem",
   importPending: "ImportEnvPendingCount",
   importLocations: "ImportEnvLocations",
   importPickFolder: "ImportEnvPickFolder",
@@ -160,6 +161,15 @@ const B = {
   flushClipClear,
   reveal: (key, field) => capCall("reveal", key, field),
   setPurpose: (key, text) => capCall("setPurpose", key, text),
+  // 添加面板 → AddItem(input)，input 形状见 BRIDGE.md「手动添加/编辑凭据」；返回的元数据不含明文。
+  async addItem(p) {
+    const fields = { secret: p.secret };
+    if (p.username) fields.username = p.username;
+    if (p.site) fields.site = p.site;
+    const input = { name: p.name, category: p.category, fields };
+    if (p.purpose) input.purpose = p.purpose;
+    return normItem(await capCall("addItem", input));
+  },
   async importPendingCount() {
     if (!has("importPending")) return 0;
     return num(await capCall("importPending").catch(() => 0)) || 0;

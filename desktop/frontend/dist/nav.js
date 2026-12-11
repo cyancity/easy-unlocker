@@ -2,36 +2,41 @@
 
 // nav.js：玻璃侧栏（6 类分两组 + 滑动胶囊）、侧栏底部状态、窄窗口底部标签栏。
 
-function navItem(key, icon, label, right, current) {
-  return `<button type="button" class="nav-item" data-nav="${key}"${current ? ' aria-current="page"' : ""}>${icon}<span class="grow">${label}</span>${right || ""}</button>`;
+function navItem(key, icon, label, right, current, cls) {
+  return `<button type="button" class="nav-item${cls ? " " + cls : ""}" data-nav="${key}" title="${esc(label)}"${current ? ' aria-current="page"' : ""}>${icon}<span class="grow">${label}</span>${right || ""}</button>`;
 }
 
 function libReady() {
   return state.status?.vault_state === "unlocked" && state.itemsLoaded && !state.itemsError;
 }
 
+// 侧栏：待批准、凭据库（6 类是它的子项，前 2 类和后 4 类之间空一格加细线）、设备；
+// 取一条凭据和换机恢复放底部。分组不写标题，组的意思靠间隔表达。
 function renderNav() {
   const nav = $("nav");
   if (!nav) return;
   const ready = libReady();
   const byCat = countByCat(state.items);
   const pend = state.pending.length;
-  const libAll = page === "library" && lib.cat === "all";
+  const inLib = page === "library";
+  const libAll = inLib && lib.cat === "all";
   const count = (n) => (ready ? `<span class="count">${fmtNum(n)}</span>` : "");
   let h = "";
   h += navItem("approve", ic("inbox"), "待批准", pend ? `<span class="badge">${fmtNum(pend)}</span>` : "", page === "approve");
-  h += navItem("library", ic("vault"), "凭据库", count(state.items.length), libAll);
-  h += navItem("import", ic("scan"), "智能导入", state.importPending ? `<span class="badge soft" title="还没进库的 .env 变量">${fmtNum(state.importPending)}</span>` : "", page === "import");
-  h += navItem("devices", ic("devices"), "设备", "", page === "devices");
-  GROUPS.forEach((g) => {
-    h += `<div class="nav-label">${g.name}</div>`;
+  h += navItem("library", ic("vault"), "凭据库", count(state.items.length), libAll, inLib && !libAll ? "parent-on" : "");
+  h += `<div class="nav-subs" role="group" aria-label="凭据分类">`;
+  GROUPS.forEach((g, gi) => {
+    if (gi) h += `<div class="nav-split" aria-hidden="true"></div>`;
     catsIn(g.g).forEach((c) => {
-      h += navItem("cat:" + c.k, navDot(c.k), c.name, count(byCat[c.k]), page === "library" && lib.cat === c.k);
+      h += navItem("cat:" + c.k, navDot(c.k), c.name, count(byCat[c.k]), inLib && lib.cat === c.k, "sub");
     });
   });
-  h += `<div class="nav-label">其他</div>`;
+  h += `</div>`;
+  h += navItem("devices", ic("devices"), "设备", "", page === "devices");
+  h += `<div class="nav-tail">`;
   h += navItem("request", ic("key"), "取一条凭据", "", page === "request");
   h += navItem("restore", ic("refresh"), "换机恢复", "", page === "restore");
+  h += `</div>`;
   const lens = nav.querySelector(":scope > .lens");
   nav.innerHTML = h;
   if (lens) nav.prepend(lens);

@@ -5,7 +5,7 @@
 const MASK = "••••••••";
 
 function copyMainBtn(label, field) {
-  return `<button type="button" class="btn btn-soft" data-copy-secret="${field}" aria-label="复制${label}"><span class="swap"><span class="s1">${ic("copy")}<span>复制${label}</span></span><span class="s2" aria-hidden="true">${ic("check")}<span>已复制</span></span></span></button>`;
+  return `<button type="button" class="btn btn-sm btn-soft" data-copy-secret="${field}" aria-label="复制${label}" title="复制${label}"><span class="swap"><span class="s1">${ic("copy")}<span>复制${label}</span></span><span class="s2" aria-hidden="true">${ic("check")}<span>已复制</span></span></span></button>`;
 }
 
 function copyPlainBtn(label, text) {
@@ -23,7 +23,7 @@ function secretRow(it, label, field, opts) {
 
 function textRow(label, value, mono, copy) {
   if (!value) return "";
-  return `<div class="f-row"><span class="f-label">${label}</span><span class="val${mono ? " mono" : ""}">${esc(value)}</span><span class="f-acts">${copy ? copyPlainBtn(label, value) : ""}</span></div>`;
+  return `<div class="f-row"><span class="f-label">${label}</span><span class="val one${mono ? " mono" : ""}" title="${esc(value)}">${esc(value)}</span><span class="f-acts">${copy ? copyPlainBtn(label, value) : ""}</span></div>`;
 }
 
 function noteRow(it) {
@@ -32,7 +32,7 @@ function noteRow(it) {
   return `<div class="f-row"><span class="f-label">备注</span><span class="val"><span class="secret plain"><span class="mask">已存一段备注</span><span class="real"></span></span></span><span class="f-acts">${reveal}<button type="button" class="icon-btn" data-copy-secret="note" aria-label="复制备注" title="复制备注">${ic("copy")}</button></span></div>`;
 }
 
-const holdBtn = (field, label) => `<button type="button" class="btn btn-sm btn-ghost hold" data-hold="${field}" aria-label="按住显示${label}">${ic("eye")}<span>按住显示</span></button>`;
+const holdBtn = (field, label) => `<button type="button" class="btn btn-sm btn-ghost hold" data-hold="${field}" aria-label="按住显示${label}" title="按住显示${label}">${ic("eye")}<span>按住显示</span></button>`;
 
 function recoverySummary(it) {
   const used = it.recoveryUsed || 0;
@@ -90,9 +90,10 @@ function purposeHtml(it) {
 
 function usageHtml(it) {
   if (!it.usages.length) return "";
+  // 每条两行：项目名加机器小标；下面是「文件:行号」，等宽灰字，太长从中间省略
   return `<div class="section"><h3>谁在用它</h3><div class="fields">${it.usages.map((u) => {
-    const path = u.path + (u.line ? ` 第 ${u.line} 行` : "");
-    return `<div class="usage"><span class="proj" title="${esc(u.project)}">${esc(u.project)}</span><span class="usage-path" title="${esc(path)}">${splitPath(path)}</span>${u.machine ? `<span class="chip" title="${esc(u.machine)}">${esc(u.machine)}</span>` : ""}</div>`;
+    const path = u.path + (u.line ? `:${u.line}` : "");
+    return `<div class="usage"><div class="u1"><span class="proj" title="${esc(u.project)}">${esc(u.project)}</span>${u.machine ? `<span class="chip" title="${esc(u.machine)}">${esc(u.machine)}</span>` : ""}</div><span class="usage-path" title="${esc(path)}">${splitPath(path)}</span></div>`;
   }).join("")}</div></div>`;
 }
 

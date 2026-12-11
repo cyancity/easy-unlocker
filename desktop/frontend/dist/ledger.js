@@ -1,6 +1,6 @@
 "use strict";
 
-// ledger.js：导入页右侧常驻的「去向账本」，以及「发给模型的原文」抽屉。
+// ledger.js：导入页的「去向账本」（一行说明加抽屉），以及「发给模型的原文」抽屉。
 // 绿勾是已经发生的，空心圈是还没发生的；发给模型是唯一离开本机的东西，一直用琥珀色。
 
 function ledgerRows(step) {
@@ -45,20 +45,33 @@ function ledgerRows(step) {
   ];
 }
 
+// 步骤条下面一行：一句话说清去向，点「看去向账本」打开抽屉看全部明细。
+function ledgerLine(step) {
+  const text = step >= 5 ? "导入完成，明文一直没离开这台电脑" : step >= 4 ? "值只在本机内存里读一次，读完马上加密" : "只读变量名，值到第 4 步才在本机读";
+  return `<p class="ledger-line">${ic("shield")}<span class="grow">${text}</span><button type="button" class="btn btn-sm btn-text" data-act="ledger" aria-haspopup="dialog">${ic("book")}看去向账本</button></p>`;
+}
+
 function ledgerHtml(step) {
-  const done = step >= 5;
   const stateText = { ok: "已完成", out: "会离开本机", todo: "还没发生", keep: "全程保证" };
   const node = { ok: ic("check"), out: ic("send"), todo: "", keep: ic("file") };
-  let h = `<aside class="card ledger" aria-label="去向账本"><div class="ledger-head"><div class="t">${ic("book")}去向账本</div>
-    <div class="s">${done ? "导入完成，明文一直没离开这台电脑。" : "这次导入碰了什么，都记在这里。"}</div>
-    <button type="button" class="btn btn-sm btn-ghost ledger-toggle" data-act="ledger" aria-expanded="${imp.ledgerOpen}">${imp.ledgerOpen ? "收起明细" : "看明细"}</button></div>`;
-  h += `<div class="ledger-body${imp.ledgerOpen ? "" : " m-collapsed"}"><ol class="tl">`;
+  let h = `<p class="ledger-s">${step >= 5 ? "导入完成，明文一直没离开这台电脑。" : "这次导入碰了什么，都记在这里。"}</p><ol class="tl">`;
   ledgerRows(step).forEach((r) => {
     h += `<li class="lgr ${r.st}"><span class="node ${r.st}" aria-hidden="true">${node[r.st]}</span><div class="grow">
       <div class="tt">${r.t}<span class="sr">，${stateText[r.st]}</span></div><div class="dd">${r.d}</div><div class="when">${r.w}</div>
       ${r.btn ? `<button type="button" class="btn btn-sm btn-ghost" data-act="${r.act}">${ic("code")}${r.btn}</button>` : ""}</div></li>`;
   });
-  return h + "</ol></div></aside>";
+  return h + "</ol>";
+}
+
+// 去向账本抽屉：宽 420 的玻璃抽屉，里面的「看原文」「看一段示例」照常打开原文抽屉。
+function openLedger() {
+  const step = B.has("importScan") ? imp.step : 1;
+  $("layer").innerHTML = `<div class="scrim drawer-scrim" id="scrim"><div class="sheet ledger-sheet glass thick float" role="dialog" aria-modal="true" aria-labelledby="lg-t">
+    <div class="sheet-head"><h2 id="lg-t">去向账本</h2><button type="button" class="icon-btn" data-act="closelayer" aria-label="关闭">${ic("x")}</button></div>
+    <div class="sheet-body ledger">${ledgerHtml(step)}</div></div></div>`;
+  const sc = $("scrim");
+  requestAnimationFrame(() => sc.classList.add("open"));
+  sc.querySelector('[data-act="closelayer"]').focus();
 }
 
 function payloadLine(line) {
@@ -107,13 +120,15 @@ async function openPayload(example) {
 
 function closeLayer() {
   $("layer").innerHTML = "";
-  const b = document.querySelector('[data-act^="payload"]');
+  const b = document.querySelector('[data-act="ledger"], [data-act^="payload"]');
   if (b) b.focus();
 }
 
 function bindLayer() {
   $("layer").addEventListener("click", (e) => {
-    if (e.target.id === "scrim" || e.target.closest('[data-act="closelayer"]')) closeLayer();
+    if (e.target.id === "scrim" || e.target.closest('[data-act="closelayer"]')) { closeLayer(); return; }
+    const b = e.target.closest('[data-act^="payload"]');
+    if (b) openPayload(b.dataset.act === "payload-example");
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;

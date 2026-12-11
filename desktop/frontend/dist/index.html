@@ -49,6 +49,11 @@
   <symbol id="i-phone" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2"/><path d="M12 18h.01"/></symbol>
   <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></symbol>
+  <symbol id="i-import" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m8 11 4 4 4-4"/><path d="M8 5H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-4"/></symbol>
+  <symbol id="cap-min" viewBox="0 0 10 10"><path d="M0 5.5h10"/></symbol>
+  <symbol id="cap-max" viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" rx="1"/></symbol>
+  <symbol id="cap-restore" viewBox="0 0 10 10"><rect x="0.5" y="2.5" width="7" height="7" rx="1"/><path d="M2.5 2.5V1.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1"/></symbol>
+  <symbol id="cap-close" viewBox="0 0 10 10"><path d="m0.5 0.5 9 9"/><path d="m9.5 0.5-9 9"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
   <symbol id="i-send" viewBox="0 0 24 24"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
@@ -60,6 +65,15 @@
 </svg>
 <div class="ambient" aria-hidden="true"></div>
 <div class="app" id="app">
+  <!-- Windows 上自绘标题栏：内容区顶上一条拖动区，右端三个窗口按钮；其他平台用系统标题栏，这条不显示 -->
+  <header class="titlebar" id="titlebar" hidden>
+    <div class="tb-drag"></div>
+    <div class="caption" role="group" aria-label="窗口">
+      <button type="button" class="cap" data-win="min" aria-label="最小化" title="最小化"><svg class="cg" aria-hidden="true"><use href="#cap-min"/></svg></button>
+      <button type="button" class="cap" data-win="max" aria-label="最大化" title="最大化"><svg class="cg" aria-hidden="true"><use href="#cap-max"/></svg></button>
+      <button type="button" class="cap close" data-win="close" aria-label="关闭" title="关闭"><svg class="cg" aria-hidden="true"><use href="#cap-close"/></svg></button>
+    </div>
+  </header>
   <aside class="sidebar glass" id="sidebar" aria-label="主导航">
     <div class="brand"><span class="brand-mark" aria-hidden="true"><svg class="ic"><use href="#i-lock"/></svg></span><span class="brand-name">Easy Unlocker</span></div>
     <nav class="nav" id="nav" aria-label="页面和分类"></nav>
@@ -145,11 +159,13 @@
 <div id="toast-root" aria-live="polite"></div>
 <div id="live" class="sr" aria-live="polite"></div>
 <script src="ui.js"></script>
+<script src="chrome.js"></script>
 <script src="cats.js"></script>
 <script src="bridge.js"></script>
 <script src="nav.js"></script>
 <script src="library.js"></script>
 <script src="detail.js"></script>
+<script src="addpanel.js"></script>
 <script src="ledger.js"></script>
 <script src="import.js"></script>
 <script src="restore.js"></script>
