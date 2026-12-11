@@ -112,6 +112,7 @@ class MainActivity : FragmentActivity() {
         }
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
+                vm.onAppForeground()
                 vm.startWatching()
                 Push.fetch(this@MainActivity) { vm.registerPushToken(it) }
             }
@@ -120,7 +121,7 @@ class MainActivity : FragmentActivity() {
                 if (authenticating) {
                     lockAfterAuth = true
                 } else if (!picking) {
-                    vm.lock()
+                    vm.onAppBackground()
                 }
             }
         })
@@ -313,6 +314,8 @@ class MainActivity : FragmentActivity() {
                         if (next) chime()
                     },
                     onAutoClose = vm::setAutoCloseSeconds,
+                    onAutoLock = vm::setAutoLock,
+                    onLock = vm::lockNow,
                     onSetPassword = { pw -> vm.setPassword(pw) },
                     onClearPassword = { vm.clearPassword() },
                     onToastShown = vm::clearToast,

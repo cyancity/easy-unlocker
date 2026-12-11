@@ -400,7 +400,7 @@ class BrokerClient(
 
     private fun request(method: String, path: String, body: String?, bearer: String): String {
         val (code, text) = exchange(method, path, body, bearer)
-        if (code !in 200..299) throw RuntimeException("Broker $code $text")
+        if (code !in 200..299) throw BrokerHttpException(code, text)
         return text
     }
 
@@ -424,4 +424,9 @@ class BrokerClient(
         val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
         return code to text
     }
+}
+
+/** 网关回了非 2xx。401 = 这台手机的令牌在网关上已失效（被撤销 / 过期）。 */
+class BrokerHttpException(val status: Int, body: String) : RuntimeException("Broker $status $body") {
+    val unauthorized: Boolean get() = status == 401
 }

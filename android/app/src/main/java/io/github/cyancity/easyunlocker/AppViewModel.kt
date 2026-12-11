@@ -11,6 +11,7 @@ import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.data.ActiveLease
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.ApprovalValidation
+import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
@@ -35,6 +36,7 @@ import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.PostAuthDecision
 import io.github.cyancity.easyunlocker.data.PostAuthDestination
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
+import io.github.cyancity.easyunlocker.data.VaultHolds
 import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.SyncResult
 import io.github.cyancity.easyunlocker.data.UnlockMethod
@@ -124,6 +126,7 @@ data class UiState(
     /** 已选好备份文件、等输恢复码；备份字节在 VM 里，不进 state。 */
     val vaultImportPrompt: Boolean = false,
     val autoCloseSeconds: Int = 3,
+    val autoLock: AutoLockTimeout = AutoLockTimeout.DEFAULT,
     val history: List<HistoryEntry> = emptyList(),
     val openHistoryId: String? = null,
     val importOptions: List<ImportOption> = emptyList(),
@@ -164,7 +167,7 @@ data class UiState(
 }
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
-    private val repo = VaultRepository(app)
+    private val repo = VaultSession.repo(app)
     private val prefs = Prefs(app)
     private val historyStore = HistoryStore(app)
     private val pairingStore = PairingStore(app)
@@ -173,7 +176,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
     private var watching = false
-    private var vaultHold = 0
+    private val holds = VaultHolds()
     /** 已经为哪台网关拉过设备表：设置页那行不该等到点进设备页才有内容，但也不必每次 onStart 都拉。 */
     private var devicesLoadedFor = ""
     /** 其它网关的待批准轮询：比主循环慢一档，且同一时刻只允许一个在跑。 */
@@ -188,9 +191,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var sealRequestSeq = 0
     private val lockGen = AtomicInteger(0)
 
+    /** 交给 VaultSession 的上锁回调；同一个实例才能在 onCleared 时摘掉。 */
+    private val expireLock: () -> Unit = { lock() }
+
     init {
         // 库每次落盘都把密文推一份到当前网关：broker 只保管 blob，桌面端拿它+恢复码/密码本地解开。
         repo.onSaved = { pushVaultQuiet() }
+        VaultSession.attach(expireLock)
+        // 进程里库还开着（上次批准后自动关了页面、还没到上锁时间）：直接回到库里，不用再解锁。
+        if (repo.isUnlocked()) {
+            if (VaultSession.expired(_state.value.autoLock)) lockNow() else openVault()
+        }
     }
 
     private val watch = object : Runnable {
@@ -308,6 +319,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             sound = prefs.sound,
             lastExportAt = prefs.lastExportAt,
             autoCloseSeconds = prefs.autoCloseSeconds,
+            autoLock = prefs.autoLock,
             history = historyStore.load(),
             lastImportAt = prefs.lastImportAt,
         )
@@ -411,14 +423,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             pendingOpenDiskWrites = if (isDiskWrite) true else _state.value.pendingOpenDiskWrites,
         )
         if (switched) onActiveChanged()
+        if (!isDiskWrite && repo.isUnlocked()) openVault()
         if (isDiskWrite && repo.isUnlocked()) {
             _state.value = _state.value.copy(pendingDiskWriteEventId = "", pendingOpenDiskWrites = false, fromNotification = false)
             if (cleanEventId.isNotBlank()) openDiskWriteDetail(cleanEventId) else openDiskWrites()
         }
     }
 
+    /** 切到后台：按设置开始计时，立即档当场锁。 */
+    fun onAppBackground() = VaultSession.background(_state.value.autoLock)
+
+    /** 回前台：后台待够了时间就锁，没到就接着用。 */
+    fun onAppForeground() {
+        if (VaultSession.foreground(_state.value.autoLock)) lockNow()
+    }
+
+    /** 手动锁上 / 远端解绑 / 换密钥：不管弹层是否持着锁，立刻锁。 */
+    fun lockNow() {
+        holds.clear()
+        lock()
+    }
+
     fun lock() {
-        if (vaultHold > 0) return
+        if (holds.held) return
         lockGen.incrementAndGet()
         repo.lock()
         clearImport()
@@ -1357,6 +1384,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Thread {
             val result = syncer.op(pairing.id + "|" + pairing.url, BrokerClient(pairing.url, pairing.deviceToken))
             main.post {
+                if (VaultSession.remoteLatch.onSync(pairing.id, result)) remoteLock("网关上的库换了密钥，已上锁")
                 // 同步期间锁过库：结果（含状态文案）一律丢弃，不把锁前的信息带到锁后界面。
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank()) return@post
@@ -1497,6 +1525,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 broker.pending().filter { it.state == "waiting" }
             } catch (e: Exception) {
                 main.post {
+                    if (VaultSession.remoteLatch.onPendingFetch(pairingId, e)) {
+                        remoteLock("这台手机在网关上的授权已失效，已上锁")
+                    }
                     if (_state.value.activePairingId == pairingId) {
                         _state.value = _state.value.copy(loading = false, offline = true)
                     }
@@ -1542,6 +1573,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             main.post {
+                VaultSession.remoteLatch.onPendingFetch(pairingId, null)
                 // 请求飞行途中网关被切走了：这份结果属于旧网关，丢掉，别污染新网关的待批准
                 if (_state.value.activePairingId != pairingId) return@post
                 val prevSelectedId = _state.value.selectedPending?.request_id
@@ -1810,6 +1842,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(sound = value)
     }
 
+    fun setAutoLock(value: AutoLockTimeout) {
+        prefs.autoLock = value
+        _state.value = _state.value.copy(autoLock = value)
+    }
+
     fun setAutoCloseSeconds(value: Int) {
         prefs.autoCloseSeconds = value
         _state.value = _state.value.copy(autoCloseSeconds = prefs.autoCloseSeconds)
@@ -1846,13 +1883,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(history = next)
     }
 
-    private fun holdVault() {
-        vaultHold++
+    /**
+     * 远端解绑 / 换密钥：「永不上锁」也不能让一台已被撤掉的手机一直开着库。
+     * 同一信号只锁一次，重新解锁后不会被下一轮轮询再锁。
+     */
+    private fun remoteLock(reason: String) {
+        if (!repo.isUnlocked()) return
+        lockNow()
+        _state.value = _state.value.copy(message = reason)
     }
 
+    private fun holdVault() = holds.hold()
+
     private fun releaseVault() {
-        vaultHold = (vaultHold - 1).coerceAtLeast(0)
-        if (vaultHold == 0 && !watching) lock()
+        // 弹层开着时后台计时到点也没锁成：松手时补上。
+        if (holds.release(VaultSession.expired(_state.value.autoLock))) lock()
     }
 
     /**
@@ -2481,6 +2526,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        // 库会话是进程级的，不跟着 ViewModel 走；只把指向本 VM 的回调摘掉。
+        VaultSession.detach(expireLock)
+        repo.onSaved = null
         // 待导入的明文密码随 ViewModel 一起丢掉。
         pendingImport = emptyList()
         super.onCleared()

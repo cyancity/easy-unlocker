@@ -26,6 +26,7 @@ import io.github.cyancity.easyunlocker.data.JoinRequest
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.VaultAuthFlow
 import io.github.cyancity.easyunlocker.UiState
+import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import kotlinx.coroutines.delay
 
 private sealed class Sheet {
@@ -35,6 +36,7 @@ private sealed class Sheet {
     /** 批准页就地新建条目：requestId 与可选 rowIndex 绑定回写目标。 */
     data class PendingAdd(val requestId: String, val prefill: String, val forCA: Boolean, val rowIndex: Int = -1) : Sheet()
     data object AutoClose : Sheet()
+    data object AutoLock : Sheet()
     data object Password : Sheet()
     data object Export : Sheet()
     data class Menu(val id: String) : Sheet()
@@ -127,6 +129,8 @@ fun AppScreen(
     onHaptics: (Boolean) -> Unit,
     onSound: (Boolean) -> Unit,
     onAutoClose: (Int) -> Unit,
+    onAutoLock: (AutoLockTimeout) -> Unit,
+    onLock: () -> Unit,
     onUnlockPassword: (String) -> Unit,
     onSetPassword: (String) -> Unit,
     onClearPassword: () -> Unit,
@@ -218,17 +222,18 @@ fun AppScreen(
                     onClearError = onClearFormError,
                 )
                 Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
-                Screen.Vault -> VaultPane(state, vaultScroll, onOpenItem, onSyncVault) { onStartEdit(null) }
+                Screen.Vault -> VaultPane(state, vaultScroll, onOpenItem, onSyncVault, onLock) { onStartEdit(null) }
                 Screen.Item -> {
                     if (openItem != null) {
                         ItemPane(
                             item = openItem,
+                            autoLock = state.autoLock,
                             onBack = { onGo(Screen.Vault) },
                             onMenu = { sheet = Sheet.Menu(openItem.id) },
                             onCopy = onCopy,
                         )
                     } else {
-                        VaultPane(state, vaultScroll, onOpenItem, onSyncVault) { onStartEdit(null) }
+                        VaultPane(state, vaultScroll, onOpenItem, onSyncVault, onLock) { onStartEdit(null) }
                     }
                 }
                 Screen.Edit -> EditPane(
@@ -322,6 +327,7 @@ fun AppScreen(
                     onHaptics = onHaptics,
                     onSound = onSound,
                     onAutoClose = { sheet = Sheet.AutoClose },
+                    onAutoLock = { sheet = Sheet.AutoLock },
                     onEnableBiometricSeal = onEnableBiometricSeal,
                     onPassword = { sheet = Sheet.Password },
                 )
@@ -419,6 +425,10 @@ fun AppScreen(
                         )
                         Sheet.AutoClose -> AutoCloseSheet(state.autoCloseSeconds) { sec ->
                             onAutoClose(sec)
+                            sheet = Sheet.None
+                        }
+                        Sheet.AutoLock -> AutoLockSheet(state.autoLock) { choice ->
+                            onAutoLock(choice)
                             sheet = Sheet.None
                         }
                         Sheet.Export -> ExportSheet(
