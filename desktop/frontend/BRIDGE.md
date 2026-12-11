@@ -11,6 +11,8 @@
 `Items`、`CopyItem`、`RequestValue`、`Pending`、`Approve`、`Deny`、`Devices`、`RevokeDevice`、`RenameDevice`、
 `ConsumeStartupNotice`。事件：`vault:locked`、`pending:new`。
 
+窗口：`CloseWindow`（无入参、无返回）。Windows 自绘标题栏的关闭键调它，和系统关闭一样只把窗口收进托盘，真退出走托盘「退出」；`chrome.js` 直接调，没有时退回 Wails 运行时的 `WindowHide`。
+
 ## 待合并的方法（前端已做特征检测）
 
 | CAPS 键 | Go 方法 | 入参 | 返回 | 没有时前端怎么办 |
@@ -19,6 +21,8 @@
 | reveal | `RevealItem` | name, field（secret、note 或 recovery） | 明文字符串；recovery 返回 `[{code, used}]` 或按行分隔的字符串 | 不显示「按住显示」；恢复码行写「恢复码在手机上看」 |
 | clearClipboard | `ClearClipboard` | 无 | 无 | 30 秒后用 Wails 运行时把剪贴板写空 |
 | setPurpose | `SetItemPurpose` | name, text | 无 | 不显示「改用途」 |
+| addItem | `AddItem` | `input`（见下「手动添加/编辑凭据」） | 新条目元数据（同下，永不含明文值） | 不显示「手动添加」入口 |
+| updateItem | `UpdateItem` | targetName（原主名）, `input`（见下；未传的 `fields` 键保留原值，传 `""` 清空） | 更新后的条目元数据（同下，永不含明文值） | 不显示「编辑凭据」入口 |
 | importPending | `ImportEnvPendingCount` | 无 | 整数 | 侧栏不挂徽标 |
 | importLocations | `ImportEnvLocations` | 无 | `{locations:[{path,desc,checked,error,files,bad_files[]}], repos:{count,roots[]}}`；`bad_files` 是该位置里读不了的文件，有它时前端只跳过这些文件，没有时只能整个位置不扫 | 导入页显示「这个版本还不能智能导入」 |
 | importPickFolder | `ImportEnvPickFolder` | 无 | `{path,desc}` 或 null | 不显示「添加文件夹」 |
@@ -54,6 +58,43 @@
 `tail`（值的末 4 位，用于打码显示）、`purpose`、`purpose_short`、`purpose_source`（auto 或 user）、
 `usages[{project, path, line, machine}]`、`last_used_at`、`last_used_note`、`expires_at`、`scope`、
 `site`、`username`、`host`、`port`、`database`、`fingerprint`、`key_type`、`key_path`、`recovery_total`、`recovery_used`。
+
+## 手动添加/编辑凭据（`AddItem` / `UpdateItem`）
+
+入参 `input` 结构：
+
+```json
+{
+  "name": "条目主名（AddItem 必填；UpdateItem 留空保持原名，支持改名）",
+  "category": "login | totp | api | token | db | key（AddItem 必填；UpdateItem 留空保持原类别）",
+  "aliases": ["可选别名（UpdateItem 省略或 null 保留原别名，[] 清空）"],
+  "fields": {
+    "secret": "主凭据值（单值或多行，如密码/密钥/令牌/TOTP 种子/私钥）",
+    "note": "备注或多行文本（如整份 JSON 凭据文件、PEM 证书等，原样保留换行）",
+    "recovery": "两步验证恢复码（按行分隔，可带 (used) / （已用） 后缀）",
+    "title": "展示标题",
+    "vendor": "服务商",
+    "var_name": "环境变量名（api/token/db）",
+    "username": "用户名（login/totp/db）",
+    "site": "网站（login/totp）",
+    "host": "主机（db）",
+    "port": "端口（db）",
+    "database": "库名（db）",
+    "scope": "权限范围（token）",
+    "expires_at": "过期时间 ISO 字符串（token）",
+    "fingerprint": "公钥指纹（key）",
+    "key_type": "密钥类型（key）",
+    "key_path": "文件路径（key）"
+  },
+  "purpose": "用途备注（可选；UpdateItem 省略或 null 保留原用途，\"\" 清空；非空时自动标 purpose_source=\"user\"）"
+}
+```
+
+规则与边界：
+- 仅接受上表白名单字段，未知键直接拒绝；条目名与别名禁止控制字符及不可见格式字符（如零宽字符）；`aliases` ≤ 32 个（大小写不敏感去重）；`secret`/`note`/`recovery` 单项上限 512 KiB（`recovery` ≤ 256 条），其余元数据字段为单行且 ≤ 500 字符，`purpose` ≤ 1000 字符；整库加密密文 ≤ 2 MiB；三类值字段至少填一项（更新后至少保留一项）。
+- 锁库或非批准端直接拒绝（fail-closed）；同步途中锁库或切库会中止并不覆写新库；远端换密钥时自动锁库并触发 `vault:locked`。
+- 主名与别名不区分大小写查重，撞名明确报错不覆盖；更新不存在的 `targetName` 报错。
+- 后端重加密整包并带 `expected_rev` 推送，409 冲突时拉取最新远端并在其上重放本次变更后重试一次（保留远端密钥轮换与删除墓碑，不复活已删条目），仍冲突报错不覆盖。成功后触发 `vault:changed`，返回 `itemMeta`（永不含字段明文值，字段值不进日志）。
 
 ## 核对数据（`ImportEnvScan` 的返回）
 

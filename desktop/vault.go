@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/cyancity/easy-unlocker/cli"
+	"github.com/cyancity/easy-unlocker/internal/vaultwrite"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -44,105 +45,12 @@ type wrapFileJSON struct {
 	MemKiB int    `json:"memKiB"`
 }
 
-// vaultItem 是明文条目，与 Android VaultItem 同形状；Extra 原样保留别端写入的未知字段，
-// 桌面重新加密上传时不丢。
-type vaultItem struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Aliases []string `json:"aliases"`
-	Secret  string   `json:"secret"`
-	Note    string   `json:"note"`
-	// UpdatedAt 是 Unix 毫秒，手机端按它做条目级合并。
-	UpdatedAt int64                      `json:"updated_at,omitempty"`
-	Extra     map[string]json.RawMessage `json:"-"`
-}
-
-type vaultPlaintext struct {
-	Items   []vaultItem `json:"items"`
-	VaultID string      `json:"vault_id"`
-	// Deleted 是删除墓碑：条目 id → 删除时的 Unix 毫秒，防止别端合并时把删掉的条目带回来。
-	Deleted map[string]int64           `json:"deleted,omitempty"`
-	Extra   map[string]json.RawMessage `json:"-"`
-}
-
-func (it vaultItem) MarshalJSON() ([]byte, error) {
-	type known vaultItem
-	k := known(it)
-	if k.Aliases == nil {
-		k.Aliases = []string{}
-	}
-	return marshalWithExtra(k, it.Extra)
-}
-
-func (it *vaultItem) UnmarshalJSON(raw []byte) error {
-	type known vaultItem
-	var k known
-	if err := json.Unmarshal(raw, &k); err != nil {
-		return err
-	}
-	extra, err := extraFields(raw, "id", "name", "aliases", "secret", "note", "updated_at")
-	if err != nil {
-		return err
-	}
-	k.Extra = extra
-	*it = vaultItem(k)
-	return nil
-}
-
-func (p vaultPlaintext) MarshalJSON() ([]byte, error) {
-	type known vaultPlaintext
-	k := known(p)
-	if k.Items == nil {
-		k.Items = []vaultItem{}
-	}
-	return marshalWithExtra(k, p.Extra)
-}
-
-func (p *vaultPlaintext) UnmarshalJSON(raw []byte) error {
-	type known vaultPlaintext
-	var k known
-	if err := json.Unmarshal(raw, &k); err != nil {
-		return err
-	}
-	extra, err := extraFields(raw, "items", "vault_id", "deleted")
-	if err != nil {
-		return err
-	}
-	k.Extra = extra
-	*p = vaultPlaintext(k)
-	return nil
-}
-
-func marshalWithExtra(v any, extra map[string]json.RawMessage) ([]byte, error) {
-	base, err := json.Marshal(v)
-	if err != nil || len(extra) == 0 {
-		return base, err
-	}
-	merged := map[string]json.RawMessage{}
-	if err := json.Unmarshal(base, &merged); err != nil {
-		return nil, err
-	}
-	for k, val := range extra {
-		if _, known := merged[k]; !known {
-			merged[k] = val
-		}
-	}
-	return json.Marshal(merged)
-}
-
-func extraFields(raw []byte, known ...string) (map[string]json.RawMessage, error) {
-	all := map[string]json.RawMessage{}
-	if err := json.Unmarshal(raw, &all); err != nil {
-		return nil, err
-	}
-	for _, k := range known {
-		delete(all, k)
-	}
-	if len(all) == 0 {
-		return nil, nil
-	}
-	return all, nil
-}
+// vaultItem / vaultPlaintext 复用 internal/vaultwrite 的统一定义（与 Android VaultItem / VaultPlaintext 同形状，
+// Extra 原样保留未知字段）。
+type (
+	vaultItem      = vaultwrite.Item
+	vaultPlaintext = vaultwrite.Plaintext
+)
 
 // vault 是解锁后的内存态；blob 记录 plain 解自哪份密文，用来判断缓存换了要不要重解。
 type vault struct {
@@ -152,25 +60,7 @@ type vault struct {
 	updated string // 密文的 updated_at，展示用
 }
 
-func clearVaultPlaintext(p *vaultPlaintext) {
-	if p == nil {
-		return
-	}
-	for i := range p.Items {
-		for k, raw := range p.Items[i].Extra {
-			cli.ClearBytes(raw)
-			delete(p.Items[i].Extra, k)
-		}
-		p.Items[i].Secret = ""
-		p.Items[i].Note = ""
-		p.Items[i].Extra = nil
-	}
-	for k, raw := range p.Extra {
-		cli.ClearBytes(raw)
-		delete(p.Extra, k)
-	}
-	*p = vaultPlaintext{}
-}
+func clearVaultPlaintext(p *vaultPlaintext) { vaultwrite.ClearPlaintext(p) }
 
 func (v *vault) clear() {
 	cli.ClearBytes(v.key)

@@ -112,12 +112,16 @@ test("导入向导走通，账本写明原 .env 不改，原文抽屉只显示�
   const { page, errors, context } = await openApp(browser, {});
   await nav(page, "import");
   await page.waitForSelector("[data-act=scan]");
-  assert.match(await page.locator(".ledger").innerText(), /原 \.env 文件只读，不改不删/);
+  await page.click("[data-act=ledger]");
+  await page.waitForSelector(".ledger-sheet");
+  assert.match(await page.locator(".ledger-sheet").innerText(), /原 \.env 文件只读，不改不删/);
+  await page.keyboard.press("Escape");
   await page.click("[data-act=scan]");
   await page.waitForSelector("#imp-seg");
   const n0 = await page.locator("#imp-n").innerText();
   await page.click('[data-decide="TOKEN"][data-to="none"]');
   assert.equal(+(await page.locator("#imp-n").innerText()), +n0 - 1);
+  await page.click("[data-act=ledger]");
   await page.click("[data-act=payload]");
   await page.waitForSelector(".payload .m");
   assert.match(await page.locator(".payload .m").innerText(), /已打码/);

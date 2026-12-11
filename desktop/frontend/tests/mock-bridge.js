@@ -19,6 +19,11 @@
   window.runtime = {
     EventsOn(name, fn) { (listeners[name] = listeners[name] || []).push(fn); return () => {}; },
     ClipboardSetText(text) { log.push(["clipboard-set", text === "" ? "(空)" : "(非空)"]); return Promise.resolve(true); },
+    Environment() { return Promise.resolve({ buildType: "production", platform: cfg.platform || "windows", arch: "amd64" }); },
+    WindowIsMaximised() { return Promise.resolve(!!window.__mockMax); },
+    WindowToggleMaximise() { window.__mockMax = !window.__mockMax; log.push(["win", "toggle-max"]); },
+    WindowMinimise() { log.push(["win", "min"]); },
+    WindowHide() { log.push(["win", "hide"]); },
   };
 
   const U = (project, path, line, machine) => ({ project, path, line, machine });
@@ -88,9 +93,48 @@
   }
   const itemMeta = (x) => JSON.parse(JSON.stringify(x));
   const find = (name) => ITEMS.find((x) => x.name === name);
+  const findCI = (name) => ITEMS.find((x) => x.name.toLowerCase() === String(name || "").trim().toLowerCase());
+  const MOCK_SECRETS = new Map();
+  const VALID_CATS = new Set(["login", "totp", "api", "token", "db", "key"]);
+  const META_KEYS = ["title", "vendor", "var_name", "username", "site", "host", "port", "database", "scope", "expires_at", "fingerprint", "key_type", "key_path"];
+  const VALUE_KEYS = new Set(["secret", "note", "recovery"]);
+  const parseRecovery = (text) => String(text || "").split("\n").map((l) => l.trim()).filter(Boolean).map((line) => {
+    const used = /(（已用）|\(used\)|\[used\])$/i.test(line);
+    const code = used ? line.replace(/(（已用）|\(used\)|\[used\])$/i, "").trim() : line;
+    return code ? { code, used } : null;
+  }).filter(Boolean);
+  const tailOf = (cat, secret) => {
+    if (!secret || cat === "key" || cat === "totp" || /[\r\n]/.test(secret)) return "";
+    const chars = Array.from(secret);
+    return chars.length >= 8 ? chars.slice(-4).join("") : "";
+  };
+  const checkDup = (name, aliases, skipItem) => {
+    const mine = [name, ...aliases].map((s) => s.toLowerCase());
+    for (const other of ITEMS) {
+      if (other === skipItem) continue;
+      const labels = [other.name, ...(other.aliases || [])].map((s) => s.toLowerCase());
+      if (mine.some((m) => labels.includes(m))) return `名字或别名与「${other.name}」重复`;
+    }
+    return "";
+  };
+  const cleanAliases = (name, rawList) => {
+    const out = [];
+    const seen = new Set([name.toLowerCase()]);
+    for (const raw of rawList || []) {
+      const a = String(raw || "").trim();
+      if (!a) continue;
+      const low = a.toLowerCase();
+      if (seen.has(low)) continue;
+      if (out.length >= 32) throw new Error("别名数量不能超过 32 个");
+      seen.add(low);
+      out.push(a);
+    }
+    return out;
+  };
 
   const legacy = {
     ConsumeStartupNotice: () => Promise.resolve(""),
+    CloseWindow: () => { log.push(["win", "close"]); return Promise.resolve(); },
     Version: () => Promise.resolve("v2.0.0-demo"),
     Status: () => Promise.resolve({
       paired, broker_url: paired ? "https://broker.example.com" : "", device_name: "主力机", role: "approver",
@@ -164,14 +208,113 @@
     ItemDetail: (name) => Promise.resolve(itemMeta(find(name) || {})),
     RevealItem: (name, field) => {
       log.push(["reveal", name, field]);
+      const it = find(name) || findCI(name) || {};
+      const stored = MOCK_SECRETS.get(it.name);
       if (field === "recovery") {
-        const it = find(name) || {};
+        if (stored && stored.recovery) return Promise.resolve(stored.recovery.map((c) => Object.assign({}, c)));
         return Promise.resolve(Array.from({ length: it.recovery_total || 0 }, (_, i) => ({ code: `demo-rc-${String(i + 1).padStart(2, "0")}00-0000`, used: i < (it.recovery_used || 0) })));
       }
-      return Promise.resolve(field === "note" ? "演示备注，不是真实内容" : "demo-not-a-real-key-" + ((find(name) || {}).tail || "0000"));
+      if (stored) {
+        const val = field === "note" ? stored.note : stored.secret;
+        if (!val) return Promise.reject(new Error(field === "note" ? "这条没有备注内容" : "这条没有密码或密钥内容"));
+        return Promise.resolve(val);
+      }
+      return Promise.resolve(field === "note" ? "演示备注，不是真实内容" : "demo-not-a-real-key-" + (it.tail || "0000"));
     },
     ClearClipboard: () => { log.push(["clipboard-clear"]); return Promise.resolve(); },
     SetItemPurpose: (name, text) => { const it = find(name); if (it) { it.purpose = text; it.purpose_source = "user"; } return Promise.resolve(); },
+    AddItem: (input) => {
+      if (vaultState !== "unlocked") return Promise.reject(new Error("库已锁上，请先解锁"));
+      const inp = input || {};
+      const name = String(inp.name || "").trim();
+      if (!name || name.startsWith("#")) return Promise.reject(new Error("条目名不合法"));
+      const category = String(inp.category || "").trim();
+      if (!VALID_CATS.has(category)) return Promise.reject(new Error("无效的凭据类别"));
+      const fields = inp.fields || {};
+      for (const k of Object.keys(fields)) {
+        if (!VALUE_KEYS.has(k) && !META_KEYS.includes(k)) return Promise.reject(new Error(`不支持的字段「${k}」`));
+      }
+      let aliases = [];
+      if (Array.isArray(inp.aliases)) {
+        try { aliases = cleanAliases(name, inp.aliases); } catch (e) { return Promise.reject(e); }
+      }
+      const dup = checkDup(name, aliases, null);
+      if (dup) return Promise.reject(new Error(dup));
+      const secret = String(fields.secret || "");
+      const note = String(fields.note || "");
+      const recovery = parseRecovery(fields.recovery);
+      if (recovery.length > 256) return Promise.reject(new Error("恢复码条数不能超过 256 条"));
+      if (!secret.trim() && !note.trim() && recovery.length === 0) return Promise.reject(new Error("密码、备注或恢复码至少填一项"));
+      const meta = { name, aliases, category, has_value: secret !== "", has_note: note !== "", tail: tailOf(category, secret) };
+      for (const k of META_KEYS) if (fields[k] && String(fields[k]).trim()) meta[k] = String(fields[k]).trim();
+      if (recovery.length) { meta.recovery_total = recovery.length; meta.recovery_used = recovery.filter((c) => c.used).length; }
+      if (inp.purpose != null && String(inp.purpose).trim()) { meta.purpose = String(inp.purpose).trim(); meta.purpose_source = "user"; }
+      ITEMS.push(meta);
+      MOCK_SECRETS.set(name, { secret, note, recovery: recovery.length ? recovery : null });
+      log.push(["add-item", name, category]);
+      emit("vault:changed");
+      return Promise.resolve(itemMeta(meta));
+    },
+    UpdateItem: (targetName, input) => {
+      if (vaultState !== "unlocked") return Promise.reject(new Error("库已锁上，请先解锁"));
+      const existing = findCI(targetName);
+      if (!existing) return Promise.reject(new Error("库里找不到这条凭据"));
+      const inp = input || {};
+      const nextName = inp.name != null && String(inp.name).trim() ? String(inp.name).trim() : existing.name;
+      if (nextName.startsWith("#")) return Promise.reject(new Error("条目名不合法"));
+      const nextCat = inp.category != null && String(inp.category).trim() ? String(inp.category).trim() : existing.category;
+      if (nextCat && !VALID_CATS.has(nextCat)) return Promise.reject(new Error("无效的凭据类别"));
+      let nextAliases;
+      if (Array.isArray(inp.aliases)) {
+        try { nextAliases = cleanAliases(nextName, inp.aliases); } catch (e) { return Promise.reject(e); }
+      } else {
+        nextAliases = (existing.aliases || []).filter((a) => a.toLowerCase() !== nextName.toLowerCase());
+      }
+      const dup = checkDup(nextName, nextAliases, existing);
+      if (dup) return Promise.reject(new Error(dup));
+      const fields = inp.fields || {};
+      for (const k of Object.keys(fields)) {
+        if (!VALUE_KEYS.has(k) && !META_KEYS.includes(k)) return Promise.reject(new Error(`不支持的字段「${k}」`));
+      }
+      const prevSec = MOCK_SECRETS.get(existing.name) || {
+        secret: existing.has_value ? "demo-not-a-real-key-" + (existing.tail || "0000") : "",
+        note: existing.has_note ? "演示备注，不是真实内容" : "",
+        recovery: null,
+      };
+      const hasRecoveryField = Object.prototype.hasOwnProperty.call(fields, "recovery");
+      const secret = Object.prototype.hasOwnProperty.call(fields, "secret") ? String(fields.secret || "") : prevSec.secret;
+      const note = Object.prototype.hasOwnProperty.call(fields, "note") ? String(fields.note || "") : prevSec.note;
+      const recovery = hasRecoveryField ? parseRecovery(fields.recovery) : (prevSec.recovery || []);
+      if (recovery.length > 256) return Promise.reject(new Error("恢复码条数不能超过 256 条"));
+      const hasExistingRecovery = !hasRecoveryField && (existing.recovery_total > 0);
+      if (!secret.trim() && !note.trim() && recovery.length === 0 && !hasExistingRecovery) return Promise.reject(new Error("密码、备注或恢复码至少保留一项"));
+      const oldName = existing.name;
+      existing.name = nextName;
+      existing.aliases = nextAliases;
+      if (nextCat) existing.category = nextCat;
+      existing.has_value = secret !== "";
+      existing.has_note = note !== "";
+      existing.tail = tailOf(existing.category, secret);
+      for (const k of META_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(fields, k)) {
+          const v = String(fields[k] || "").trim();
+          if (v) existing[k] = v; else delete existing[k];
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(fields, "recovery")) {
+        if (recovery.length) { existing.recovery_total = recovery.length; existing.recovery_used = recovery.filter((c) => c.used).length; }
+        else { delete existing.recovery_total; delete existing.recovery_used; }
+      }
+      if (inp.purpose !== undefined && inp.purpose !== null) {
+        const p = String(inp.purpose).trim();
+        if (p) { existing.purpose = p; existing.purpose_source = "user"; } else { delete existing.purpose; delete existing.purpose_source; }
+      }
+      if (oldName !== nextName) MOCK_SECRETS.delete(oldName);
+      MOCK_SECRETS.set(nextName, { secret, note, recovery: recovery.length ? recovery : null });
+      log.push(["update-item", targetName, nextName]);
+      emit("vault:changed");
+      return Promise.resolve(itemMeta(existing));
+    },
     ImportEnvPendingCount: () => Promise.resolve(fx === "empty" ? 0 : 86),
     ImportEnvLocations: async () => {
       await wait(150);

@@ -8,7 +8,7 @@ function dict() { return Object.create(null); }
 
 const imp = {
   step: 1, locs: null, repos: null, locErr: "", stats: {}, stage: 0, review: null, tab: "unsure",
-  decided: dict(), take: dict(), expanded: dict(), ev: dict(), result: null, ledgerOpen: false, scanning: false,
+  decided: dict(), take: dict(), expanded: dict(), ev: dict(), result: null, scanning: false,
 };
 let scanSeq = 0;
 const STEP_NAMES = ["选位置", "扫描", "核对", "加密存入"];
@@ -41,11 +41,18 @@ async function loadLocations() {
   if (page === "import") renderImport();
 }
 
+// 步骤条压成一行；内容区不到 760 宽时只写「第 3 步，共 4 步：核对」（CSS 容器查询切换）。
 function stepsBar(cur) {
-  return `<ol class="steps" aria-label="第 ${cur} 步，共 4 步">${STEP_NAMES.map((n, i) => {
+  return `<div class="steps-wrap"><ol class="steps" aria-label="第 ${cur} 步，共 4 步">${STEP_NAMES.map((n, i) => {
     const k = i + 1, cls = k < cur ? "done" : k === cur ? "on" : "";
     return `${i ? '<li class="step-sep" aria-hidden="true"></li>' : ""}<li class="step ${cls}"${k === cur ? ' aria-current="step"' : ""}><span class="n">${k < cur ? ic("check") : k}</span><span class="lbl">${n}</span></li>`;
-  }).join("")}</ol>`;
+  }).join("")}</ol><div class="steps-short" aria-hidden="true">第 ${cur} 步，共 4 步：<b>${STEP_NAMES[cur - 1]}</b></div></div>`;
+}
+
+// 路径部分用等宽字，夹在里面的中文说明用正文字体。
+function monoPath(p) {
+  return String(p || "").split(/([\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+(?:\s*[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+)*)/)
+    .map((seg, i) => (!seg ? "" : i % 2 ? `<span class="zh">${esc(seg)}</span>` : `<span class="mono">${esc(seg)}</span>`)).join("");
 }
 
 function step1Html() {
@@ -55,7 +62,7 @@ function step1Html() {
     return `<div class="empty"><div><div class="ico">${ic("folder")}</div><h2>${imp.locErr ? "没能列出要扫的位置" : "这几个位置没找到 .env 文件"}</h2>
       <p>${imp.locErr ? esc(imp.locErr) : "换个文件夹试试，比如项目所在的盘。扫描时只读变量名。"}</p><div class="acts">${pick}</div></div></div>`;
   }
-  let h = `<h2>从哪里收集？</h2><p class="lead">下面是在这台电脑上找到的位置，勾掉不想扫的。</p>`;
+  let h = `<h2>从哪里收集？</h2><p class="lead">这台电脑上找到的位置，勾掉不想扫的。</p><div class="loc-list">`;
   imp.locs.forEach((l, i) => {
     const bad = !!l.error;
     const skipped = l.skipped.length ? `<div class="d">已跳过 ${l.skipped.length > 1 ? `${fmtNum(l.skipped.length)} 个读不了的文件` : `<span class="selectable">${esc(l.skipped[0])}</span>`}，其余文件照常扫。</div>` : "";
@@ -63,15 +70,16 @@ function step1Html() {
       ? `<button type="button" class="btn btn-sm btn-ghost" data-skipfile="${i}">${l.badFiles.length > 1 ? `跳过这 ${fmtNum(l.badFiles.length)} 个文件` : "跳过这个文件"}</button>`
       : `<button type="button" class="btn btn-sm btn-ghost" data-skip="${i}">这个位置不扫了${l.files ? `（${fmtNum(l.files)} 个文件）` : ""}</button>`;
     h += `<div class="loc${bad ? " err" : ""}"><input type="checkbox" id="loc${i}" data-loc="${i}"${l.checked ? " checked" : ""}${bad ? ` aria-invalid="true" aria-describedby="loc-err${i}"` : ""}>
-      <label for="loc${i}"><div class="p" title="${esc(l.path)}">${esc(l.path)}</div>${l.desc ? `<div class="d">${esc(l.desc)}</div>` : ""}${skipped}
+      <label for="loc${i}"><div class="p" title="${esc(l.path)}">${monoPath(l.path)}</div>${l.desc ? `<div class="d">${esc(l.desc)}</div>` : ""}${skipped}
       ${bad ? `<div class="errline" id="loc-err${i}">${ic("alert")}<span>${esc(l.error)}</span></div>` : ""}</label>
       ${bad ? skipBtn : ic("folder")}</div>`;
   });
-  if (B.has("importPickFolder")) h += `<button type="button" class="btn btn-text" data-act="addfolder">${ic("plus")}添加文件夹</button>`;
+  h += "</div>";
+  if (B.has("importPickFolder")) h += `<button type="button" class="btn btn-sm btn-text add-folder" data-act="addfolder">${ic("plus")}添加文件夹</button>`;
   const r = imp.repos;
   if (r && (r.count || (r.roots && r.roots.length))) {
     const roots = Array.isArray(r.roots) ? r.roots.join(" 和 ") : "";
-    h += `<div class="infer">${ic("code")}<div class="grow"><b>推断用途时搜这些代码：</b>${roots ? `<span class="selectable">${esc(roots)}</span> 里的 ` : ""}${fmtNum(r.count)} 个仓库。</div></div>`;
+    h += `<p class="infer">${ic("code")}<span class="grow">推断用途时会搜 ${roots ? `<span class="selectable">${esc(roots)}</span> 里的 ` : ""}${fmtNum(r.count)} 个仓库。</span></p>`;
   }
   return h;
 }
@@ -96,7 +104,9 @@ function step2Html() {
 }
 
 const catLabel = (k) => (k === "none" ? "不是凭据，不收" : catOf(k).name);
-const segLabel = (k) => catLabel(k).replace(/(与|，)/g, "$1<wbr>");
+// 分段按钮用短名，一律不折行；全称放悬停提示。
+const SHORT_CAT = { login: "账号密码", totp: "两步验证", api: "API 密钥", token: "令牌/推送", db: "数据库/云", key: "密钥/证书", none: "不收" };
+const segLabel = (k) => SHORT_CAT[k] || catLabel(k);
 const unsureList = () => (imp.review && Array.isArray(imp.review.unsure) ? imp.review.unsure : []);
 const sortedList = () => (imp.review && Array.isArray(imp.review.sorted) ? imp.review.sorted : []);
 const configInfo = () => (imp.review && imp.review.config) || { count: 0, rows: [] };
@@ -120,9 +130,8 @@ function step3Html() {
   const unsure = unsureList();
   const untouched = unsure.filter((u) => !(u.var in imp.decided)).length;
   const rest = sortedTotal();
-  const restText = rest ? `其余 ${fmtNum(rest)} 条已经写好中文用途、分好类。` : "";
   let h = `<h2>${unsure.length && untouched ? `有 ${fmtNum(unsure.length)} 条拿不准，已经按猜的选好` : unsure.length ? "拿不准的都看过了" : "都认出来了"}</h2>
-    <p class="lead">${unsure.length && untouched ? "看一眼对不对，不对就点别的。" : "可以存入了。"}${restText}</p>`;
+    <p class="lead">${unsure.length && untouched ? "看一眼对不对，不对就点别的。" : "可以存入了。"}</p>`;
   const cfg = configInfo();
   const tabs = [["unsure", "拿不准", unsure.length], ["sorted", "已整理", rest], ["config", "不收的配置", +cfg.count || 0]];
   h += `<div class="summary"><div class="seg" role="tablist" id="imp-seg" aria-label="核对范围">${tabs.map(([k, label, n]) =>
@@ -136,7 +145,7 @@ function step3Html() {
       const opts = allowed.length ? allowed : ["api", "token", "none"];
       h += `<div class="q-row${c === "none" ? " off" : ""}"><div class="vn selectable">${esc(u.var)}</div><div class="where">${esc(u.where)}</div><div class="guess">${lead}</div>
         <div class="seg" role="radiogroup" id="seg-q${i}" aria-label="${esc(u.var)} 放进哪一类">${opts.map((o) =>
-          `<button type="button" role="radio" aria-checked="${c === o}" data-decide="${esc(u.var)}" data-to="${esc(o)}">${segLabel(o)}</button>`).join("")}</div></div>`;
+          `<button type="button" role="radio" aria-checked="${c === o}" data-decide="${esc(u.var)}" data-to="${esc(o)}" title="${esc(catLabel(o))}">${esc(segLabel(o))}</button>`).join("")}</div></div>`;
     });
   } else if (imp.tab === "sorted") {
     sortedList().forEach((g) => {
@@ -218,9 +227,10 @@ function renderImport() {
   let body = !ok ? unsupportedHtml() : step === 1 ? step1Html() : step === 2 ? step2Html() : step === 3 ? step3Html() : step === 4 ? step4Html() : step5Html();
   const scroll = root.querySelector(".wiz-body")?.scrollTop || 0;
   const foot = ok ? footHtml() : "";
+  // 单栏向导：步骤条下面一行去向说明，账本收进抽屉（点「看去向账本」才打开）。
   root.innerHTML = `<header class="toolbar glass"><div class="titles"><h1>智能导入 .env</h1><div class="sub">${sub}</div></div></header>
-    <div class="wiz"><section class="card wiz-main" aria-label="导入步骤">${ok && !empty ? stepsBar(Math.min(step, 4)) : ""}<div class="wiz-body">${body}</div>
-    ${foot ? `<div class="wiz-foot">${foot}</div>` : ""}</section>${ledgerHtml(ok ? step : 1)}</div>`;
+    <div class="wiz"><section class="card wiz-main" aria-label="导入步骤"><div class="wiz-body"><div class="wiz-col">${ok && !empty ? stepsBar(Math.min(step, 4)) + ledgerLine(step) : ""}${body}</div></div>
+    ${foot ? `<div class="wiz-foot"><div class="wiz-col">${foot}</div></div>` : ""}</section></div>`;
   const wb = root.querySelector(".wiz-body");
   if (wb && scroll) wb.scrollTop = scroll;
   root.querySelectorAll(".seg[id]").forEach((sg) => moveLens(sg, sg.querySelector('[aria-selected="true"], [aria-checked="true"]'), "x"));
@@ -358,7 +368,7 @@ function bindImport() {
       } catch (err) { toast(errText(err), true); }
     } else if (a === "payload") openPayload();
     else if (a === "payload-example") openPayload(true);
-    else if (a === "ledger") { imp.ledgerOpen = !imp.ledgerOpen; renderImport(); }
+    else if (a === "ledger") openLedger();
   });
   B.on("import:progress", onScanProgress);
 }

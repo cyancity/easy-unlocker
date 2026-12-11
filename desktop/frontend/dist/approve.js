@@ -136,7 +136,7 @@ function pendingCard(r, freshIds) {
   if (isUnsupportedMode) chipList.push(`<span class="chip warn-chip">未知模式</span>`);
   if (isMalformedReq) chipList.push(`<span class="chip danger-chip">保留名异常</span>`);
   if (isFileDelivery) chipList.push(`<span class="chip danger-chip">落盘写入</span>`);
-  if (!isSignReq && !isUnsupportedMode && !isItemsReq && !isMalformedReq && isEphemeral) chipList.push(`<span class="chip ok">不落盘</span>`);
+  // 「不落盘」已经写在交付方式一栏，不再重复挂小标。
   if (leaseLabel) chipList.push(`<span class="chip warn-chip">${card.revocable ? "可吊销租约" : "租约"} ${esc(leaseLabel)}</span>`);
   if (items.length > 0) chipList.push(`<span class="chip accent">${items.length} 条变量</span>`);
   const chips = chipList.join(" ");
