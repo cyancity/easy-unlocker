@@ -27,6 +27,7 @@ import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.VaultAuthFlow
 import io.github.cyancity.easyunlocker.UiState
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
+import io.github.cyancity.easyunlocker.data.LockedUi
 import kotlinx.coroutines.delay
 
 private sealed class Sheet {
@@ -138,6 +139,11 @@ fun AppScreen(
     onApprovedClose: () -> Unit,
 ) {
     var sheet by remember { mutableStateOf<Sheet>(Sheet.None) }
+    // 锁库（手动 / 到点 / 远端）后弹层不能浮在锁屏上：清密码、导出、改设置、半填的新条目全都收掉。
+    val sheetsAllowed = LockedUi.allowsSheets(state.screen)
+    LaunchedEffect(sheetsAllowed) {
+        if (!sheetsAllowed) sheet = Sheet.None
+    }
     // 条目列表的滚动位置提到这里：进详情/编辑会让 VaultPane 离开组合，放在它内部每次都会归零。
     val vaultScroll = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
     val tabbed = state.screen == Screen.Vault || state.screen == Screen.Pending || state.screen == Screen.Settings
@@ -386,7 +392,7 @@ fun AppScreen(
                 ToastChip(state.toast)
             }
         }
-        if (sheet != Sheet.None) {
+        if (sheet != Sheet.None && sheetsAllowed) {
             Box(Modifier.fillMaxSize()) {
                 SheetScrim(onDismiss = { sheet = Sheet.None }) {
                     when (val s = sheet) {

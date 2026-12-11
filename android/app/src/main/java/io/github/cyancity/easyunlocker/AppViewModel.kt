@@ -36,7 +36,6 @@ import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.PostAuthDecision
 import io.github.cyancity.easyunlocker.data.PostAuthDestination
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
-import io.github.cyancity.easyunlocker.data.VaultHolds
 import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.SyncResult
 import io.github.cyancity.easyunlocker.data.UnlockMethod
@@ -82,6 +81,23 @@ data class OtherPending(val pairingId: String, val count: Int)
 
 /** 其它网关的待批准多久查一次。它们只是角标，没必要跟当前网关一样 3 秒一轮。 */
 private const val OTHER_POLL_INTERVAL_MS = 10_000L
+private const val UNBOUND_REASON = "这台手机在网关上的授权已失效，已上锁"
+
+/**
+ * 锁库时界面上要清掉的东西：条目、正在编辑的表单、一次性配对码、加入链接、租约与落盘记录、
+ * 待输恢复码的导入提示。三条锁库路径（手动 / 自动 / 远端）都走这里，不各清各的。
+ */
+internal fun scrubForLock(s: UiState): UiState = s.copy(
+    items = emptyList(),
+    vaultSync = "",
+    openItemId = null,
+    editingId = null,
+    formError = "",
+    loading = false,
+    itemLeasePrompt = null,
+    openDiskWriteEvent = null,
+    // RED: 旧行为——只清条目和表单
+)
 
 data class UiState(
     val screen: Screen = Screen.Unlock,
@@ -176,7 +192,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
     private var watching = false
-    private val holds = VaultHolds()
     /** 已经为哪台网关拉过设备表：设置页那行不该等到点进设备页才有内容，但也不必每次 onStart 都拉。 */
     private var devicesLoadedFor = ""
     /** 其它网关的待批准轮询：比主循环慢一档，且同一时刻只允许一个在跑。 */
@@ -191,17 +206,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var sealRequestSeq = 0
     private val lockGen = AtomicInteger(0)
 
-    /** 交给 VaultSession 的上锁回调；同一个实例才能在 onCleared 时摘掉。 */
-    private val expireLock: () -> Unit = { lock() }
+    /** 交给 VaultSession 的回调；同一个实例才能在 onCleared 时只摘自己的。 */
+    private val onVaultLocked: () -> Unit = { applyLocked() }
+    private val onVaultSaved: () -> Unit = { pushVaultQuiet() }
 
     init {
         // 库每次落盘都把密文推一份到当前网关：broker 只保管 blob，桌面端拿它+恢复码/密码本地解开。
-        repo.onSaved = { pushVaultQuiet() }
-        VaultSession.attach(expireLock)
-        // 进程里库还开着（上次批准后自动关了页面、还没到上锁时间）：直接回到库里，不用再解锁。
-        if (repo.isUnlocked()) {
-            if (VaultSession.expired(_state.value.autoLock)) lockNow() else openVault()
-        }
+        repo.onSaved = onVaultSaved
+        VaultSession.attach(onVaultLocked)
+        VaultSession.autoLock.timeout = _state.value.autoLock
+    }
+
+    /**
+     * Activity 建好、通知意图也处理完以后调一次：进程里库还开着（上次批准后自动关了页面、
+     * 还没到上锁时间）就直接回到库里，不用再解锁；已超时就锁。放在这里而不是 init，免得和通知入口各开一次库。
+     */
+    fun resumeSession() {
+        if (!repo.isUnlocked() || _state.value.screen != Screen.Unlock) return
+        if (VaultSession.autoLock.dueNow()) lockNow() else openVault()
     }
 
     private val watch = object : Runnable {
@@ -400,6 +422,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         joinRequestId: String? = null,
         diskWriteEventId: String? = null,
     ) {
+        // 深睡里定时器没跑：点通知先按真实流逝时间补锁，再决定去哪，免得锁前把通知目标清掉。
+        if (repo.isUnlocked() && VaultSession.autoLock.dueNow()) lockNow()
         val target = gateway?.takeIf { it.isNotBlank() }?.let { g ->
             _state.value.pairings.firstOrNull { normalizeGatewayUrl(it.url) == normalizeGatewayUrl(g) }
         }
@@ -430,35 +454,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 切到后台：按设置开始计时，立即档当场锁。 */
-    fun onAppBackground() = VaultSession.background(_state.value.autoLock)
-
-    /** 回前台：后台待够了时间就锁，没到就接着用。 */
-    fun onAppForeground() {
-        if (VaultSession.foreground(_state.value.autoLock)) lockNow()
+    /** Activity onStart：后台待够了时间就锁，没到就接着用。 */
+    fun onActivityStart() {
+        if (VaultSession.onActivityStart()) VaultSession.lockAll()
     }
+
+    /** Activity onStop：最后一个 Activity 停下才开始后台计时；转屏不算。 */
+    fun onActivityStop(changingConfigurations: Boolean) = VaultSession.onActivityStop(changingConfigurations)
+
+    fun setPicking(value: Boolean) = VaultSession.autoLock.setPicking(value)
 
     /** 手动锁上 / 远端解绑 / 换密钥：不管弹层是否持着锁，立刻锁。 */
     fun lockNow() {
-        holds.clear()
-        lock()
+        VaultSession.autoLock.clearHolds()
+        VaultSession.lockAll()
     }
 
+    /** 认证途中被切走之类：有弹层持锁就先不锁。 */
     fun lock() {
-        if (holds.held) return
+        if (!VaultSession.autoLock.held) VaultSession.lockAll()
+    }
+
+    /** 库已锁（任一路径）：清界面上所有解锁后才有的东西。 */
+    private fun applyLocked() {
         lockGen.incrementAndGet()
         repo.lock()
         clearImport()
-        _state.value = _state.value.copy(
+        pendingVaultBytes?.fill(0)
+        pendingVaultBytes = null
+        _state.value = scrubForLock(_state.value).copy(
             screen = if (repo.exists()) Screen.Unlock else Screen.Setup,
-            items = emptyList(),
-            vaultSync = "",
-            openItemId = null,
-            editingId = null,
-            formError = "",
-            loading = false,
-            itemLeasePrompt = null,
-            openDiskWriteEvent = null,
             message = when {
                 _state.value.pendingOpenDiskWrites -> "有落盘审计通知待查看"
                 _state.value.pending.isNotEmpty() || _state.value.fromNotification -> "有请求待批准"
@@ -698,6 +723,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearPassword() {
+        if (!repo.isUnlocked()) {
+            _state.value = _state.value.copy(toast = "库已上锁，请先解锁")
+            return
+        }
         repo.clearPassword()
         pushVaultQuiet()
         _state.value = _state.value.copy(hasPassword = false, toast = "解锁密码已清除")
@@ -838,9 +867,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return null
     }
 
-    fun saveItem(name: String, secret: String, note: String = "") {
+    fun saveItem(name: String, secret: String, note: String = "", via: String = ApprovalPolicy.VIA_NONE) {
         val trimmed = name.trim()
         val editing = _state.value.editingId
+        if (!repo.isUnlocked()) return
+        ApprovalPolicy.checkItemSave(overwriting = editing != null, via = via)?.let {
+            _state.value = _state.value.copy(formError = it)
+            return
+        }
         validateItem(editing, trimmed, secret, note)?.let {
             _state.value = _state.value.copy(formError = it)
             return
@@ -896,6 +930,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun exportVault(): ByteArray {
+        check(repo.isUnlocked()) { "库已上锁，请先解锁再导出" }
         val bytes = repo.exportBytes()
         val stamp = SimpleDateFormat("M月d日", Locale.CHINA).format(Date())
         prefs.lastExportAt = stamp
@@ -1384,7 +1419,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         Thread {
             val result = syncer.op(pairing.id + "|" + pairing.url, BrokerClient(pairing.url, pairing.deviceToken))
             main.post {
-                if (VaultSession.remoteLatch.onSync(pairing.id, result)) remoteLock("网关上的库换了密钥，已上锁")
+                if (VaultSession.remoteLatch.onSync(pairing.id, result)) {
+                    remoteLock(if (result == SyncResult.Unauthorized) UNBOUND_REASON else "网关上的库换了密钥，已上锁")
+                }
                 // 同步期间锁过库：结果（含状态文案）一律丢弃，不把锁前的信息带到锁后界面。
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank()) return@post
@@ -1491,17 +1528,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (otherPolling) return
         otherPolling = true
         Thread {
+            val outcomes = mutableMapOf<String, Throwable?>()
             val found = buildList {
                 others.forEach { pairing ->
                     val count = runCatching {
                         val c = BrokerClient(pairing.url, pairing.deviceToken)
                         c.pending().count { it.state == "waiting" } + runCatching { c.joinRequests().size }.getOrDefault(0)
-                    }.getOrNull() ?: return@forEach
+                    }.onFailure { outcomes[pairing.id] = it }.getOrNull() ?: return@forEach
+                    outcomes[pairing.id] = null
                     if (count > 0) add(OtherPending(pairing.id, count))
                 }
             }
             main.post {
                 otherPolling = false
+                // 别的网关把这台手机解绑了也要锁：库是同一份。
+                val unbound = outcomes.count { (id, e) -> VaultSession.remoteLatch.onPendingFetch(id, e) }
+                if (unbound > 0) remoteLock(UNBOUND_REASON)
                 // 期间可能删了网关、或把它切成了当前网关（那就归主循环管）
                 val alive = _state.value.pairings.map { it.id }.toSet()
                 val nowActive = _state.value.activePairingId
@@ -1520,13 +1562,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val broker = client() ?: return
         val pairingId = _state.value.activePairingId
         if (showLoading) _state.value = _state.value.copy(loading = true, offline = false)
+        val gen = lockGen.get()
         bg {
             val list = try {
                 broker.pending().filter { it.state == "waiting" }
             } catch (e: Exception) {
                 main.post {
                     if (VaultSession.remoteLatch.onPendingFetch(pairingId, e)) {
-                        remoteLock("这台手机在网关上的授权已失效，已上锁")
+                        remoteLock(UNBOUND_REASON)
                     }
                     if (_state.value.activePairingId == pairingId) {
                         _state.value = _state.value.copy(loading = false, offline = true)
@@ -1593,7 +1636,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val prevJoinIds = _state.value.joinRequests.map { it.id }.toSet()
                 val arrived = finalMapped.any { it.request_id !in prevIds } || joins.any { it.id !in prevJoinIds }
                 val hasWork = finalMapped.isNotEmpty() || joins.isNotEmpty()
-                val open = forceOpen || (allowAutoOpen && arrived && hasWork && repo.isUnlocked())
+                // 拉取途中锁过库（含 forceOpen）：不能把界面从锁屏切到待批准页。
+                val open = unlockedSince(gen) && (forceOpen || (allowAutoOpen && arrived && hasWork))
                 val lockedHint = arrived && hasWork && !repo.isUnlocked()
                 val stamp = SimpleDateFormat("HH:mm", Locale.CHINA).format(Date())
                 val vanished = prevIds.isNotEmpty() && finalMapped.isEmpty() && joins.isEmpty()
@@ -1843,6 +1887,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setAutoLock(value: AutoLockTimeout) {
+        if (!repo.isUnlocked()) return
+        VaultSession.autoLock.timeout = value
         prefs.autoLock = value
         _state.value = _state.value.copy(autoLock = value)
     }
@@ -1888,16 +1934,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 同一信号只锁一次，重新解锁后不会被下一轮轮询再锁。
      */
     private fun remoteLock(reason: String) {
-        if (!repo.isUnlocked()) return
-        lockNow()
-        _state.value = _state.value.copy(message = reason)
+        if (repo.isUnlocked()) lockNow()
+        // 锁着时第一次看到也要说一声，否则解锁后既不锁也不知道发生了什么。
+        _state.value = _state.value.copy(message = reason, toast = reason)
+        dropStaleNotifications()
     }
 
-    private fun holdVault() = holds.hold()
+    private fun unlockedSince(gen: Int) = VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())
+
+    private fun holdVault() = VaultSession.autoLock.hold()
 
     private fun releaseVault() {
         // 弹层开着时后台计时到点也没锁成：松手时补上。
-        if (holds.release(VaultSession.expired(_state.value.autoLock))) lock()
+        if (VaultSession.autoLock.release()) VaultSession.lockAll()
     }
 
     /**
@@ -2005,6 +2054,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         holdVault()
+        val gen = lockGen.get()
         bg {
             try {
                 require(pending.seal_public_key.isNotBlank()) {
@@ -2059,7 +2109,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         items = repo.items(),
                         lastApprovedItem = item.name,
                         lastApprovedRequester = pending.requester,
-                        screen = Screen.Approved,
+                        // 飞行途中锁过库：照样记账，但别把界面从锁屏带回主框架。
+                        screen = if (unlockedSince(gen)) Screen.Approved else _state.value.screen,
                         timedOut = false,
                         toast = "",
                     )
@@ -2124,6 +2175,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val approvedLease = ApprovalPolicy.resolveApprovedLeaseTtl(pending, pending.selectedLeaseTtl)
         holdVault()
+        val gen = lockGen.get()
         bg {
             try {
                 require(pending.seal_public_key.isNotBlank()) { "这次批量请求缺少传输公钥" }
@@ -2152,7 +2204,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         items = repo.items(),
                         lastApprovedItem = "批量 ${prepared.items.size} 项",
                         lastApprovedRequester = pending.requester,
-                        screen = Screen.Approved,
+                        // 飞行途中锁过库：照样记账，但别把界面从锁屏带回主框架。
+                        screen = if (unlockedSince(gen)) Screen.Approved else _state.value.screen,
                         timedOut = false,
                         toast = "",
                     )
@@ -2180,6 +2233,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val items = repo.items()
         holdVault()
+        val gen = lockGen.get()
         bg {
             try {
                 require(pending.seal_public_key.isNotBlank()) {
@@ -2195,7 +2249,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         items = repo.items(),
                         lastApprovedItem = ReservedItem.LIST,
                         lastApprovedRequester = pending.requester,
-                        screen = Screen.Approved,
+                        // 飞行途中锁过库：照样记账，但别把界面从锁屏带回主框架。
+                        screen = if (unlockedSince(gen)) Screen.Approved else _state.value.screen,
                         timedOut = false,
                         toast = "",
                     )
@@ -2237,6 +2292,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         holdVault()
+        val gen = lockGen.get()
         bg {
             try {
                 require(pending.seal_public_key.isNotBlank()) {
@@ -2262,7 +2318,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         items = repo.items(),
                         lastApprovedItem = item.name,
                         lastApprovedRequester = pending.requester,
-                        screen = Screen.Approved,
+                        // 飞行途中锁过库：照样记账，但别把界面从锁屏带回主框架。
+                        screen = if (unlockedSince(gen)) Screen.Approved else _state.value.screen,
                         timedOut = false,
                         toast = "",
                     )
@@ -2294,6 +2351,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val broker = client() ?: return
+        val gen = lockGen.get()
         bg {
             broker.decide(pending.request_id, "deny", null)
             main.post {
@@ -2301,7 +2359,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = _state.value.copy(
                     selectedPending = null,
                     pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
-                    screen = Screen.Vault,
+                    screen = if (unlockedSince(gen)) Screen.Vault else _state.value.screen,
                     toast = "已拒绝",
                 )
                 dropStaleNotifications()
@@ -2526,9 +2584,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        // 库会话是进程级的，不跟着 ViewModel 走；只把指向本 VM 的回调摘掉。
-        VaultSession.detach(expireLock)
-        repo.onSaved = null
+        // 库会话是进程级的，不跟着 ViewModel 走；只把指向本 VM 的回调摘掉，别人的不动。
+        VaultSession.detach(onVaultLocked)
+        if (repo.onSaved === onVaultSaved) repo.onSaved = null
         // 待导入的明文密码随 ViewModel 一起丢掉。
         pendingImport = emptyList()
         super.onCleared()

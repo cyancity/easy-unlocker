@@ -136,20 +136,22 @@ class AutoLockTest {
         val dir = tmp.newFolder("vault")
         val repo = repoAt(dir)
         repo.create(VaultCrypto.newRecoveryCode(), sealBiometric = false)
-        val holds = VaultHolds()
-        holds.hold()
+        var now = 0L
+        val auto = AutoLockController { now }.apply { timeout = AutoLockTimeout.ONE_MINUTE }
+        auto.onStart()
+        auto.hold()
+        auto.onStop(changingConfigurations = false)
 
-        // 自动上锁：弹层开着先不锁，松手时如果后台已超时才补锁。
-        assertTrue(holds.held)
-        assertFalse(holds.release(expired = false))
-        holds.hold()
-        assertTrue(holds.release(expired = true))
+        // 自动上锁：弹层开着先不锁，后台松手时如果早已超时才补锁。
+        now = 61_000L
+        assertFalse(auto.check())
+        assertTrue(auto.release())
 
-        // 手动锁上：不管谁持着，当场清掉并锁库。
-        holds.hold()
-        holds.hold()
-        holds.clear()
-        assertFalse(holds.held)
+        // 手动锁上：不管谁持着，当场放手并锁库。
+        auto.hold()
+        auto.hold()
+        auto.clearHolds()
+        assertFalse(auto.held)
         repo.lock()
         assertFalse(repo.isUnlocked())
         assertTrue(repo.items().isEmpty())

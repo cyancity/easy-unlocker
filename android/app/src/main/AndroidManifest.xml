@@ -39,6 +39,10 @@
                 <data android:scheme="easyunlocker" android:host="pending" />
             </intent-filter>
         </activity>
+        <!-- 自动上锁闹钟：深睡里也到点清掉内存里的库密钥。只收本 App 自己的 PendingIntent。 -->
+        <receiver
+            android:name=".AutoLockAlarmReceiver"
+            android:exported="false" />
         <service
             android:name=".PushMessagingService"
             android:exported="false">

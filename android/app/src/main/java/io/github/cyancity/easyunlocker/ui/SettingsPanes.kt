@@ -5,7 +5,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import io.github.cyancity.easyunlocker.VaultSession
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -994,7 +995,7 @@ fun AutoCloseSheet(current: Int, onPick: (Int) -> Unit) {
 fun AutoLockSheet(current: AutoLockTimeout, onPick: (AutoLockTimeout) -> Unit) {
     Text("自动上锁", color = Tokens.fg, fontSize = 17.sp, fontWeight = W650, lineHeight = 24.sp, modifier = Modifier.padding(start = 6.dp, end = 6.dp))
     Text(
-        "从切到后台开始计时。划掉 App 或重启手机后都要重新解锁；批准落盘和 30 天租约仍每次验证指纹。",
+        "从切到后台开始计时。划掉 App 或重启手机后都要重新解锁；批准落盘、签出租约和覆盖条目仍每次验证指纹。",
         color = Tokens.muted,
         fontSize = 12.sp,
         lineHeight = 18.sp,
@@ -1168,7 +1169,7 @@ fun DevicesPane(
             logoutArmed = false
         }
     }
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val codeLeft = ((state.pairCodeExpiresAt - now) / 1000).coerceAtLeast(0)
     val activeId = state.activePairingId
 
@@ -1252,7 +1253,7 @@ fun DevicesPane(
                         fontSize = 12.sp,
                         fontWeight = W650,
                         modifier = Modifier.clickable(role = Role.Button) {
-                            clipboard.setText(AnnotatedString(state.pairCode))
+                            VaultSession.copySensitive(context, "easy-unlocker-pair", state.pairCode)
                             copied = true
                             onToast("配对码已复制")
                         },

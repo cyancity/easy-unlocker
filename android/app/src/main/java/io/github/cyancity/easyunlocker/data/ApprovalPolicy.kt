@@ -68,7 +68,16 @@ object ApprovalPolicy {
     fun isBatchAllowed(req: PendingRequest): Boolean =
         ReservedItem.isBundleRequest(req.item) && !isDiskWrite(req)
 
+    /** 这次批准会签出可吊销租约（之后同类请求免批，最长 30 天）。老式短租约不在此列。 */
+    fun grantsLease(req: PendingRequest): Boolean =
+        isRevocableLease(req) && resolveApprovedLeaseTtl(req, req.selectedLeaseTtl) > 0
+
+    /** 落盘与 30 天可吊销租约批准：每次都要强生物识别，不能用密码、系统 PIN 或无认证放行。 */
     fun requiresBiometricConfirmation(req: PendingRequest): Boolean = isDiskWrite(req)
+
+    /** App 里改写已有条目（覆盖值）同样每次要强生物识别；新建不用。 */
+    fun checkItemSave(overwriting: Boolean, via: String): String? =
+        null
 
     /**
      * Maps BiometricPrompt authenticationType to an auditable fail-closed via string.
@@ -92,7 +101,11 @@ object ApprovalPolicy {
             return "包含落盘标记的请求不允许批量批准，请拒绝或改用单条指纹确认"
         }
         if (requiresBiometricConfirmation(req) && via != VIA_BIOMETRIC) {
-            return "落盘请求每次都必须通过指纹确认，不能跳过或改用密码批准"
+            return if (isDiskWrite(req)) {
+                "落盘请求每次都必须通过指纹确认，不能跳过或改用密码批准"
+            } else {
+                "租约批准每次都必须通过指纹确认，不能改用密码；不要租约可把时长选为「仅这次」"
+            }
         }
         return null
     }

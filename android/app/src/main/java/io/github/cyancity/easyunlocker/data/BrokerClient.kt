@@ -72,7 +72,7 @@ class BrokerClient(
         return when (code) {
             404 -> null
             in 200..299 -> parseDiskWriteEventJson(text)
-            else -> throw RuntimeException("Broker $code $text")
+            else -> throw BrokerHttpException(code, text)
         }
     }
 

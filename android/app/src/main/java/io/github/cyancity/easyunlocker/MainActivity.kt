@@ -42,6 +42,7 @@ import androidx.lifecycle.LifecycleOwner
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
+import io.github.cyancity.easyunlocker.data.BundleWire
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultField
@@ -57,9 +58,12 @@ class MainActivity : FragmentActivity() {
 
     /** 文件选择/保存会让 Activity 走一次 onStop，期间不能锁库，否则拿回结果时库已上锁。 */
     private var picking = false
+        set(value) {
+            field = value
+            vm.setPicking(value)
+        }
     private var skipUnlockVisual by mutableStateOf(false)
     private var tone: ToneGenerator? = null
-    private var clipGen = 0
     private val main = Handler(Looper.getMainLooper())
     private val askNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
     private val pickImport = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -112,20 +116,19 @@ class MainActivity : FragmentActivity() {
         }
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                vm.onAppForeground()
+                vm.onActivityStart()
                 vm.startWatching()
                 Push.fetch(this@MainActivity) { vm.registerPushToken(it) }
             }
             override fun onStop(owner: LifecycleOwner) {
                 vm.stopWatching()
-                if (authenticating) {
-                    lockAfterAuth = true
-                } else if (!picking) {
-                    vm.onAppBackground()
-                }
+                if (authenticating) lockAfterAuth = true
+                // 选文件期间也照常计时，只是放宽到能选完文件；转屏不算切后台。
+                vm.onActivityStop(isChangingConfigurations)
             }
         })
         handleDeepLink(intent)
+        vm.resumeSession()
         Push.fetch(this) { vm.registerPushToken(it) }
         setContent {
             val dark = isSystemInDarkTheme()
@@ -226,7 +229,18 @@ class MainActivity : FragmentActivity() {
                     onGo = vm::go,
                     onOpenItem = vm::openItem,
                     onStartEdit = vm::startEdit,
-                    onSaveItem = vm::saveItem,
+                    onSaveItem = { name, secret, note ->
+                        if (vm.state.value.editingId == null) {
+                            vm.saveItem(name, secret, note)
+                        } else {
+                            confirmBiometric(
+                                title = "指纹确认覆盖条目",
+                                subtitle = "改写已有条目的值每次都需指纹确认",
+                                requireBiometric = true,
+                                strongMissing = "覆盖已有条目必须通过指纹确认，请先在系统设置中录入指纹",
+                            ) { via -> vm.saveItem(name, secret, note, via) }
+                        }
+                    },
                     onClearFormError = vm::clearFormError,
                     onDelete = vm::deleteItem,
                     onCopy = { field -> copySecret(state, field) },
@@ -275,11 +289,18 @@ class MainActivity : FragmentActivity() {
                         val pending = vm.state.value.pending.firstOrNull { it.request_id == reqId }
                         if (pending == null) {
                             vm.toast("待批准请求已变化，请刷新后再核对")
-                        } else if (ApprovalPolicy.requiresBiometricConfirmation(pending)) {
+                        } else if (ApprovalPolicy.isDiskWrite(pending)) {
                             confirmBiometric(
                                 title = "指纹确认写入磁盘",
                                 subtitle = "目标：${ApprovalPolicy.diskTargetLabel(pending.target)} · 每次落盘都需指纹确认",
                                 requireBiometric = true,
+                            ) { authVia -> vm.approveRequest(reqId, via = authVia) }
+                        } else if (ApprovalPolicy.requiresBiometricConfirmation(pending)) {
+                            confirmBiometric(
+                                title = "指纹确认签出租约",
+                                subtitle = "${BundleWire.formatLeaseDuration(pending.selectedLeaseTtl)}内免批 · 每次签出租约都需指纹确认",
+                                requireBiometric = true,
+                                strongMissing = "租约批准必须通过指纹确认，请先在系统设置中录入指纹，或把时长选为「仅这次」",
                             ) { authVia -> vm.approveRequest(reqId, via = authVia) }
                         } else {
                             confirmBiometric("批准这次请求") { authVia ->
@@ -426,23 +447,9 @@ class MainActivity : FragmentActivity() {
         copySensitiveText("easy-unlocker-recovery", code, "已复制恢复码 · 30 秒后清空剪贴板")
     }
 
+    /** 敏感值统一走 VaultSession：30 秒后或任一路径锁库时都会清掉。 */
     private fun copySensitiveText(label: String, value: String, toastMessage: String) {
-        val clip = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        val data = ClipData.newPlainText(label, value).apply {
-            description.extras = PersistableBundle().apply {
-                val key = if (Build.VERSION.SDK_INT >= 33) {
-                    ClipDescription.EXTRA_IS_SENSITIVE
-                } else {
-                    "android.content.extra.IS_SENSITIVE"
-                }
-                putBoolean(key, true)
-            }
-        }
-        clip.setPrimaryClip(data)
-        val gen = ++clipGen
-        main.postDelayed({
-            if (gen == clipGen) clip.clearPrimaryClip()
-        }, 30_000)
+        VaultSession.copySensitive(this, label, value)
         vm.toast(toastMessage)
     }
 
@@ -498,6 +505,7 @@ class MainActivity : FragmentActivity() {
         title: String,
         subtitle: String = "认证只在本机完成",
         requireBiometric: Boolean = false,
+        strongMissing: String = "落盘请求必须通过指纹确认，请先在系统设置中录入指纹",
         prepareWrapKey: Boolean = false,
         onError: ((String) -> Unit)? = null,
         onUnavailable: (() -> Unit)? = null,
@@ -518,7 +526,7 @@ class MainActivity : FragmentActivity() {
         val can = manager.canAuthenticate(authenticators)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {
             if (requireBiometric) {
-                val msg = "落盘请求必须通过指纹确认，请先在系统设置中录入指纹"
+                val msg = strongMissing
                 vm.toast(msg)
                 onError?.invoke(msg)
                 return
