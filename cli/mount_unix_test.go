@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -199,6 +200,72 @@ func TestRunCommandWithEnvSigtermKillsProcessGroupGrandchild(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("grandchild process %d survived process-group termination", pid)
+}
+
+func TestRunCommandWithEnvSigtermKillsGrandchildThatIgnoresTerm(t *testing.T) {
+	if os.Getenv("EU_TRAP_TERM_HELPER") == "1" {
+		cmd := exec.Command("sh", "-c", "trap \"\" TERM; echo $$ > \"$TRAP_PROBE\"; while :; do sleep 1; done")
+		cmd.Stdout = io.Discard
+		cmd.Stderr = io.Discard
+		if err := cmd.Start(); err != nil {
+			os.Exit(2)
+		}
+		select {}
+	}
+
+	probe := filepath.Join(t.TempDir(), "trapping-grandchild.pid")
+	done := make(chan struct {
+		code int
+		err  error
+	}, 1)
+	go func() {
+		code, err := RunCommandWithEnv([]string{os.Args[0], "-test.run=^TestRunCommandWithEnvSigtermKillsGrandchildThatIgnoresTerm$", "-test.count=1"}, map[string]string{
+			"EU_TRAP_TERM_HELPER": "1",
+			"TRAP_PROBE":          probe,
+		})
+		done <- struct {
+			code int
+			err  error
+		}{code, err}
+	}()
+	var pidText string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(probe); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+			pidText = strings.TrimSpace(string(raw))
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pidText == "" {
+		t.Fatal("trapping grandchild pid probe was not written")
+	}
+	pid, err := strconv.Atoi(pidText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("RunCommandWithEnv: %v", got.err)
+		}
+		if got.code != 143 {
+			t.Fatalf("exit code = %d, want 143", got.code)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("command did not return after SIGTERM")
+	}
+	deadline = time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !processStillRunningForTest(pid) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("grandchild process %d that ignores SIGTERM survived process-group containment", pid)
 }
 
 func processStillRunningForTest(pid int) bool {

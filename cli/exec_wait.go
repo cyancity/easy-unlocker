@@ -40,6 +40,7 @@ func runManagedCommand(cmd *exec.Cmd) (int, error) {
 		select {
 		case <-done:
 			_ = timer.Stop()
+			containment.kill()
 		case <-timer.C:
 			containment.kill()
 			<-done
