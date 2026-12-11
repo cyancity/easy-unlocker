@@ -74,12 +74,28 @@ func Commit(ctx context.Context, remote Remote, sess Session, mutate func(*Plain
 	}
 	baseBlob, baseWrap, baseRev := sess.Blob, sess.Wrap, sess.Rev
 	if baseRev <= 0 {
-		if merged, rem, state, ferr := fetchAndMerge(ctx, remote, sess, key, working); ferr != nil {
+		rem, state, ferr := remote.Fetch(ctx, 0)
+		if ferr != nil {
 			ClearPlaintext(&working)
 			return CommitResult{}, ferr
-		} else if state == FetchOK {
+		}
+		if !isUnlocked(sess) {
 			ClearPlaintext(&working)
-			working, baseBlob, baseRev = merged, rem.Blob, rem.Rev
+			return CommitResult{}, ErrLocked
+		}
+		if state == FetchOK {
+			if rem.Blob != sess.Blob {
+				remPlain, oerr := openRemoteBlob(rem.Blob, key, working.VaultID)
+				if oerr != nil {
+					ClearPlaintext(&working)
+					return CommitResult{}, oerr
+				}
+				merged := Merge(remPlain, working).Plaintext
+				ClearPlaintext(&remPlain)
+				ClearPlaintext(&working)
+				working = merged
+			}
+			baseBlob, baseRev = rem.Blob, rem.Rev
 			if rem.Wrap != "" {
 				baseWrap = rem.Wrap
 			}

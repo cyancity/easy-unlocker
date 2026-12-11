@@ -308,6 +308,20 @@ func TestCommitRevConflictMergeRetryAndTombstoneNoResurrection(t *testing.T) {
 		t.Fatalf("double conflict must fail without overwrite: err=%v puts=%v", err, rem2.puts)
 	}
 
+	// Re-saving an existing item when local blob equals remote (rev=0) clears its stale tombstone.
+	staleTombBlob := sealAndroidFixture(t, testKey, `{"vault_id":"v-sync","items":[{"id":"7","name":"BACK","aliases":[],"secret":"b","note":""}],"deleted":{"7":1700000000000}}`)
+	remSame := &fakeRemote{blob: staleTombBlob, wrap: "w", rev: 0}
+	sameRes, err := Commit(context.Background(), remSame, Session{Key: testKey, Blob: staleTombBlob, Wrap: "w", Rev: 0}, func(p *Plaintext) error {
+		_, e := UpsertItem(p, "BACK", nil, "b2", "", 1700000000500)
+		return e
+	})
+	if err != nil {
+		t.Fatalf("Commit same blob with stale tombstone: %v", err)
+	}
+	if _, still := sameRes.Plaintext.Deleted["7"]; still {
+		t.Fatalf("re-saving item 7 must clear stale tombstone, deleted=%v", sameRes.Plaintext.Deleted)
+	}
+
 	// Rekeyed remote and vault_id mismatch on conflict must fail closed without overwriting.
 	otherKey := []byte("fedcba9876543210fedcba9876543210")
 	rekeyed := sealAndroidFixture(t, otherKey, remoteAfterPhone)
