@@ -27,6 +27,9 @@ type PutInput struct {
 	Purpose     string
 	Requester   string
 	TTL         int
+	// ExpectIntakeFingerprint optionally pins down the first fetched intake key before use.
+	// NormalizeIntakeFingerprint canonicalizes it as "000 000".
+	ExpectIntakeFingerprint string
 }
 
 // PutResult contains only non-secret metadata about the completed write.
@@ -42,6 +45,32 @@ type intakePinInfo struct {
 	Fingerprint string
 }
 
+// NormalizeIntakeFingerprint accepts the six digits with or without the display space
+// and returns the canonical "000 000" form used on approval devices.
+func NormalizeIntakeFingerprint(raw string) (string, error) {
+	compact := strings.ReplaceAll(strings.TrimSpace(raw), " ", "")
+	if len(compact) != 6 {
+		return "", errors.New("intake 指纹必须是 6 位数字（格式 000 000）")
+	}
+	for _, r := range compact {
+		if r < '0' || r > '9' {
+			return "", errors.New("intake 指纹必须是 6 位数字（格式 000 000）")
+		}
+	}
+	return compact[:3] + " " + compact[3:], nil
+}
+
+func intakeFingerprintInfo(publicKey, expected string) (intakePinInfo, error) {
+	fp, err := protocol.IntakePublicKeyFingerprint(publicKey)
+	if err != nil {
+		return intakePinInfo{}, err
+	}
+	if expected != "" && fp != expected {
+		return intakePinInfo{}, fmt.Errorf("vault intake 公钥指纹 %s 与期望的 %s 不一致；已拒绝发送写入内容", fp, expected)
+	}
+	return intakePinInfo{PublicKey: publicKey, Fingerprint: fp}, nil
+}
+
 func intakePinMismatchError(pinnedPub, fetchedPub, pinPath string) error {
 	oldFP, oldErr := protocol.IntakePublicKeyFingerprint(pinnedPub)
 	newFP, newErr := protocol.IntakePublicKeyFingerprint(fetchedPub)
@@ -53,9 +82,20 @@ func intakePinMismatchError(pinnedPub, fetchedPub, pinPath string) error {
 
 // acquireIntakePin loads the local pin, or fetches the public key once and pins it.
 // Later changes for the same broker/device scope are fail-closed in SaveIntakePin.
-func acquireIntakePin(ctx context.Context, client Client, pinPath, scope string) (intakePinInfo, error) {
+func acquireIntakePin(ctx context.Context, client Client, pinPath, scope, expectedFingerprint string) (intakePinInfo, error) {
+	if strings.TrimSpace(expectedFingerprint) != "" {
+		normalized, err := NormalizeIntakeFingerprint(expectedFingerprint)
+		if err != nil {
+			return intakePinInfo{}, err
+		}
+		expectedFingerprint = normalized
+	}
 	pin, err := FindIntakePin(pinPath, scope)
 	if err == nil {
+		info, fpErr := intakeFingerprintInfo(pin.IntakePub, expectedFingerprint)
+		if fpErr != nil {
+			return intakePinInfo{}, fpErr
+		}
 		fetched, fetchErr := client.FetchIntakeKey(ctx)
 		if fetchErr != nil {
 			return intakePinInfo{}, fetchErr
@@ -63,17 +103,17 @@ func acquireIntakePin(ctx context.Context, client Client, pinPath, scope string)
 		if fetched.IntakePub != pin.IntakePub {
 			return intakePinInfo{}, intakePinMismatchError(pin.IntakePub, fetched.IntakePub, pinPath)
 		}
-		fp, err := protocol.IntakePublicKeyFingerprint(pin.IntakePub)
-		if err != nil {
-			return intakePinInfo{}, err
-		}
-		return intakePinInfo{PublicKey: pin.IntakePub, Fingerprint: fp}, nil
+		return info, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return intakePinInfo{}, err
 	}
 
 	fetched, err := client.FetchIntakeKey(ctx)
+	if err != nil {
+		return intakePinInfo{}, err
+	}
+	info, err := intakeFingerprintInfo(fetched.IntakePub, expectedFingerprint)
 	if err != nil {
 		return intakePinInfo{}, err
 	}
@@ -85,11 +125,7 @@ func acquireIntakePin(ctx context.Context, client Client, pinPath, scope string)
 		}
 		return intakePinInfo{}, err
 	}
-	fp, err := protocol.IntakePublicKeyFingerprint(fetched.IntakePub)
-	if err != nil {
-		return intakePinInfo{}, err
-	}
-	return intakePinInfo{PublicKey: fetched.IntakePub, Fingerprint: fp}, nil
+	return info, nil
 }
 
 // SubmitPut seals one credential to the tenant intake key, submits mode=put with
@@ -128,7 +164,7 @@ func SubmitPut(ctx context.Context, settings Settings, configPath string, input 
 	client := Client{BrokerURL: settings.BrokerURL, PairingToken: settings.PairingToken, NoProxy: settings.NoProxy}
 	pinPath := IntakePinPath(configPath)
 	scope := LeaseScopeID(settings.BrokerURL, settings.PairingToken)
-	pin, err := acquireIntakePin(ctx, client, pinPath, scope)
+	pin, err := acquireIntakePin(ctx, client, pinPath, scope, input.ExpectIntakeFingerprint)
 	if err != nil {
 		return PutResult{}, err
 	}

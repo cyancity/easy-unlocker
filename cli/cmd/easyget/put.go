@@ -34,6 +34,7 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	filename := flagsSetString(flags, "filename", "", "file basename metadata for file credentials")
 	contentType := flagsSetString(flags, "content-type", "", "content type metadata for file credentials")
 	onConflict := flagsSetString(flags, "on-conflict", protocol.PutConflictFail, "conflict policy: fail, skip or overwrite")
+	expectIntakeFingerprint := flagsSetString(flags, "expect-intake-fingerprint", "", "expected six-digit intake key fingerprint (000 000), verified before first use")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -101,6 +102,14 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	if fieldValue == "" || fieldValue == "auto" {
 		fieldValue = autoPutField(value)
 	}
+	expectedFingerprint := ""
+	if strings.TrimSpace(*expectIntakeFingerprint) != "" {
+		var fpErr error
+		expectedFingerprint, fpErr = cli.NormalizeIntakeFingerprint(*expectIntakeFingerprint)
+		if fpErr != nil {
+			return fpErr
+		}
+	}
 	ctx, cancel := cli.RequestContext(flags.ttl)
 	defer cancel()
 	result, err := cli.SubmitPut(ctx, settings, configPath, cli.PutInput{
@@ -108,6 +117,7 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 		Field: fieldValue, Value: string(value), Filename: strings.TrimSpace(*filename),
 		ContentType: strings.TrimSpace(*contentType), OnConflict: strings.ToLower(strings.TrimSpace(*onConflict)),
 		Purpose: flags.purpose, Requester: flags.requester, TTL: flags.ttl,
+		ExpectIntakeFingerprint: expectedFingerprint,
 	})
 	if err != nil {
 		return err

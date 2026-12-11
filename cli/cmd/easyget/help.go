@@ -74,6 +74,9 @@ PUT (store a credential)
     --stdin              standard input (interactive TTY is rejected)
     --from-env <ENV>     an environment variable
   There is intentionally no --value flag: never place a credential in argv.
+  For high-assurance first use, compare the intake fingerprint shown on the
+  approval device and pass --expect-intake-fingerprint "000 000"; a mismatch
+  is rejected before the key is pinned or any ciphertext is submitted.
 
   The value is sealed on this machine to the vault write-intake public key. The
   broker forwards only ciphertext. The approval side returns a metadata-only
@@ -99,6 +102,8 @@ PUT FLAGS
   --on-conflict <fail|skip|overwrite>
                        default fail; overwrite is the only mode that can modify
                        an existing item and requires phone biometric approval
+  --expect-intake-fingerprint "000 000"
+                       verify the intake key fingerprint before first pinning/use
 
 RELEASE MODES (choose exactly one)
   --write-to <path>   Writes the value to <path> (0600 on Unix; private ACL on
