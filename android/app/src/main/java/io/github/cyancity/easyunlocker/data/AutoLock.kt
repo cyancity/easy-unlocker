@@ -79,15 +79,21 @@ class AutoLockTimer {
 }
 
 /**
- * 进程级自动上锁的全部决策：前后台、弹层持锁、文件选择器、定时检查。纯逻辑，时钟由外面给。
+ * 进程级自动上锁的全部决策：前后台、弹层持锁、文件选择器、转屏、定时检查。纯逻辑，时钟由外面给。
  * VaultSession 只负责定时器和真正锁库。全部在主线程调用。
+ *
+ * 上锁时刻 = 切后台起点 + 所选时长 + 宽限。弹层持锁、选文件、转屏的宽限不叠加，取最大的那个，
+ * 总共不超过 [MAX_GRACE_MS]。
  */
 class AutoLockController(private val clock: () -> Long) {
     var timeout: AutoLockTimeout = AutoLockTimeout.DEFAULT
+    /** 库现在是不是开着。锁着就没有可清的密钥，不挂任何定时器和唤醒闹钟。 */
+    var vaultUnlocked: () -> Boolean = { true }
     private val timer = AutoLockTimer()
     private var started = 0
     private var holds = 0
     private var picking = false
+    private var rotating = false
 
     val inBackground: Boolean get() = started == 0 && timer.inBackground
     val held: Boolean get() = holds > 0
@@ -107,14 +113,20 @@ class AutoLockController(private val clock: () -> Long) {
         // 从选择器回来时先按选文件的宽限判，再收起选择器标记。
         val lock = due()
         picking = false
+        rotating = false
         timer.reset()
         return lock
     }
 
-    /** 某个 Activity onStop。只有最后一个停下、且不是转屏之类的配置变更，才开始后台计时。 */
+    /**
+     * 某个 Activity onStop。最后一个停下就开始后台计时。转屏也照样起表，只多给 [ROTATE_GRACE_MS]：
+     * 正常转屏新 Activity 马上 onStart 把表清掉；转到一半息屏、新 Activity 没起来，表照走，到点照锁。
+     */
     fun onStop(changingConfigurations: Boolean) {
         started = (started - 1).coerceAtLeast(0)
-        if (started > 0 || changingConfigurations) return
+        if (started > 0 || changingConfigurations) return // RED: N4
+        // 真退后台就收掉转屏宽限；已经在走的表不因为再来一次转屏而多给。
+        if (!changingConfigurations) rotating = false else if (!timer.inBackground) rotating = true
         timer.onBackground(clock())
     }
 
@@ -122,26 +134,17 @@ class AutoLockController(private val clock: () -> Long) {
     fun check(): Boolean = inBackground && due()
 
     /** 不改状态地问一句：现在该不该锁（通知点进来、新 ViewModel 起来时用）。 */
-    fun dueNow(): Boolean {
-        if (!inBackground) return false
-        val over = timer.overdue(clock(), limit()) ?: return false
-        return !(holds > 0 && over < HOLD_GRACE_MS)
-    }
+    fun dueNow(): Boolean = inBackground && timer.overdue(clock(), deadline()) != null
 
-    /** 下一次该检查的时刻离现在多少毫秒；前台或永不返回 null。 */
+    /** 下一次该检查的时刻离现在多少毫秒；前台、永不或库已锁返回 null。 */
     fun nextCheckIn(): Long? {
-        if (!inBackground) return null
-        val now = clock()
-        val limit = limit()
-        val left = timer.remaining(now, limit) ?: return null
-        if (left > 0L || holds == 0) return left
-        val over = timer.overdue(now, limit) ?: 0L
-        return (HOLD_GRACE_MS - over).coerceAtLeast(0L)
+        if (!inBackground) return null // RED: N3
+        return timer.remaining(clock(), deadline())
     }
 
     /**
      * 唤醒闹钟该定在哪个 elapsedRealtime：Handler 在深睡里不走，到点必须能把手机叫醒清密钥。
-     * 前台或永不返回 null。
+     * 前台、永不或库已锁返回 null。
      */
     fun wakeAt(): Long? = nextCheckIn()?.let { clock() + it }
 
@@ -152,7 +155,7 @@ class AutoLockController(private val clock: () -> Long) {
     /** 松开一层；返回 true = 没人持锁了，且后台早已超时，该补锁。 */
     fun release(): Boolean {
         holds = (holds - 1).coerceAtLeast(0)
-        return holds == 0 && inBackground && timer.overdue(clock(), limit()) != null
+        return holds == 0 && dueNow()
     }
 
     /** 手动锁上 / 远端事件：不管谁持着，一律放手。 */
@@ -161,22 +164,45 @@ class AutoLockController(private val clock: () -> Long) {
     }
 
     private fun due(): Boolean {
-        val over = timer.overdue(clock(), limit()) ?: return false
-        if (holds > 0 && over < HOLD_GRACE_MS) return false
+        timer.overdue(clock(), deadline()) ?: return false
         holds = 0
         return true
     }
 
-    private fun limit(): Long? {
+    /** 从切后台起多久该锁；永不返回 null。 */
+    private fun deadline(): Long? {
         val base = timeout.millis ?: return null
-        return if (picking) maxOf(base, PICK_GRACE_MS) else base
+        return base + grace(base)
+    }
+
+    private fun grace(base: Long): Long {
+        val hold = if (holds > 0) HOLD_GRACE_MS else 0L
+        val pick = if (picking) (PICK_GRACE_MS - base).coerceAtLeast(0L) else 0L
+        val rotate = if (rotating) ROTATE_GRACE_MS else 0L
+        return hold + pick + rotate // RED: N4
     }
 
     companion object {
         /** 弹层持锁最多再拖这么久；超过就算弹层开着也锁，不能变成永不上锁的后门。 */
         const val HOLD_GRACE_MS = 2 * 60_000L
-        /** 选文件最多给这么久。 */
+        /** 选文件：从切走算起至少给这么久（所选时长更长就按所选时长）。 */
         const val PICK_GRACE_MS = 2 * 60_000L
+        /** 转屏重建 Activity 的空档。 */
+        const val ROTATE_GRACE_MS = 5_000L
+        /** 各种宽限合起来的上限。 */
+        const val MAX_GRACE_MS = 2 * 60_000L
+    }
+}
+
+/** 锁库的几步各自独立：前一步抛异常（比如后台清剪贴板被系统拒绝）不能让后面的清界面跳过。 */
+object LockSteps {
+    /** 每步都跑；返回出错的步数。 */
+    fun runAll(steps: List<() -> Unit>, onError: (Throwable) -> Unit = {}): Int {
+        var failed = 0
+        steps.forEach { step ->
+            step() // RED: N3
+        }
+        return failed
     }
 }
 

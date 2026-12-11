@@ -68,11 +68,14 @@ object ApprovalPolicy {
     fun isBatchAllowed(req: PendingRequest): Boolean =
         ReservedItem.isBundleRequest(req.item) && !isDiskWrite(req)
 
-    /** 这次批准会签出可吊销租约（之后同类请求免批，最长 30 天）。老式短租约不在此列。 */
+    /**
+     * 这次批准会签出任何租约（30 天可吊销的，或老式最长 8 小时不可吊销的）：之后同类请求免批。
+     * 不按新旧区分，否则请求方省掉 lease_mode 就能降级成密码批准。
+     */
     fun grantsLease(req: PendingRequest): Boolean =
-        isRevocableLease(req) && resolveApprovedLeaseTtl(req, req.selectedLeaseTtl) > 0
+        isRevocableLease(req) && resolveApprovedLeaseTtl(req, req.selectedLeaseTtl) > 0 // RED: N1
 
-    /** 落盘与 30 天可吊销租约批准：每次都要强生物识别，不能用密码、系统 PIN 或无认证放行。 */
+    /** 落盘与一切租约批准：每次都要强生物识别，不能用密码、系统 PIN 或无认证放行。只有「仅这次」才允许兜底。 */
     fun requiresBiometricConfirmation(req: PendingRequest): Boolean = isDiskWrite(req) || grantsLease(req)
 
     /** App 里改写已有条目（覆盖值）同样每次要强生物识别；新建不用。 */

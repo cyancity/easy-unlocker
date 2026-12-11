@@ -182,10 +182,11 @@ class AutoLockTest {
         val latch = RemoteLockLatch()
         assertFalse(latch.onPendingFetch("gw", IOException("offline")))
         assertFalse(latch.onPendingFetch("gw", BrokerHttpException(500, "boom")))
-        assertTrue(latch.onPendingFetch("gw", BrokerHttpException(401, "unauthorized")))
-        assertFalse(latch.onPendingFetch("gw", BrokerHttpException(401, "unauthorized")))
-        assertTrue("另一台网关的解绑各算各的", latch.onPendingFetch("other", BrokerHttpException(401, "")))
+        val unauthorized = """{"status":"unauthorized"}"""
+        assertTrue(latch.onPendingFetch("gw", BrokerHttpException(401, unauthorized)))
+        assertFalse(latch.onPendingFetch("gw", BrokerHttpException(401, unauthorized)))
+        assertTrue("另一台网关的解绑各算各的", latch.onPendingFetch("other", BrokerHttpException(401, unauthorized)))
         assertFalse(latch.onPendingFetch("gw", null))
-        assertTrue(latch.onPendingFetch("gw", BrokerHttpException(401, "")))
+        assertTrue(latch.onPendingFetch("gw", BrokerHttpException(401, unauthorized)))
     }
 }

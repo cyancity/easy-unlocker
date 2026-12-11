@@ -13,8 +13,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
 import android.os.SystemClock
+import android.util.Log
 import io.github.cyancity.easyunlocker.data.AutoLockController
 import io.github.cyancity.easyunlocker.data.ClipGuard
+import io.github.cyancity.easyunlocker.data.LockSteps
 import io.github.cyancity.easyunlocker.data.RemoteLockLatch
 import io.github.cyancity.easyunlocker.data.VaultRepository
 
@@ -27,7 +29,9 @@ object VaultSession {
     @Volatile
     private var repo: VaultRepository? = null
     private var app: Context? = null
-    val autoLock = AutoLockController(SystemClock::elapsedRealtime)
+    val autoLock = AutoLockController(SystemClock::elapsedRealtime).apply {
+        vaultUnlocked = { repo?.isUnlocked() == true }
+    }
     val remoteLatch = RemoteLockLatch()
     private val clipGuard = ClipGuard()
     private val main = Handler(Looper.getMainLooper())
@@ -35,6 +39,7 @@ object VaultSession {
     /** 每个活着的 ViewModel 的上锁入口（要顺带清界面）；一个都没有就直接锁库。 */
     private val listeners = linkedSetOf<() -> Unit>()
     private val fire = Runnable { checkNow() }
+    private const val TAG = "VaultSession"
 
     fun repo(context: Context): VaultRepository {
         app = context.applicationContext
@@ -51,11 +56,14 @@ object VaultSession {
         listeners -= lock
     }
 
-    /** 真正锁库：清密钥、清本 App 写的敏感剪贴板、通知每个 ViewModel 清界面。 */
+    /**
+     * 真正锁库：撤掉挂着的检查和闹钟、清密钥、清本 App 写的敏感剪贴板、通知每个 ViewModel 清界面。
+     * 每一步单独兜住，哪步抛异常都不能让后面的清理跳过。
+     */
     fun lockAll() {
-        repo?.lock()
-        wipeClipboard()
-        listeners.toList().forEach { it() }
+        val steps = mutableListOf<() -> Unit>({ repo?.lock() }, ::cancelChecks, ::wipeClipboard)
+        steps.addAll(listeners)
+        LockSteps.runAll(steps) { e -> Log.w(TAG, "lock step failed: ${e.javaClass.simpleName}") }
     }
 
     fun onActivityStart(): Boolean {
@@ -71,7 +79,6 @@ object VaultSession {
     /** 到点检查；还没到（或弹层持锁在宽限内）就按剩余时间再约一次。 */
     fun checkNow() {
         if (autoLock.check()) {
-            cancelChecks()
             lockAll()
         } else {
             scheduleCheck()
@@ -82,8 +89,9 @@ object VaultSession {
      * Handler 在深睡里不走，所以同时约一个允许在 Doze 里触发的闹钟：到点就算手机睡着也会醒来清掉密钥。
      */
     private fun scheduleCheck() {
+        // 库锁着（没解锁过 / 刚手动锁上）nextCheckIn 为 null：不挂定时器，也不留唤醒闹钟。
+        val wait = autoLock.nextCheckIn() ?: return cancelChecks()
         main.removeCallbacks(fire)
-        val wait = autoLock.nextCheckIn() ?: return cancelAlarm()
         if (wait <= 0L) {
             fire.run()
             return
@@ -124,7 +132,7 @@ object VaultSession {
         }
         clip.setPrimaryClip(data)
         val gen = clipGuard.onCopied()
-        main.postDelayed({ if (clipGuard.onTimer(gen)) clip.clearPrimaryClip() }, 30_000)
+        main.postDelayed({ if (clipGuard.onTimer(gen)) runCatching { clip.clearPrimaryClip() } }, 30_000)
     }
 
     private fun wipeClipboard() {

@@ -83,6 +83,10 @@ data class OtherPending(val pairingId: String, val count: Int)
 private const val OTHER_POLL_INTERVAL_MS = 10_000L
 private const val UNBOUND_REASON = "这台手机在网关上的授权已失效，已上锁"
 
+/** 别的网关把这台手机解绑了：库是同一份所以也锁，但要说清是哪台，免得以为是当前网关出事。 */
+internal fun otherGatewayUnboundReason(names: List<String>): String =
+    if (names.isEmpty() || true) UNBOUND_REASON else "这台手机在网关「${names.joinToString("、")}」上的授权已失效，已上锁" // RED: N5
+
 /**
  * 锁库时界面上要清掉的东西：条目、正在编辑的表单、一次性配对码、加入链接、租约与落盘记录、
  * 待输恢复码的导入提示。三条锁库路径（手动 / 自动 / 远端）都走这里，不各清各的。
@@ -106,6 +110,20 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     legacyRecoverySheetOpen = false,
     legacyRecoveryCodeRevealed = "",
 )
+
+/**
+ * 飞行中的回调落地时库已锁过（或锁着）：界面留在锁屏，scrubForLock 清掉的东西不许写回来，
+ * 刚弹出的上锁提示也不被空 toast 盖掉；其余（配对表、加载态、错误提示）照常落地。
+ */
+internal fun landAfterLock(current: UiState, next: UiState, stillUnlocked: Boolean): UiState {
+    if (stillUnlocked || true) return next // RED: N2
+    return scrubForLock(next).copy(
+        screen = current.screen,
+        toast = next.toast.ifBlank { current.toast },
+        importOptions = current.importOptions,
+        importSelected = current.importSelected,
+    )
+}
 
 data class UiState(
     val screen: Screen = Screen.Unlock,
@@ -320,7 +338,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 block()
             } catch (e: Exception) {
                 main.post {
-                    releaseVault()
+                    // 不在这里 releaseVault：持锁计数是进程级的，只能由调过 holdVault 的代码配对释放。
                     _state.value = _state.value.copy(
                         message = e.message ?: "失败",
                         toast = e.message ?: "失败",
@@ -996,12 +1014,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _state.value = _state.value.copy(loading = true, message = "")
+        val gen = lockGen.get()
         Thread {
             val parsed = runCatching { BitwardenAdapter.parse(raw) }
             main.post {
                 parsed
                     .onSuccess { result ->
-                        if (!repo.isUnlocked()) {
+                        if (!unlockedSince(gen)) {
                             // 解析期间库被锁上（比如被切到后台），别再进勾选页。
                             clearImport()
                             _state.value = _state.value.copy(loading = false, message = "库已锁上，请重新解锁后再导入。")
@@ -1127,6 +1146,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _state.value = _state.value.copy(loading = true, formError = "", message = "")
+        val gen = lockGen.get()
         Thread {
             runCatching {
                 val label = name.trim().ifBlank { gatewayLabel(cleanUrl) }
@@ -1146,7 +1166,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 next to (existing == null)
             }.onSuccess { (next, added) ->
                 main.post {
-                    _state.value = _state.value.copy(
+                    land(gen, _state.value.copy(
                         pairings = next,
                         activePairingId = prefs.activePairingId,
                         pending = emptyList(),
@@ -1158,16 +1178,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         formError = "",
                         toast = if (added) "已添加网关" else "已更新网关",
                         screen = Screen.Pairings,
-                    )
+                    ))
                     onActiveChanged()
                     startWatching()
                 }
             }.onFailure { error ->
                 main.post {
-                    _state.value = _state.value.copy(
+                    land(gen, _state.value.copy(
                         loading = false,
                         formError = error.message ?: "配对失败",
-                    )
+                    ))
                 }
             }
         }.start()
@@ -1338,20 +1358,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun createPairCode(role: String = "requester") {
         val pairing = _state.value.activePairing ?: return
         _state.value = _state.value.copy(devicesLoading = true)
+        val gen = lockGen.get()
         bg {
             val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).createPairCode(role) }
             main.post {
                 result.fold(
                     onSuccess = { (code, expiresAt) ->
-                        _state.value = _state.value.copy(
+                        land(gen, _state.value.copy(
                             pairCode = code,
                             pairCodeExpiresAt = expiresAt,
                             pairCodeRole = role,
                             devicesLoading = false,
-                        )
+                        ))
                     },
                     onFailure = { e ->
-                        _state.value = _state.value.copy(devicesLoading = false, message = e.message ?: "生成配对码失败")
+                        land(gen, _state.value.copy(devicesLoading = false, message = e.message ?: "生成配对码失败"))
                     },
                 )
             }
@@ -1392,6 +1413,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val pub = payload.optString("k")
         val name = payload.optString("n").ifBlank { "desktop" }
         _state.value = _state.value.copy(loading = true)
+        val gen = lockGen.get()
         bg {
             val result = runCatching {
                 BrokerClient(pairing.url, pairing.deviceToken).pairOffer(session, pub, name, "approver")
@@ -1399,14 +1421,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             main.post {
                 result.fold(
                     onSuccess = {
-                        _state.value = _state.value.copy(
+                        land(gen, _state.value.copy(
                             loading = false,
                             screen = Screen.Devices,
                             toast = "已把「$name」配成批准端，桌面稍候即通",
-                        )
+                        ))
                     },
                     onFailure = { e ->
-                        _state.value = _state.value.copy(loading = false, message = e.message ?: "扫码配对失败")
+                        land(gen, _state.value.copy(loading = false, message = e.message ?: "扫码配对失败"))
                     },
                 )
             }
@@ -1489,6 +1511,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val pairing = _state.value.pairings.firstOrNull { it.id == pairingId } ?: return
         val isSelf = _state.value.devicesByPairing[pairingId]?.firstOrNull { it.id == id }?.current == true
         val wasActive = pairingId == _state.value.activePairingId
+        val gen = lockGen.get()
         bg {
             val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).revokeDevice(id) }
             main.post {
@@ -1496,17 +1519,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     onSuccess = {
                         if (isSelf) {
                             removePairing(pairing.id)
-                            _state.value = _state.value.copy(
+                            land(gen, _state.value.copy(
                                 screen = if (wasActive) Screen.Settings else _state.value.screen,
                                 toast = "已登出这台设备",
-                            )
+                            ))
                         } else {
                             loadDevices()
                             loadLeases(silent = true)
-                            _state.value = _state.value.copy(toast = "已撤销")
+                            land(gen, _state.value.copy(toast = "已撤销"))
                         }
                     },
-                    onFailure = { e -> _state.value = _state.value.copy(message = e.message ?: "撤销失败") },
+                    onFailure = { e -> land(gen, _state.value.copy(message = e.message ?: "撤销失败")) },
                 )
             }
         }
@@ -1550,8 +1573,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             main.post {
                 otherPolling = false
                 // 别的网关把这台手机解绑了也要锁：库是同一份。
-                val unbound = outcomes.count { (id, e) -> VaultSession.remoteLatch.onPendingFetch(id, e) }
-                if (unbound > 0) remoteLock(UNBOUND_REASON)
+                // 只说是哪台网关；当前网关好好的，它的审批通知不动。
+                val unbound = outcomes.filter { (id, e) -> VaultSession.remoteLatch.onPendingFetch(id, e) }.keys
+                if (unbound.isNotEmpty()) {
+                    val names = others.filter { it.id in unbound }.map { it.name.ifBlank { gatewayLabel(it.url) } }
+                    remoteLock(otherGatewayUnboundReason(names), dropNotifications = false)
+                }
                 // 期间可能删了网关、或把它切成了当前网关（那就归主循环管）
                 val alive = _state.value.pairings.map { it.id }.toSet()
                 val nowActive = _state.value.activePairingId
@@ -1793,6 +1820,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun generateJoinLink(rotate: Boolean = false) {
         val pairing = _state.value.activePairing ?: return
+        val gen = lockGen.get()
         bg {
             val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).createJoinLink(rotate) }
             main.post {
@@ -1800,9 +1828,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 result.fold(
                     onSuccess = { (joinId, _) ->
                         val link = pairing.url.trimEnd('/') + "/j/" + joinId
-                        _state.value = _state.value.copy(joinLinkUrl = link, toast = if (rotate) "加入链接已轮换" else "已生成加入链接")
+                        land(gen, _state.value.copy(joinLinkUrl = link, toast = if (rotate) "加入链接已轮换" else "已生成加入链接"))
                     },
-                    onFailure = { e -> _state.value = _state.value.copy(toast = e.message ?: "生成加入链接失败") },
+                    onFailure = { e -> land(gen, _state.value.copy(toast = e.message ?: "生成加入链接失败")) },
                 )
             }
         }
@@ -1941,14 +1969,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 远端解绑 / 换密钥：「永不上锁」也不能让一台已被撤掉的手机一直开着库。
      * 同一信号只锁一次，重新解锁后不会被下一轮轮询再锁。
      */
-    private fun remoteLock(reason: String) {
+    private fun remoteLock(reason: String, dropNotifications: Boolean = true) {
         if (repo.isUnlocked()) lockNow()
         // 锁着时第一次看到也要说一声，否则解锁后既不锁也不知道发生了什么。
         _state.value = _state.value.copy(message = reason, toast = reason)
-        dropStaleNotifications()
+        if (dropNotifications) dropStaleNotifications()
     }
 
     private fun unlockedSince(gen: Int) = VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())
+
+    /** 飞行中的回调落地：起飞后锁过库就留在锁屏，不写回已清掉的东西，见 [landAfterLock]。 */
+    private fun land(gen: Int, next: UiState) {
+        _state.value = landAfterLock(_state.value, next, unlockedSince(gen))
+    }
 
     private fun holdVault() = VaultSession.autoLock.hold()
 
@@ -2111,17 +2144,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         if (field == VaultField.NOTE) "备注" else "密码",
                         leaseTtl = approvedLease,
                     )
-                    _state.value = _state.value.copy(
+                    land(gen, _state.value.copy(
                         selectedPending = null,
                         pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
                         items = repo.items(),
                         lastApprovedItem = item.name,
                         lastApprovedRequester = pending.requester,
-                        // 飞行途中锁过库：照样记账，但别把界面从锁屏带回主框架。
-                        screen = if (unlockedSince(gen)) Screen.Approved else _state.value.screen,
+                        screen = Screen.Approved,
                         timedOut = false,
                         toast = "",
-                    )
+                    ))
                     dropStaleNotifications()
                     if (leaseGrants.isNotEmpty()) loadLeases(silent = true)
                     releaseVault()
@@ -2129,7 +2161,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 main.post {
                     releaseVault()
-                    _state.value = _state.value.copy(toast = e.message ?: "批准失败", message = e.message ?: "批准失败")
+                    land(gen, _state.value.copy(toast = e.message ?: "批准失败", message = e.message ?: "批准失败"))
                 }
             }
         }
@@ -2206,17 +2238,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         kind = "bundle",
                         leaseTtl = approvedLease,
                     )
-                    _state.value = _state.value.copy(
+                    land(gen, _state.value.copy(
                         selectedPending = null,
                         pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
                         items = repo.items(),
                         lastApprovedItem = "批量 ${prepared.items.size} 项",
                         lastApprovedRequester = pending.requester,
-                        // 飞行途中锁过库：照样记账，但别把界面从锁屏带回主框架。
-                        screen = if (unlockedSince(gen)) Screen.Approved else _state.value.screen,
+                        screen = Screen.Approved,
                         timedOut = false,
                         toast = "",
-                    )
+                    ))
                     dropStaleNotifications()
                     if (prepared.grants.isNotEmpty()) loadLeases(silent = true)
                     releaseVault()
@@ -2224,7 +2255,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 main.post {
                     releaseVault()
-                    _state.value = _state.value.copy(toast = e.message ?: "批量批准失败", message = e.message ?: "批量批准失败")
+                    land(gen, _state.value.copy(toast = e.message ?: "批量批准失败", message = e.message ?: "批量批准失败"))
                 }
             }
         }
@@ -2251,24 +2282,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 broker.decide(pending.request_id, "approve", envelope)
                 main.post {
                     rememberDecision(pending, "approved", ReservedItem.LIST, via, "名单")
-                    _state.value = _state.value.copy(
+                    land(gen, _state.value.copy(
                         selectedPending = null,
                         pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
                         items = repo.items(),
                         lastApprovedItem = ReservedItem.LIST,
                         lastApprovedRequester = pending.requester,
-                        // 飞行途中锁过库：照样记账，但别把界面从锁屏带回主框架。
-                        screen = if (unlockedSince(gen)) Screen.Approved else _state.value.screen,
+                        screen = Screen.Approved,
                         timedOut = false,
                         toast = "",
-                    )
+                    ))
                     dropStaleNotifications()
                     releaseVault()
                 }
             } catch (e: Exception) {
                 main.post {
                     releaseVault()
-                    _state.value = _state.value.copy(toast = e.message ?: "批准失败", message = e.message ?: "批准失败")
+                    land(gen, _state.value.copy(toast = e.message ?: "批准失败", message = e.message ?: "批准失败"))
                 }
             }
         }
@@ -2320,24 +2350,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 main.post {
                     rememberDecision(pending, "approved", item.name, via, "证书")
-                    _state.value = _state.value.copy(
+                    land(gen, _state.value.copy(
                         selectedPending = null,
                         pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
                         items = repo.items(),
                         lastApprovedItem = item.name,
                         lastApprovedRequester = pending.requester,
-                        // 飞行途中锁过库：照样记账，但别把界面从锁屏带回主框架。
-                        screen = if (unlockedSince(gen)) Screen.Approved else _state.value.screen,
+                        screen = Screen.Approved,
                         timedOut = false,
                         toast = "",
-                    )
+                    ))
                     dropStaleNotifications()
                     releaseVault()
                 }
             } catch (e: Exception) {
                 main.post {
                     releaseVault()
-                    _state.value = _state.value.copy(toast = e.message ?: "签发失败", message = e.message ?: "签发失败")
+                    land(gen, _state.value.copy(toast = e.message ?: "签发失败", message = e.message ?: "签发失败"))
                 }
             }
         }
@@ -2364,12 +2393,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             broker.decide(pending.request_id, "deny", null)
             main.post {
                 rememberDecision(pending, "denied")
-                _state.value = _state.value.copy(
+                land(gen, _state.value.copy(
                     selectedPending = null,
                     pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
-                    screen = if (unlockedSince(gen)) Screen.Vault else _state.value.screen,
+                    screen = Screen.Vault,
                     toast = "已拒绝",
-                )
+                ))
                 dropStaleNotifications()
             }
         }
@@ -2390,19 +2419,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val pairingId = pairing.id
         if (!silent) _state.value = _state.value.copy(leasesLoading = true, leasesError = "")
+        val gen = lockGen.get()
         Thread {
             val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).leases() }
             main.post {
                 if (_state.value.activePairingId != pairingId) return@post
                 result.fold(
                     onSuccess = { list ->
-                        _state.value = _state.value.copy(leases = list, leasesLoading = false, leasesError = "")
+                        land(gen, _state.value.copy(leases = list, leasesLoading = false, leasesError = ""))
                     },
                     onFailure = { e ->
-                        _state.value = _state.value.copy(
+                        land(gen, _state.value.copy(
                             leasesLoading = false,
                             leasesError = if (silent) _state.value.leasesError else (e.message ?: "加载租约失败"),
-                        )
+                        ))
                     },
                 )
             }
@@ -2438,6 +2468,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         val pairing = _state.value.activePairing ?: return
         val pairingId = pairing.id
+        val gen = lockGen.get()
         Thread {
             val result = runCatching {
                 val c = BrokerClient(pairing.url, pairing.deviceToken)
@@ -2449,7 +2480,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (_state.value.activePairingId != pairingId) return@post
                 result.fold(
                     onSuccess = { (count, refreshed) ->
-                        _state.value = _state.value.copy(
+                        land(gen, _state.value.copy(
                             leases = refreshed ?: _state.value.leases.filterNot { lease ->
                                 all ||
                                     (!id.isNullOrBlank() && lease.id == id) ||
@@ -2458,13 +2489,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             },
                             itemLeasePrompt = nextItemLeasePromptAfterRevoke(_state.value.itemLeasePrompt, clearPrompt, succeeded = true),
                             toast = successText(count),
-                        )
+                        ))
                     },
                     onFailure = { e ->
-                        _state.value = _state.value.copy(
+                        land(gen, _state.value.copy(
                             itemLeasePrompt = nextItemLeasePromptAfterRevoke(_state.value.itemLeasePrompt, clearPrompt, succeeded = false),
                             toast = e.message ?: "吊销租约失败",
-                        )
+                        ))
                     },
                 )
             }

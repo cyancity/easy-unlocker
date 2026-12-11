@@ -165,7 +165,7 @@ class AutoLockReviewTest {
         assertFalse(auto.inBackground)
         assertFalse(auto.check())
         auto.onStop(changingConfigurations = true) // 转屏
-        assertFalse(auto.inBackground)
+        assertFalse("转屏空档内不锁", auto.check())
         assertFalse(auto.onStart())
         auto.onStop(changingConfigurations = false) // 真退到后台
         assertTrue(auto.check())
@@ -212,7 +212,7 @@ class AutoLockReviewTest {
     @Test
     fun f5_unauthorizedOnVaultSyncIsTreatedAsUnbind() {
         try {
-            BrokerClient.parseVaultPull(401, "")
+            BrokerClient.parseVaultPull(401, UNAUTHORIZED_BODY)
             fail("401 必须抛出")
         } catch (e: BrokerHttpException) {
             assertTrue(e.unauthorized)
@@ -221,15 +221,15 @@ class AutoLockReviewTest {
         val repo = VaultRepository(dir, null, FakeKeyWrap(), PasswordWrap(File(dir, "password.wrap")))
         repo.create(VaultCrypto.newRecoveryCode(), sealBiometric = false)
         val revoked = object : VaultRemote {
-            override fun fetch(sinceRev: Long?): VaultPull = BrokerClient.parseVaultPull(401, "")
-            override fun upload(blob: String, wrap: String, expectedRev: Long?): VaultPush = BrokerClient.parseVaultPush(401, "")
+            override fun fetch(sinceRev: Long?): VaultPull = BrokerClient.parseVaultPull(401, UNAUTHORIZED_BODY)
+            override fun upload(blob: String, wrap: String, expectedRev: Long?): VaultPush = BrokerClient.parseVaultPush(401, UNAUTHORIZED_BODY)
         }
         val result = VaultSyncer(repo).pull("gw", revoked)
         assertEquals(SyncResult.Unauthorized, result)
         val latch = RemoteLockLatch()
         assertTrue(latch.onSync("gw", result))
-        assertFalse("同一次解绑只锁一次", latch.onPendingFetch("gw", BrokerHttpException(401, "")))
-        assertTrue("其它网关的解绑同样锁", latch.onPendingFetch("other-gw", BrokerHttpException(401, "")))
+        assertFalse("同一次解绑只锁一次", latch.onPendingFetch("gw", BrokerHttpException(401, UNAUTHORIZED_BODY)))
+        assertTrue("其它网关的解绑同样锁", latch.onPendingFetch("other-gw", BrokerHttpException(401, UNAUTHORIZED_BODY)))
     }
 
     // ---------- F6：深睡里也有到点检查，不靠回前台 ----------
@@ -272,5 +272,9 @@ class AutoLockReviewTest {
         assertFalse("旧的 30 秒定时器不清后来复制的配对码", clip.onTimer(password))
         assertTrue("锁库照样清", clip.onLock())
         assertFalse(clip.onTimer(pairCode))
+    }
+
+    private companion object {
+        const val UNAUTHORIZED_BODY = """{"status":"unauthorized"}"""
     }
 }
