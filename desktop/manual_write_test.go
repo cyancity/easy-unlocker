@@ -232,6 +232,7 @@ func TestAddItemRevConflictMergeRetryAndTombstoneNoResurrection(t *testing.T) {
 
 	// Second conflict on retry must fail without overwriting remote or mutating local state.
 	beforeBlob := fb.currentVault().Blob
+	fb.onConflict = nil
 	fb.conflictsLeft = 5
 	if _, err := app.AddItem(ManualItemInput{
 		Name: "WILL_FAIL", Category: "api", Fields: map[string]string{"secret": "s"},
