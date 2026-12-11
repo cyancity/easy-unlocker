@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -184,7 +185,7 @@ func TestRunPutEndToEndDeletesSourceUpdatesCacheAndHidesValue(t *testing.T) {
 	settings := cli.Settings{BrokerURL: httpServer.URL, PairingToken: requester, Requester: "put-command-test", NoProxy: true}
 	args := []string{
 		"GOOGLE_SERVICES", "--from-file", source, "--category", "key",
-		"--aliases", "firebase, google-services", "--for", "command put test", "--grant-lease", "2h", "--delete-source", "--ttl", "30",
+		"--aliases", "firebase, google-services", "--for", "command put test", "--delete-source", "--ttl", "30",
 	}
 	stdout := captureStdout(t)
 	stderr := captureStderr(t)
@@ -192,7 +193,7 @@ func TestRunPutEndToEndDeletesSourceUpdatesCacheAndHidesValue(t *testing.T) {
 	go func() { done <- runPut(settings, configPath, args) }()
 
 	requestID, requestKey, sealKey, putPayload, item := waitPutCmdPending(t, httpServer.URL, done)
-	payload := approvePutCmd(t, httpServer.URL, approver, intake, requestID, requestKey, sealKey, putPayload, item, protocol.PutActionAdded, 7200)
+	payload := approvePutCmd(t, httpServer.URL, approver, intake, requestID, requestKey, sealKey, putPayload, item, protocol.PutActionAdded, 0)
 	if payload.Value != secret {
 		t.Fatal("approval-side value mismatch")
 	}
@@ -209,7 +210,7 @@ func TestRunPutEndToEndDeletesSourceUpdatesCacheAndHidesValue(t *testing.T) {
 	if strings.Contains(stderr(), "dummy-not-real") || strings.Contains(stderr(), secret) {
 		t.Fatalf("plaintext leaked to stderr: %q", stderr())
 	}
-	if !strings.Contains(printed, "已新增入库") || !strings.Contains(printed, "本机不落盘租约已签发") {
+	if !strings.Contains(printed, "已新增入库") {
 		t.Fatalf("missing safe success output: %q", printed)
 	}
 	select {
@@ -236,13 +237,6 @@ func TestRunPutEndToEndDeletesSourceUpdatesCacheAndHidesValue(t *testing.T) {
 	if !found {
 		t.Fatalf("new item missing from cache: %+v", items.Items)
 	}
-	scope := cli.LeaseScopeID(settings.BrokerURL, settings.PairingToken)
-	cwd, _ := os.Getwd()
-	rec, leaseFound, err := cli.NewLeaseStore(configPath).Find(scope, protocol.DeliveryEphemeral, "GOOGLE_SERVICES", protocol.FieldNote, cwd)
-	if err != nil || !leaseFound || rec.ID != strings.Repeat("cd", 16) {
-		t.Fatalf("lease missing: %+v found=%v err=%v", rec, leaseFound, err)
-	}
-
 	// skip 回执不是“已入库”：来源文件必须保留，本地缓存也不得当作新写入处理。
 	source2 := filepath.Join(configDir, "second-secret.txt")
 	secret2 := "dummy-second-not-real"
@@ -289,12 +283,47 @@ func TestRunPutEndToEndDeletesSourceUpdatesCacheAndHidesValue(t *testing.T) {
 	if raw, err := os.ReadFile(source3); err != nil || string(raw) != secret3 {
 		t.Fatalf("denied put wrongly changed or deleted source: %q err=%v", raw, err)
 	}
+	select {
+	case <-notifications:
+	default:
+		t.Fatal("denied put did not reach the broker notifier")
+	}
+
+	// 入库已成功但清理失败必须是退出码 2。硬链接源文件会被拒绝覆零，
+	// 两个路径上的原文都必须保留，避免静默破坏另一份文件。
+	source4 := filepath.Join(configDir, "hardlinked-secret.txt")
+	link4 := filepath.Join(configDir, "hardlinked-other-name.txt")
+	secret4 := "dummy-hardlinked-not-real"
+	if err := os.WriteFile(source4, []byte(secret4), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(source4, link4); err != nil {
+		t.Skipf("hardlink unavailable: %v", err)
+	}
+	args4 := []string{"HARDLINKED_ITEM", "--from-file", source4, "--for", "command cleanup failure test", "--delete-source", "--ttl", "30"}
+	done4 := make(chan error, 1)
+	go func() { done4 <- runPut(settings, configPath, args4) }()
+	requestID, requestKey, sealKey, putPayload, item = waitPutCmdPending(t, httpServer.URL, done4)
+	approvePutCmd(t, httpServer.URL, approver, intake, requestID, requestKey, sealKey, putPayload, item, protocol.PutActionAdded, 0)
+	err = <-done4
+	var exitErr exitError
+	if !errors.As(err, &exitErr) || exitErr.code != putSourceCleanupFailedExitCode {
+		t.Fatalf("cleanup failure must return exit code %d, got %v", putSourceCleanupFailedExitCode, err)
+	}
+	for _, candidate := range []string{source4, link4} {
+		if raw, err := os.ReadFile(candidate); err != nil || string(raw) != secret4 {
+			t.Fatalf("hard-linked source damaged at %s: %q err=%v", candidate, raw, err)
+		}
+	}
 }
 
 func TestRunPutValidationRejectsMissingSourceDeleteWithoutFileAndExtraArgs(t *testing.T) {
 	settings := cli.Settings{BrokerURL: "http://127.0.0.1:1", PairingToken: "token"}
 	if err := runPut(settings, filepath.Join(t.TempDir(), "config"), []string{"OPENAI_API_KEY", "--for", "test"}); err == nil {
 		t.Fatal("missing source accepted")
+	}
+	if err := runPut(settings, filepath.Join(t.TempDir(), "config"), []string{"OPENAI_API_KEY", "--stdin", "--for", "test", "--grant-lease", "2h"}); err == nil {
+		t.Fatal("removed --grant-lease flag accepted")
 	}
 	source := filepath.Join(t.TempDir(), "x")
 	if err := os.WriteFile(source, []byte("dummy"), 0o600); err != nil {
@@ -440,6 +469,16 @@ func TestReadPutEnvAndParseAliases(t *testing.T) {
 	}
 }
 
+func openPutTestSource(t *testing.T, path string) (*os.File, string) {
+	t.Helper()
+	file, _, identity, err := cli.OpenRegularFileWithIdentity(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	return file, identity
+}
+
 func TestDeletePutSourceIfUnchangedRefusesChangedFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "source.txt")
@@ -447,19 +486,23 @@ func TestDeletePutSourceIfUnchangedRefusesChangedFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("dummy-changed"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := deletePutSourceIfUnchanged(path, original); err == nil {
+	originalFile, identity := openPutTestSource(t, path)
+	if err := deletePutSourceIfUnchanged(path, originalFile, identity, original); err == nil {
 		t.Fatal("changed source accepted for deletion")
 	}
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != "dummy-changed" {
 		t.Fatalf("changed source was altered: %q err=%v", raw, err)
 	}
-	if err := os.WriteFile(path, original, 0o600); err != nil {
+
+	unchanged := filepath.Join(dir, "unchanged.txt")
+	if err := os.WriteFile(unchanged, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := deletePutSourceIfUnchanged(path, original); err != nil {
+	unchangedFile, unchangedIdentity := openPutTestSource(t, unchanged)
+	if err := deletePutSourceIfUnchanged(unchanged, unchangedFile, unchangedIdentity, original); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+	if _, err := os.Lstat(unchanged); !os.IsNotExist(err) {
 		t.Fatalf("unchanged source was not deleted: %v", err)
 	}
 	for i := range original {

@@ -154,6 +154,7 @@ func TestPutRequestValidation(t *testing.T) {
 		{"target", func(r *Request) { r.Target = "/tmp/x" }},
 		{"reserved item", func(r *Request) { r.Item = ReservedBundleItem }},
 		{"old lease mode", func(r *Request) { r.LeaseTTL = 60 }},
+		{"revocable lease", func(r *Request) { r.LeaseTTL = 30 * 24 * 3600; r.LeaseMode = LeaseModeRevocable }},
 		{"oversized payload", func(r *Request) { r.PutPayload = "v2." + strings.Repeat("A", MaxPutPayloadEnvelopeBytes) }},
 	}
 	for _, tc := range cases {
@@ -164,12 +165,6 @@ func TestPutRequestValidation(t *testing.T) {
 				t.Fatal("invalid put request accepted")
 			}
 		})
-	}
-	r := base()
-	r.LeaseTTL = 30 * 24 * 3600
-	r.LeaseMode = LeaseModeRevocable
-	if err := r.Validate(3600); err != nil {
-		t.Fatalf("put with revocable 30d lease rejected: %v", err)
 	}
 }
 
@@ -219,8 +214,6 @@ func TestPutReceiptRoundTripAndValidation(t *testing.T) {
 		Field:    FieldNote,
 		Action:   PutActionAdded,
 		VaultRev: 7,
-		LeaseID:  sampleLeaseID,
-		LeaseTTL: MaxRevocableLeaseTTLSeconds,
 	}
 	raw, err := EncodePutReceipt(receipt)
 	if err != nil {
@@ -230,7 +223,7 @@ func TestPutReceiptRoundTripAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decoded.Item != receipt.Item || decoded.LeaseID != sampleLeaseID || decoded.LeaseTTL != MaxRevocableLeaseTTLSeconds || decoded.Action != PutActionAdded {
+	if decoded.Item != receipt.Item || decoded.LeaseID != "" || decoded.LeaseTTL != 0 || decoded.Action != PutActionAdded {
 		t.Fatalf("unexpected receipt: %+v", decoded)
 	}
 
@@ -240,10 +233,9 @@ func TestPutReceiptRoundTripAndValidation(t *testing.T) {
 	}{
 		{"bad action", func(r *PutReceipt) { r.Action = "overwritten" }},
 		{"missing vault rev", func(r *PutReceipt) { r.VaultRev = 0 }},
-		{"lease id without ttl", func(r *PutReceipt) { r.LeaseTTL = 0 }},
-		{"ttl without lease id", func(r *PutReceipt) { r.LeaseID = "" }},
-		{"skipped with lease", func(r *PutReceipt) { r.Action = PutActionSkipped }},
-		{"bad lease id", func(r *PutReceipt) { r.LeaseID = "not-hex" }},
+		{"lease id", func(r *PutReceipt) { r.LeaseID = sampleLeaseID }},
+		{"lease ttl", func(r *PutReceipt) { r.LeaseTTL = 60 }},
+		{"skipped with lease", func(r *PutReceipt) { r.Action = PutActionSkipped; r.LeaseID = sampleLeaseID; r.LeaseTTL = 60 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := receipt

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/cyancity/easy-unlocker/internal/boxpayload"
 	"github.com/cyancity/easy-unlocker/internal/dotenv"
@@ -16,20 +15,18 @@ import (
 // PutInput is the safe metadata for one vault write. Value is sensitive: callers
 // pass it only in memory, never through argv, logs, stdout, or a temp file.
 type PutInput struct {
-	Item          string
-	Aliases       []string
-	Category      string
-	Field         string
-	Value         string
-	Filename      string
-	ContentType   string
-	OnConflict    string
-	Origin        string
-	Purpose       string
-	Requester     string
-	TTL           int
-	LeaseTTL      int
-	LeaseScopeDir string
+	Item        string
+	Aliases     []string
+	Category    string
+	Field       string
+	Value       string
+	Filename    string
+	ContentType string
+	OnConflict  string
+	Origin      string
+	Purpose     string
+	Requester   string
+	TTL         int
 	// ExpectIntakeFingerprint optionally pins down the first fetched intake key before use.
 	// NormalizeIntakeFingerprint canonicalizes it as "000 000".
 	ExpectIntakeFingerprint string
@@ -40,10 +37,6 @@ type PutResult struct {
 	Action            string
 	RequestID         string
 	VaultRev          int64
-	LeaseID           string
-	LeaseTTL          int
-	LeaseSaved        bool
-	LeaseWarning      string
 	IntakeFingerprint string
 }
 
@@ -202,10 +195,6 @@ func SubmitPut(ctx context.Context, settings Settings, configPath string, input 
 		Requester: input.Requester, Delivery: protocol.DeliveryEphemeral,
 		SealPublicKey: receiptKey.PublicBase64(), PutPayload: sealedPut, RequestKey: requestKey,
 	}
-	if input.LeaseTTL > 0 {
-		req.LeaseTTL = input.LeaseTTL
-		req.LeaseMode = protocol.LeaseModeRevocable
-	}
 	if err := req.Validate(3600); err != nil {
 		return PutResult{}, fmt.Errorf("put 请求不符合协议：%w", err)
 	}
@@ -243,56 +232,10 @@ func SubmitPut(ctx context.Context, settings Settings, configPath string, input 
 	if !validAction {
 		return result, fmt.Errorf("写入回执动作 %s 违反 on_conflict=%s", receipt.Action, payload.OnConflict)
 	}
-	if receipt.LeaseID != "" && (input.LeaseTTL == 0 || receipt.LeaseTTL > input.LeaseTTL) {
-		return result, errors.New("写入回执的租约超出本次请求范围")
+	if receipt.LeaseID != "" || receipt.LeaseTTL != 0 {
+		return result, errors.New("put 不允许签发租约；写入回执包含租约")
 	}
 	result.Action = receipt.Action
 	result.VaultRev = receipt.VaultRev
-	result.LeaseID = receipt.LeaseID
-	result.LeaseTTL = receipt.LeaseTTL
-
-	if input.LeaseTTL > 0 && (receipt.Action == protocol.PutActionAdded || receipt.Action == protocol.PutActionUpdated) {
-		result.LeaseSaved, result.LeaseWarning = savePutLease(settings, configPath, input, payload, response, receipt)
-	}
 	return result, nil
-}
-
-func savePutLease(settings Settings, configPath string, input PutInput, payload protocol.PutPayload, response protocol.Response, receipt protocol.PutReceipt) (bool, string) {
-	if receipt.LeaseID == "" || receipt.LeaseTTL == 0 {
-		return false, "批准端没有签发本机租约"
-	}
-	var issued protocol.LeaseIssued
-	found := false
-	for _, candidate := range response.Leases {
-		if candidate.ID == receipt.LeaseID {
-			issued = candidate
-			found = true
-			break
-		}
-	}
-	if !found {
-		return false, "Broker 响应缺少匹配租约密钥片"
-	}
-	exp, err := ValidateIssuedLease(issued, payload.Item, payload.Field, receipt.LeaseTTL, time.Now().UTC())
-	if err != nil {
-		return false, "租约校验失败"
-	}
-	secretBytes := []byte(payload.Value)
-	err = NewLeaseStore(configPath).Put(RevocableLeasePutInput{
-		Delivery:       protocol.DeliveryEphemeral,
-		BrokerScope:    LeaseScopeID(settings.BrokerURL, settings.PairingToken),
-		LeaseID:        issued.ID,
-		Item:           payload.Item,
-		RequestedField: payload.Field,
-		Field:          payload.Field,
-		ScopeDir:       input.LeaseScopeDir,
-		BrokerShare:    issued.BrokerShare,
-		ExpiresAt:      exp,
-		Secret:         secretBytes,
-	})
-	ClearBytes(secretBytes)
-	if err != nil {
-		return false, fmt.Sprintf("写入本机租约失败（%v）", err)
-	}
-	return true, ""
 }

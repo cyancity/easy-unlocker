@@ -233,8 +233,8 @@ export function validateRequest(body: unknown, maxTTL: number): string {
     if (targetF.value !== "" || pubKeyF.value !== "" || sshUserF.value !== "" || certTtlF.value !== 0 || fieldF.value !== "") {
       return "put mode does not allow target, field, sign fields or cert_ttl";
     }
-    if (leaseTtlF.value > 0 && leaseModeF.value !== LEASE_MODE_REVOCABLE) {
-      return "put mode leases must be revocable";
+    if (leaseTtlF.value !== 0 || leaseModeF.value !== "") {
+      return "put mode does not allow leases";
     }
   }
 
@@ -424,7 +424,7 @@ export function checkDecisionLeaseGrantsEligibility(p: {
 }): { ok: true } | { ok: false; status: number; reason: string } {
   if (p.decision !== "approve") return { ok: false, status: 400, reason: "lease_grants only allowed on approve" };
   if (!p.deviceOK) return { ok: false, status: 403, reason: "approver device token required for lease_grants" };
-  if ((p.mode !== "write" && p.mode !== "put") || p.delivery !== "ephemeral" || p.item === RESERVED_LIST_ITEM || p.deviceId === "") {
+  if (p.mode !== "write" || p.delivery !== "ephemeral" || p.item === RESERVED_LIST_ITEM || p.deviceId === "") {
     return { ok: false, status: 400, reason: "request not eligible for lease_grants" };
   }
   if (p.sealPublicKey === "" || !p.payload.startsWith("v2.")) {

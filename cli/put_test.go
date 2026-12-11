@@ -179,12 +179,13 @@ func approvePutTestPending(t *testing.T, rig *putTestRig, view broker.PendingVie
 		leaseID = strings.Repeat("ab", 16)
 	}
 	receipt := protocol.PutReceipt{
+		Version: protocol.PutReceiptVersion, Kind: protocol.PutReceiptKind,
 		Item: payload.Item, Field: payload.Field, Action: action, VaultRev: vaultRev, LeaseID: leaseID, LeaseTTL: leaseTTL,
 	}
 	for _, mutate := range mutateReceipt {
 		mutate(&receipt)
 	}
-	receiptRaw, err := protocol.EncodePutReceipt(receipt)
+	receiptRaw, err := json.Marshal(receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +272,7 @@ func TestSubmitPutExpectedFingerprintMismatchNeverSubmitsOrPins(t *testing.T) {
 	}
 }
 
-func TestSubmitPutEndToEndPinsSealsReceiptAndStoresLease(t *testing.T) {
+func TestSubmitPutEndToEndPinsSealsAndValidatesReceipt(t *testing.T) {
 	rig := newPutTestRig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -289,7 +290,7 @@ func TestSubmitPutEndToEndPinsSealsReceiptAndStoresLease(t *testing.T) {
 		Value:    `{"project_id":"dummy-test","api_key":"dummy-not-real"}`,
 		Filename: "google-services.json", ContentType: "application/json",
 		Purpose: "put protocol test", Requester: "put-test@host", TTL: 30,
-		LeaseTTL: 3600, LeaseScopeDir: "/project", ExpectIntakeFingerprint: correctFP,
+		ExpectIntakeFingerprint: correctFP,
 	}
 	go func() {
 		result, err := SubmitPut(ctx, rig.settings, rig.configPath, input)
@@ -297,7 +298,7 @@ func TestSubmitPutEndToEndPinsSealsReceiptAndStoresLease(t *testing.T) {
 	}()
 
 	view := waitPutTestPending(t, rig.server.URL)
-	payload := approvePutTestPending(t, rig, view, protocol.PutActionAdded, 7, 3600)
+	payload := approvePutTestPending(t, rig, view, protocol.PutActionAdded, 7, 0)
 	if payload.Value != input.Value || payload.Filename != "google-services.json" || payload.Category != "key" {
 		t.Fatal("approval-side payload mismatch")
 	}
@@ -305,17 +306,13 @@ func TestSubmitPutEndToEndPinsSealsReceiptAndStoresLease(t *testing.T) {
 	if out.err != nil {
 		t.Fatal(out.err)
 	}
-	if out.result.Action != protocol.PutActionAdded || out.result.VaultRev != 7 || !out.result.LeaseSaved {
+	if out.result.Action != protocol.PutActionAdded || out.result.VaultRev != 7 {
 		t.Fatalf("unexpected result: %+v", out.result)
 	}
 	scope := LeaseScopeID(rig.settings.BrokerURL, rig.settings.PairingToken)
 	pin, err := FindIntakePin(IntakePinPath(rig.configPath), scope)
 	if err != nil || pin.IntakePub != rig.intakePub {
 		t.Fatalf("pin mismatch: %+v err=%v", pin, err)
-	}
-	rec, found, err := NewLeaseStore(rig.configPath).Find(scope, protocol.DeliveryEphemeral, input.Item, protocol.FieldNote, "/project")
-	if err != nil || !found || rec.ID != strings.Repeat("ab", 16) {
-		t.Fatalf("lease not stored: %+v found=%v err=%v", rec, found, err)
 	}
 	pinRaw, err := os.ReadFile(IntakePinPath(rig.configPath))
 	if err != nil {
@@ -326,34 +323,7 @@ func TestSubmitPutEndToEndPinsSealsReceiptAndStoresLease(t *testing.T) {
 	}
 }
 
-func TestSubmitPutMissingLeaseGrantIsWarningNotWriteFailure(t *testing.T) {
-	rig := newPutTestRig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	type outcome struct {
-		result PutResult
-		err    error
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		result, err := SubmitPut(ctx, rig.settings, rig.configPath, PutInput{
-			Item: "OPENAI_API_KEY", Field: protocol.FieldPassword, Value: "dummy-test-value",
-			Purpose: "missing lease grant test", TTL: 30, LeaseTTL: 3600, LeaseScopeDir: "/project",
-		})
-		done <- outcome{result, err}
-	}()
-	view := waitPutTestPending(t, rig.server.URL)
-	approvePutTestPending(t, rig, view, protocol.PutActionAdded, 4, 0)
-	out := <-done
-	if out.err != nil {
-		t.Fatal(out.err)
-	}
-	if out.result.Action != protocol.PutActionAdded || out.result.LeaseSaved || out.result.LeaseWarning == "" {
-		t.Fatalf("missing lease grant must be a warning only: %+v", out.result)
-	}
-}
-
-func TestSubmitPutRejectsReceiptLeaseBeyondRequest(t *testing.T) {
+func TestSubmitPutRejectsLeaseInReceipt(t *testing.T) {
 	rig := newPutTestRig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -361,16 +331,17 @@ func TestSubmitPutRejectsReceiptLeaseBeyondRequest(t *testing.T) {
 	go func() {
 		_, err := SubmitPut(ctx, rig.settings, rig.configPath, PutInput{
 			Item: "OPENAI_API_KEY", Field: protocol.FieldPassword, Value: "dummy-test-value",
-			Purpose: "oversized receipt lease test", TTL: 30, LeaseTTL: 3600, LeaseScopeDir: "/project",
+			Purpose: "put lease receipt test", TTL: 30,
 		})
 		done <- err
 	}()
 	view := waitPutTestPending(t, rig.server.URL)
-	approvePutTestPending(t, rig, view, protocol.PutActionAdded, 4, 3600, func(r *protocol.PutReceipt) {
-		r.LeaseTTL = 7200
+	approvePutTestPending(t, rig, view, protocol.PutActionAdded, 4, 0, func(r *protocol.PutReceipt) {
+		r.LeaseID = strings.Repeat("ab", 16)
+		r.LeaseTTL = 3600
 	})
-	if err := <-done; err == nil || !strings.Contains(err.Error(), "租约超出") {
-		t.Fatalf("oversized receipt lease must fail closed, got %v", err)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "不是有效的 put receipt") {
+		t.Fatalf("lease in put receipt must fail closed, got %v", err)
 	}
 }
 

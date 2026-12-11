@@ -94,13 +94,13 @@ PUT (store a credential)
   and --content-type when needed. Values must be UTF-8 text.
 
   --delete-source   only valid with --from-file; after a confirmed added/updated
-                    receipt, re-read and compare it, then zero-overwrite, fsync and unlink.
-                    A source changed while waiting is left untouched. This is
-                    best-effort on CoW/SSD filesystems, not cryptographic erasure.
-                    It never runs for a skipped write.
-  --grant-lease 2h  also create a revocable no-disk lease for this machine, so
-                    later reads in the current directory can use the normal lease
-                    path. The value still never touches the project directory.
+                    receipt, keep the original handle open, verify file identity and
+                    unchanged bytes, refuse hard-linked sources, then zero-overwrite,
+                    fsync and unlink. A source changed while waiting is left untouched.
+                    This is best-effort on CoW/SSD filesystems, not cryptographic erasure.
+                    It never runs for a skipped write. Cleanup failure exits 2.
+  easyGet put never creates a lease. Later reads use the normal approval path,
+  where any lease requires the usual phone fingerprint approval.
 
 PUT FLAGS
   --field <auto|password|note>
@@ -200,6 +200,7 @@ EXIT CODES
   N     with --exec: the child's exit code
   1     anything else — denied, expired, broker unreachable, missing item,
         or "easyGet list" with nothing cached yet
+  2     put succeeded, but --delete-source cleanup failed and the source remains
 
 NEVER
   Do not print, log, echo or cat a released or submitted value, and do not paste it into a

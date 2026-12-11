@@ -15,7 +15,7 @@
 - [x] `docs/PROTOCOL.md` 与 `docs/PARITY.md` 已同步。
 
 ## 关键取舍
-- 本 PR 只放核心安全写入链路；`--delete-source` 安全删除与 `--grant-lease` 存入即签租约已经拆分出去做下一个 stacked PR。核心仍包含 intake pin、跨平台安全文件打开和命令层，非测试实现约 680 行，继续硬拆会把同一条安全信任链切碎，故在此明确说明体量取舍。
+- 本 PR 只放核心安全写入链路；`--delete-source` 安全删除拆分出去做下一个 stacked PR。原拟的存入即签租约在安全审查后已取消：put 永不顺带签租约。核心仍包含 intake pin、跨平台安全文件打开和命令层，非测试实现约 680 行，继续硬拆会把同一条安全信任链切碎，故在此明确说明体量取舍。
 - `intake.json` 不是保密文件（里面是公钥），但仍写 0600、拒绝软链和非私有权限，并和 pairing token/lease 文件处在同一本地信任边界；配置目录也必须保持 0700/私有 ACL。
 - 配对 grant 分发只是 TOFU 便利：当前协议中 Broker 参与 grant 生成，因此它不是抗主动恶意 Broker 的独立信任根；指纹人工核对才是高保证路径。CLI 对同 scope 换 key 一律失败，不做自动迁移。
 - pin 按 `(broker, device_token)` 隔离；重新配对得到新 device token 等同一次新的信任建立，必须重新核对指纹。
