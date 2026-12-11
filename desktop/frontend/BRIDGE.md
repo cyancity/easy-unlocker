@@ -11,6 +11,8 @@
 `Items`、`CopyItem`、`RequestValue`、`Pending`、`Approve`、`Deny`、`Devices`、`RevokeDevice`、`RenameDevice`、
 `ConsumeStartupNotice`。事件：`vault:locked`、`pending:new`。
 
+窗口：`CloseWindow`（无入参、无返回）。Windows 自绘标题栏的关闭键调它，和系统关闭一样只把窗口收进托盘，真退出走托盘「退出」；`chrome.js` 直接调，没有时退回 Wails 运行时的 `WindowHide`。
+
 ## 待合并的方法（前端已做特征检测）
 
 | CAPS 键 | Go 方法 | 入参 | 返回 | 没有时前端怎么办 |
