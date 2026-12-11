@@ -208,6 +208,69 @@ func approvePutTestPending(t *testing.T, rig *putTestRig, view broker.PendingVie
 	return payload
 }
 
+func TestNormalizeIntakeFingerprint(t *testing.T) {
+	for _, raw := range []string{"077405", "077 405", " 077 405 "} {
+		got, err := NormalizeIntakeFingerprint(raw)
+		if err != nil || got != "077 405" {
+			t.Fatalf("NormalizeIntakeFingerprint(%q)=%q,%v", raw, got, err)
+		}
+	}
+	for _, raw := range []string{"", "12345", "1234567", "abcdef", "123 45\n6"} {
+		if got, err := NormalizeIntakeFingerprint(raw); err == nil {
+			t.Fatalf("NormalizeIntakeFingerprint(%q) accepted %q", raw, got)
+		}
+	}
+}
+
+func TestSubmitPutExpectedFingerprintMismatchNeverSubmitsOrPins(t *testing.T) {
+	rig := newPutTestRig(t)
+	other, err := boxpayload.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Clear()
+	wrongFP, err := protocol.IntakePublicKeyFingerprint(other.PublicBase64())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err = SubmitPut(ctx, rig.settings, rig.configPath, PutInput{
+		Item: "OPENAI_API_KEY", Field: protocol.FieldPassword, Value: "dummy-test-value",
+		Purpose: "fingerprint mismatch test", TTL: 30, ExpectIntakeFingerprint: wrongFP,
+	})
+	if err == nil || !strings.Contains(err.Error(), "与期望的") {
+		t.Fatalf("wrong expected intake fingerprint must fail before submit, got %v", err)
+	}
+	scope := LeaseScopeID(rig.settings.BrokerURL, rig.settings.PairingToken)
+	if _, findErr := FindIntakePin(IntakePinPath(rig.configPath), scope); !errors.Is(findErr, os.ErrNotExist) {
+		t.Fatalf("mismatched first-use key was pinned: %v", findErr)
+	}
+	req, err := http.NewRequest(http.MethodGet, rig.server.URL+"/v1/admin/pending", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Admin-Token", "Bearer admin-test-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin pending status=%d body=%s", resp.StatusCode, raw)
+	}
+	var views []broker.PendingView
+	if err := json.Unmarshal(raw, &views); err != nil {
+		t.Fatal(err)
+	}
+	for _, view := range views {
+		if view.Mode == protocol.ModePut {
+			t.Fatalf("ciphertext request reached broker despite fingerprint mismatch: %+v", view)
+		}
+	}
+}
+
 func TestSubmitPutEndToEndPinsSealsReceiptAndStoresLease(t *testing.T) {
 	rig := newPutTestRig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -217,12 +280,16 @@ func TestSubmitPutEndToEndPinsSealsReceiptAndStoresLease(t *testing.T) {
 		err    error
 	}
 	done := make(chan outcome, 1)
+	correctFP, err := protocol.IntakePublicKeyFingerprint(rig.intakePub)
+	if err != nil {
+		t.Fatal(err)
+	}
 	input := PutInput{
 		Item: "GOOGLE_SERVICES", Field: protocol.FieldNote,
 		Value:    `{"project_id":"dummy-test","api_key":"dummy-not-real"}`,
 		Filename: "google-services.json", ContentType: "application/json",
 		Purpose: "put protocol test", Requester: "put-test@host", TTL: 30,
-		LeaseTTL: 3600, LeaseScopeDir: "/project",
+		LeaseTTL: 3600, LeaseScopeDir: "/project", ExpectIntakeFingerprint: correctFP,
 	}
 	go func() {
 		result, err := SubmitPut(ctx, rig.settings, rig.configPath, input)
@@ -405,7 +472,11 @@ func TestSubmitPutRejectsOversizedEscapedEnvelopeBeforeSubmit(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(protocol.IntakeKeyResponse{IntakePub: intake.PublicBase64(), UpdatedAt: time.Now().UTC().Format(time.RFC3339)})
 	}))
 	defer server.Close()
-	_, err = SubmitPut(context.Background(), Settings{BrokerURL: server.URL, PairingToken: "token", NoProxy: true}, filepath.Join(t.TempDir(), "config"), PutInput{
+	configDir := t.TempDir()
+	if err := os.Chmod(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = SubmitPut(context.Background(), Settings{BrokerURL: server.URL, PairingToken: "token", NoProxy: true}, filepath.Join(configDir, "config"), PutInput{
 		Item: "OPENAI_API_KEY", Field: protocol.FieldPassword, Value: strings.Repeat("\\", protocol.MaxPutPlaintextBytes),
 		Purpose: "size test", TTL: 30,
 	})

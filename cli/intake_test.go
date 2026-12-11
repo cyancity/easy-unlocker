@@ -15,7 +15,11 @@ const testIntakePub = "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
 const testIntakePubOther = "ZCD1sVfFRP8OOW1uQc1Gm1Bw2nqB0v3i8cDg8aVIeQs"
 
 func TestIntakePinSaveLoadAndMismatchFailsClosed(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "intake.json")
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "intake.json")
 	if err := SaveIntakePin(path, "scope-a", testIntakePub); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +46,11 @@ func TestIntakePinSaveLoadAndMismatchFailsClosed(t *testing.T) {
 }
 
 func TestPinIntakeKeyFromGrantUsesBrokerTokenScope(t *testing.T) {
-	configPath := filepath.Join(t.TempDir(), "config")
+	configDir := t.TempDir()
+	if err := os.Chmod(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(configDir, "config")
 	if err := PinIntakeKeyFromGrant(configPath, "https://broker.example.com/", "device-token-1", testIntakePub); err != nil {
 		t.Fatal(err)
 	}

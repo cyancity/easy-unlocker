@@ -351,7 +351,11 @@ func TestRunPairPinsIntakeKeyFromClaimGrant(t *testing.T) {
 		t.Fatalf("intake put status=%d body=%s", code, raw)
 	}
 	pairCode := newPairCode(t, httpServer.URL, approver)
-	configPath := filepath.Join(t.TempDir(), "config")
+	configDir := t.TempDir()
+	if err := os.Chmod(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(configDir, "config")
 	settings := cli.Settings{BrokerURL: httpServer.URL, Requester: "pair-pin-test"}
 	stdout := captureStdout(t)
 	if err := runPair(settings, configPath, []string{"--code", pairCode}); err != nil {
