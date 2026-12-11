@@ -109,7 +109,9 @@ func executeRunWithAgent(
 			Delivery:  protocol.DeliveryEphemeral,
 			Items:     missing,
 			LeaseTTL:  leaseTTL,
-			LeaseMode: protocol.LeaseModeRevocable,
+		}
+		if leaseTTL > 0 {
+			req.LeaseMode = protocol.LeaseModeRevocable
 		}
 		raw, resp, err := releaseWithResponse(settings, req)
 		if err != nil {

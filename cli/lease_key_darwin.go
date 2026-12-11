@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,10 +22,11 @@ const (
 	darwinLeaseKeyFile  = "lease-key.bin"
 )
 
-// loadOrCreateLocalMasterKey protects local_master_key in macOS Keychain via
-// `/usr/bin/security -i` using stdin pipes so key material never enters argv/ps.
-// Setting EASYGET_LEASE_KEY_STORAGE=file opts into a 0600 private file for
-// headless SSH sessions where the login keychain is locked.
+// loadOrCreateLocalMasterKey protects local_master_key in macOS Keychain.
+// Reads run `security find-generic-password` directly (no secret in argv, real exit code);
+// writes pipe `add-generic-password` to `/usr/bin/security -i` via stdin (zero argv leak),
+// fail on any stderr output, and verify by reading back.
+// Setting EASYGET_LEASE_KEY_STORAGE=file opts into a 0600 private file for headless SSH.
 func loadOrCreateLocalMasterKey(dir string, create bool) ([]byte, error) {
 	if err := checkPrivateLeaseDir(dir, create); err != nil {
 		return nil, err
@@ -65,32 +67,20 @@ func darwinKeyAccount(dir string) string {
 }
 
 func readDarwinKeychainKey(account string) ([]byte, bool, error) {
-	script := fmt.Sprintf("find-generic-password -s %s -a %s -w\n", darwinKeyService, account)
-	cmd := exec.Command("/usr/bin/security", "-i")
-	cmd.Stdin = strings.NewReader(script)
+	// Read carries no secret in argv and returns the real security(1) exit code (44 = not found).
+	cmd := exec.Command("/usr/bin/security", "find-generic-password", "-s", darwinKeyService, "-a", account, "-w")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	outBytes := bytes.TrimSpace(stdout.Bytes())
 	defer ClearBytes(stdout.Bytes())
-	if err != nil {
-		errText := stderr.String()
-		if strings.Contains(errText, "could not be found") || strings.Contains(errText, "SecKeychainSearchCopyNext") {
-			return nil, false, nil
-		}
-		return nil, false, errors.New("keychain lookup failed")
+
+	exitCode := 0
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		exitCode = exitErr.ExitCode()
 	}
-	if len(outBytes) == 0 {
-		return nil, false, nil
-	}
-	raw := make([]byte, hex.DecodedLen(len(outBytes)))
-	n, decErr := hex.Decode(raw, outBytes)
-	if decErr != nil || n != leaseMasterKeyBytes {
-		ClearBytes(raw)
-		return nil, false, errors.New("corrupted keychain lease key")
-	}
-	return raw[:n], true, nil
+	return classifyDarwinReadResult(exitCode, err, stdout.Bytes(), stderr.Bytes())
 }
 
 func writeDarwinKeychainKey(account string, key []byte) error {
@@ -112,8 +102,18 @@ func writeDarwinKeychainKey(account string, key []byte) error {
 	cmd.Stdin = bytes.NewReader(script.Bytes())
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return errors.New("keychain store failed")
+	if err := checkDarwinWriteResult(cmd.Run(), stderr.Bytes()); err != nil {
+		return err
+	}
+	// Read back to verify Keychain persisted the exact key material.
+	verified, found, verr := readDarwinKeychainKey(account)
+	if verr != nil || !found {
+		ClearBytes(verified)
+		return errors.New("keychain store read-back verification failed")
+	}
+	defer ClearBytes(verified)
+	if subtle.ConstantTimeCompare(verified, key) != 1 {
+		return errors.New("keychain store read-back mismatch")
 	}
 	return nil
 }

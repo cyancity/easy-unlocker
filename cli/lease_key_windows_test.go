@@ -73,4 +73,34 @@ func TestWindowsLeaseStoreRejectsReparsePointDir(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "reparse point") {
 		t.Fatalf("Put on junction = %v, want reparse point rejection", err)
 	}
+	if _, _, err := store.Find(LeaseScopeID("https://broker.example.com", "tok"), protocol.DeliveryEphemeral, "x", "", ""); err == nil || !strings.Contains(err.Error(), "reparse point") {
+		t.Fatalf("Find on junction dir = %v, want reparse point rejection", err)
+	}
+}
+
+func TestWindowsLeaseStoreWideDirWithoutFileAllowsFallbackAndRejectsExistingFile(t *testing.T) {
+	scope := LeaseScopeID("https://broker.example.com", "win-wide-tok")
+
+	// 1) Broad inherited Everyone ACL dir with NO leases.enc must not block Find/List.
+	parent := t.TempDir()
+	setWindowsTestDACL(t, parent, "D:P(A;OICI;FA;;;"+windowsTestSID(t).String()+")(A;OICI;FR;;;WD)")
+	wideDir := filepath.Join(parent, "wide")
+	if err := os.Mkdir(wideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wideStore := NewLeaseStore(filepath.Join(wideDir, "config"))
+	if _, found, err := wideStore.Find(scope, protocol.DeliveryEphemeral, "api", "", ""); err != nil || found {
+		t.Fatalf("Find on wide ACL dir without leases.enc = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	if list, err := wideStore.List(scope); err != nil || len(list) != 0 {
+		t.Fatalf("List on wide ACL dir without leases.enc = (%d, %v), want (0, nil)", len(list), err)
+	}
+
+	// 2) Once leases.enc actually exists inside a broad ACL dir, Find MUST fail closed.
+	if err := os.WriteFile(wideStore.Path, []byte(`{"v":3,"records":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := wideStore.Find(scope, protocol.DeliveryEphemeral, "api", "", ""); err == nil {
+		t.Fatal("Find accepted existing leases.enc inside broad ACL directory")
+	}
 }

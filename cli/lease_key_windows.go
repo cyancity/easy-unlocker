@@ -5,6 +5,7 @@ package cli
 import (
 	"crypto/rand"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -31,34 +32,131 @@ func checkPrivateLeaseDir(dir string, create bool) error {
 	return err
 }
 
-func readPrivateNoFollow(path string) ([]byte, error) {
-	if err := checkPrivateAgentDir(filepath.Dir(path)); err != nil {
-		return nil, err
-	}
-	reparse, err := isWindowsReparsePoint(path)
+func checkLeaseDirNotReparse(dir string) error {
+	reparse, err := isWindowsReparsePoint(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return os.ErrNotExist
+		}
+		return err
+	}
+	if reparse {
+		return errors.New("agent directory must not be a reparse point")
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("agent directory path is not a directory")
+	}
+	return nil
+}
+
+func checkWindowsHandlePrivate(h windows.Handle) error {
+	sd, err := windows.GetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		return err
+	}
+	current, err := currentUserSID()
+	if err != nil {
+		return err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return errors.New("private lease file has no verifiable owner")
+	}
+	if !owner.Equals(current) && !owner.IsWellKnown(windows.WinLocalSystemSid) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		return errors.New("private lease file owner is not private")
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	if acl == nil {
+		return errors.New("private lease file has no private ACL")
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			return err
+		}
+		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE || ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
+			continue
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return errors.New("private lease file has an unsupported ACL entry")
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if ace.Mask != 0 && !sid.Equals(current) && !sid.IsWellKnown(windows.WinLocalSystemSid) && !sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			return errors.New("private lease file is not private")
+		}
+	}
+	return nil
+}
+
+func readPrivateNoFollow(path string) ([]byte, error) {
+	dir := filepath.Dir(path)
+	// Always reject a reparse-point parent directory even when target file does not exist.
+	if err := checkLeaseDirNotReparse(dir); err != nil {
+		return nil, err
+	}
+	pathPtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	// Single-handle open with FILE_FLAG_OPEN_REPARSE_POINT eliminates TOCTOU between stat and read.
+	h, err := windows.CreateFile(
+		pathPtr,
+		windows.GENERIC_READ|windows.READ_CONTROL,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || errors.Is(err, os.ErrNotExist) {
 			return nil, os.ErrNotExist
 		}
 		return nil, err
 	}
-	if reparse {
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+
+	var fileInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fileInfo); err != nil {
+		return nil, err
+	}
+	if fileInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return nil, errors.New("private lease file must not be a reparse point")
 	}
-	info, err := os.Lstat(path)
+	if fileInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return nil, errors.New("private lease file must be a regular file")
+	}
+	fileType, err := windows.GetFileType(h)
+	if err != nil || fileType != windows.FILE_TYPE_DISK {
+		return nil, errors.New("private lease file must be a regular disk file")
+	}
+	// Target file actually exists: strictly enforce private parent directory ACL and file handle ACL.
+	if err := checkPrivateLeaseDir(dir, false); err != nil {
+		return nil, err
+	}
+	if err := checkWindowsHandlePrivate(h); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxLeaseStoreFileBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("private lease file must be a regular file")
-	}
-	if info.Size() > maxLeaseStoreFileBytes {
+	if len(data) > maxLeaseStoreFileBytes {
 		return nil, errors.New("private lease file exceeds size limit")
 	}
-	if err := checkConfigPrivate(path, info); err != nil {
-		return nil, err
-	}
-	return os.ReadFile(path)
+	return data, nil
 }
 
 func writePrivateAtomic(path string, data []byte) error {

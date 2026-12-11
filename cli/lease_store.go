@@ -343,12 +343,12 @@ func (s LeaseStore) Delete(ids ...string) (int, error) {
 	if strings.TrimSpace(s.Path) == "" || len(ids) == 0 {
 		return 0, nil
 	}
-	dir := filepath.Dir(s.Path)
-	if err := checkPrivateLeaseDir(dir, false); errors.Is(err, os.ErrNotExist) {
+	if _, err := readPrivateNoFollow(s.Path); errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	} else if err != nil {
 		return 0, err
 	}
+	dir := filepath.Dir(s.Path)
 	unlock, err := lockLeaseStore(dir)
 	if err != nil {
 		return 0, err
@@ -390,12 +390,12 @@ func (s LeaseStore) DeleteAll(brokerScope string) ([]string, error) {
 	if strings.TrimSpace(s.Path) == "" {
 		return nil, nil
 	}
-	dir := filepath.Dir(s.Path)
-	if err := checkPrivateLeaseDir(dir, false); errors.Is(err, os.ErrNotExist) {
+	if _, err := readPrivateNoFollow(s.Path); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	} else if err != nil {
 		return nil, err
 	}
+	dir := filepath.Dir(s.Path)
 	unlock, err := lockLeaseStore(dir)
 	if err != nil {
 		return nil, err

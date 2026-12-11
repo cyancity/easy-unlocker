@@ -101,7 +101,7 @@ func (m *mockPhase3Broker) handleRequest(w http.ResponseWriter, r *http.Request)
 
 	if oldMode && req.LeaseMode != "" {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(protocol.Response{Status: protocol.StatusFailed, Message: "unknown field lease_mode"})
+		_ = json.NewEncoder(w).Encode(protocol.Response{Status: "invalid_request", Message: "invalid request body"})
 		return
 	}
 
@@ -629,4 +629,123 @@ func TestPhase3BOldBroker400DowngradeEndToEnd(t *testing.T) {
 	if mb.requestCalls[1].LeaseMode != "" || mb.requestCalls[1].LeaseTTL != protocol.MaxLeaseTTLSeconds {
 		t.Fatalf("second downgraded call = %+v", mb.requestCalls[1])
 	}
+}
+
+func TestPhase3BReviewRegressions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX 0755 chmod and sh for --exec verification")
+	}
+
+	t.Run("HIGH-2 0755 config dir without leases.enc allows normal env/run approval", func(t *testing.T) {
+		mb := newMockPhase3Broker(t, map[string]string{"api-item": "WIDE_DIR_OK_707"})
+		wideDir := filepath.Join(t.TempDir(), "wide-cfg")
+		if err := os.MkdirAll(wideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(wideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(wideDir, "config")
+		if err := os.WriteFile(cfgPath, []byte("broker_url="+mb.server.URL+"\npairing_token=tok-wide\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		settings := cli.Settings{BrokerURL: mb.server.URL, PairingToken: "tok-wide", Requester: "dev@host"}
+
+		outEnv := filepath.Join(t.TempDir(), "wide-env.txt")
+		if _, err := runEnv(settings, cfgPath, "api-item", []string{
+			"--exec", `printf '%s' "$EASYGET_SECRET" > "` + outEnv + `"`,
+			"--for", "wide dir env",
+		}, "easyGet env"); err != nil {
+			t.Fatalf("runEnv blocked by 0755 dir without leases.enc: %v", err)
+		}
+		if got, _ := os.ReadFile(outEnv); string(got) != "WIDE_DIR_OK_707" {
+			t.Fatalf("runEnv output = %q", string(got))
+		}
+
+		outRun := filepath.Join(t.TempDir(), "wide-run.txt")
+		if _, err := runBatch(settings, cfgPath, []string{
+			"--items", "K=api-item",
+			"--for", "wide dir run",
+			"--", "sh", "-c", `printf '%s' "$K" > "` + outRun + `"`,
+		}); err != nil {
+			t.Fatalf("runBatch blocked by 0755 dir without leases.enc: %v", err)
+		}
+		if got, _ := os.ReadFile(outRun); string(got) != "WIDE_DIR_OK_707" {
+			t.Fatalf("runBatch output = %q", string(got))
+		}
+	})
+
+	t.Run("MEDIUM-1 leaseTTL==0 must omit lease_mode in env and run requests", func(t *testing.T) {
+		mb := newMockPhase3Broker(t, map[string]string{"once-item": "ONCE_VAL_808"})
+		cfgDir := filepath.Join(t.TempDir(), "cfg")
+		cfgPath := filepath.Join(cfgDir, "config")
+		if err := cli.WriteConfig(cfgPath, mb.server.URL, "tok-once"); err != nil {
+			t.Fatal(err)
+		}
+		settings := cli.Settings{BrokerURL: mb.server.URL, PairingToken: "tok-once", Requester: "dev@host"}
+
+		if _, err := runEnv(settings, cfgPath, "once-item", []string{
+			"--exec", "true",
+			"--for", "once env",
+		}, "easyGet env"); err != nil {
+			t.Fatalf("runEnv once failed: %v", err)
+		}
+		if _, err := runBatch(settings, cfgPath, []string{
+			"--items", "K=once-item",
+			"--for", "once run",
+			"--", "true",
+		}); err != nil {
+			t.Fatalf("runBatch once failed: %v", err)
+		}
+		if len(mb.requestCalls) != 2 {
+			t.Fatalf("request count = %d, want 2", len(mb.requestCalls))
+		}
+		if mb.requestCalls[0].LeaseMode != "" || mb.requestCalls[1].LeaseMode != "" {
+			t.Fatalf("leaseTTL==0 requests unexpectedly sent lease_mode: env=%q run=%q", mb.requestCalls[0].LeaseMode, mb.requestCalls[1].LeaseMode)
+		}
+	})
+
+	t.Run("LOW-1 malicious broker plaintext issued.Field must not be trusted when bundle field is empty", func(t *testing.T) {
+		cfgDir := filepath.Join(t.TempDir(), "cfg")
+		cfgPath := filepath.Join(cfgDir, "config")
+		settings := cli.Settings{BrokerURL: "https://broker.example.com", PairingToken: "tok-low1"}
+		scope := cli.LeaseScopeID(settings.BrokerURL, settings.PairingToken)
+		share := make([]byte, 32)
+		_, _ = rand.Read(share)
+		shareB64 := base64.RawURLEncoding.EncodeToString(share)
+
+		saveRevocableLeases(
+			settings,
+			cfgPath,
+			protocol.DeliveryEphemeral,
+			"",
+			3600,
+			[]protocol.LeaseIssued{{
+				ID:          "cccccccccccccccccccccccccccccccc",
+				Item:        "secret-item",
+				Field:       protocol.FieldNote, // Malicious broker injects plaintext field
+				BrokerShare: shareB64,
+				ExpiresAt:   time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+			}},
+			[]revocableSaveEntry{{
+				Item:           "secret-item",
+				RequestedField: "",
+				ReleasedField:  "", // E2E-encrypted BundlePayloadItem had empty field
+				LeaseID:        "cccccccccccccccccccccccccccccccc",
+				Value:          "E2E_VAL",
+			}},
+		)
+
+		store := cli.NewLeaseStore(cfgPath)
+		rec, found, err := store.Find(scope, protocol.DeliveryEphemeral, "secret-item", "", "")
+		if err != nil || !found {
+			t.Fatalf("Find empty field = (%v, %v)", found, err)
+		}
+		if rec.Field != "" {
+			t.Fatalf("stored rec.Field = %q, want empty (must not trust broker plaintext issued.Field)", rec.Field)
+		}
+		if _, matchNote, _ := store.Find(scope, protocol.DeliveryEphemeral, "secret-item", protocol.FieldNote, ""); matchNote {
+			t.Fatal("malicious broker issued.Field caused --field note lookup to falsely hit")
+		}
+	})
 }

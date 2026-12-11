@@ -101,7 +101,7 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 			Field:     wanted,
 			LeaseTTL:  leaseTTL,
 		}
-		if delivery == protocol.DeliveryEphemeral {
+		if delivery == protocol.DeliveryEphemeral && leaseTTL > 0 {
 			request.LeaseMode = protocol.LeaseModeRevocable
 		}
 		raw, resp, err := releaseWithResponse(settings, request)

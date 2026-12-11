@@ -395,3 +395,85 @@ func TestParseLeaseDurationModesAndConfig30d(t *testing.T) {
 		t.Fatal("leaseStoreFile schema must never contain broker_share")
 	}
 }
+
+func TestLeaseStoreWideDirWithoutFileAllowsFallbackButRejectsSymlinkOrExistingFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX 0755/symlink semantics tested on Unix; Windows covered in lease_key_windows_test.go")
+	}
+	scope := LeaseScopeID("https://broker.example.com", "dev-tok")
+
+	// 1) 0755 config directory with NO leases.enc must return not-found without error.
+	wideDir := filepath.Join(t.TempDir(), "wide-cfg")
+	if err := os.MkdirAll(wideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wideStore := NewLeaseStore(filepath.Join(wideDir, "config"))
+	if _, found, err := wideStore.Find(scope, protocol.DeliveryEphemeral, "openai", "", ""); err != nil || found {
+		t.Fatalf("Find on 0755 dir without leases.enc = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	if list, err := wideStore.List(scope); err != nil || len(list) != 0 {
+		t.Fatalf("List on 0755 dir without leases.enc = (%d, %v), want (0, nil)", len(list), err)
+	}
+
+	// 2) Symlink config directory must STILL be hard-rejected even without leases.enc.
+	realDir := filepath.Join(t.TempDir(), "real-cfg")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(t.TempDir(), "sym-cfg")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	symStore := NewLeaseStore(filepath.Join(symDir, "config"))
+	if _, _, err := symStore.Find(scope, protocol.DeliveryEphemeral, "openai", "", ""); err == nil {
+		t.Fatal("Find accepted symlink config directory")
+	}
+
+	// 3) 0755 directory WITH an existing leases.enc must STILL be hard-rejected.
+	privDir := testLeaseDir(t)
+	privStore := NewLeaseStore(filepath.Join(privDir, "config"))
+	if err := privStore.Put(RevocableLeasePutInput{
+		Delivery:    protocol.DeliveryEphemeral,
+		BrokerScope: scope,
+		LeaseID:     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Item:        "openai",
+		BrokerShare: randomTestShare(t),
+		ExpiresAt:   time.Now().UTC().Add(time.Hour),
+		Secret:      []byte("secret"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(privDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(privDir, 0o700) }()
+	if _, _, err := privStore.Find(scope, protocol.DeliveryEphemeral, "openai", "", ""); err == nil {
+		t.Fatal("Find accepted existing leases.enc inside 0755 directory")
+	}
+
+	// 4) Symlink at leases.lock must be rejected via O_NOFOLLOW during Put/lockLeaseStore.
+	lockDir := testLeaseDir(t)
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "lock-target")
+	_ = os.WriteFile(target, nil, 0o600)
+	if err := os.Symlink(target, filepath.Join(lockDir, "leases.lock")); err != nil {
+		t.Fatal(err)
+	}
+	lockStore := NewLeaseStore(filepath.Join(lockDir, "config"))
+	if err := lockStore.Put(RevocableLeasePutInput{
+		Delivery:    protocol.DeliveryEphemeral,
+		BrokerScope: scope,
+		LeaseID:     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		Item:        "openai",
+		BrokerShare: randomTestShare(t),
+		ExpiresAt:   time.Now().UTC().Add(time.Hour),
+		Secret:      []byte("secret"),
+	}); err == nil {
+		t.Fatal("Put followed symlink leases.lock")
+	}
+}

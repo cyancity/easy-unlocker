@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -255,17 +256,22 @@ func (c Client) Request(ctx context.Context, request protocol.Request) (protocol
 	downgraded := false
 	for {
 		result, statusCode, err := c.doRequest(ctx, request)
-		// 遇老 Broker 拒收未知字段 lease_mode（HTTP 400）时自动去 lease_mode 并将 lease_ttl 钳制至 8h 重试一次。
-		if statusCode == http.StatusBadRequest && request.LeaseMode != "" && !downgraded {
+		// 仅当老 Broker 返回 400 且明确拒收未知字段/请求体时，去 lease_mode 并将 lease_ttl 钳制至 8h 重试一次。
+		if statusCode == http.StatusBadRequest && err == nil && request.LeaseMode != "" && !downgraded && isOldBrokerLeaseMode400(result) {
 			downgraded = true
 			request.LeaseMode = ""
 			if request.LeaseTTL > protocol.MaxLeaseTTLSeconds {
 				request.LeaseTTL = protocol.MaxLeaseTTLSeconds
 			}
+			fmt.Fprintln(os.Stderr, "easyGet: Broker 不支持可吊销租约参数，已自动降级为旧协议（租约上限 8h）")
 			continue
 		}
 		if err == nil {
 			return result, nil
+		}
+		// 非 2xx/5xx 的客户端错误（如代理非 JSON 400）不属于传输断线，直接返回不盲目重试。
+		if statusCode >= http.StatusBadRequest && statusCode < http.StatusInternalServerError {
+			return protocol.Response{}, err
 		}
 		// 只有传输层错误才重连：服务端明确返回的失败响应（如批准被拒）原样返回。
 		// ctx 到期（TTL 用完/用户取消）就不再续了。
@@ -275,6 +281,14 @@ func (c Client) Request(ctx context.Context, request protocol.Request) (protocol
 		case <-time.After(requestRetryDelay):
 		}
 	}
+}
+
+func isOldBrokerLeaseMode400(result protocol.Response) bool {
+	if result.Status != "invalid_request" {
+		return false
+	}
+	msg := strings.ToLower(result.Message)
+	return strings.Contains(msg, "invalid request body") || strings.Contains(msg, "lease_mode")
 }
 
 func (c Client) doRequest(ctx context.Context, request protocol.Request) (protocol.Response, int, error) {

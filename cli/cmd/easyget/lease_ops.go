@@ -131,10 +131,8 @@ func saveRevocableLeases(
 			fmt.Fprintf(os.Stderr, "easyGet: 条目 %s 的租约校验失败（%v），跳过保存本机租约\n", entry.Item, err)
 			continue
 		}
+		// 仅采信经 v2 端到端加密解密得到的 BundlePayloadItem.Field，绝不回退采信 Broker 明文 issued.Field。
 		relField := entry.ReleasedField
-		if relField == "" {
-			relField = issued.Field
-		}
 		secretBytes := []byte(entry.Value)
 		putErr := store.Put(cli.RevocableLeasePutInput{
 			Delivery:       delivery,

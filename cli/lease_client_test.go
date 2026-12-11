@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,7 +34,7 @@ func TestClientRequestDowngradesOnOldBroker400(t *testing.T) {
 		if n == 1 {
 			// Simulate old broker rejecting unknown field lease_mode with HTTP 400.
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(protocol.Response{Status: protocol.StatusFailed, Message: "unknown field lease_mode"})
+			_ = json.NewEncoder(w).Encode(protocol.Response{Status: "invalid_request", Message: "invalid request body"})
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -181,4 +183,107 @@ func TestLeaseClientUnlockSelfRevokeAndDiskWriteAudit(t *testing.T) {
 	if gotAudit.RequestID != "req-dw-1" || gotAudit.Path != "/tmp/app/.env" || gotAudit.EnvKey != "OPENAI_API_KEY" || gotAudit.WrittenAt != writtenAt {
 		t.Fatalf("server received audit = %+v", gotAudit)
 	}
+}
+
+func TestClientRequestStrict400DowngradeAndNoFalseDowngrade(t *testing.T) {
+	t.Run("non-lease_mode 400 ttl error must not retry or clamp lease_ttl", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(protocol.Response{Status: "invalid_request", Message: "ttl is too large"})
+		}))
+		defer srv.Close()
+
+		client := Client{BrokerURL: srv.URL, PairingToken: "dev-tok"}
+		resp, err := client.Request(context.Background(), protocol.Request{
+			Item:      "openai",
+			Mode:      protocol.ModeWrite,
+			Purpose:   "ttl error",
+			TTL:       99999,
+			Delivery:  protocol.DeliveryEphemeral,
+			LeaseTTL:  protocol.MaxRevocableLeaseTTLSeconds,
+			LeaseMode: protocol.LeaseModeRevocable,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1 (must not downgrade on ttl error)", attempts.Load())
+		}
+		if resp.Status != "invalid_request" || resp.Message != "ttl is too large" {
+			t.Fatalf("unexpected resp: %+v", resp)
+		}
+	})
+
+	t.Run("non-JSON proxy 400 must not retry or clamp lease_ttl", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("<html>400 Bad Request</html>"))
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		client := Client{BrokerURL: srv.URL, PairingToken: "dev-tok"}
+		_, err := client.Request(ctx, protocol.Request{
+			Item:      "openai",
+			Mode:      protocol.ModeWrite,
+			Purpose:   "proxy 400",
+			TTL:       30,
+			Delivery:  protocol.DeliveryEphemeral,
+			LeaseTTL:  protocol.MaxRevocableLeaseTTLSeconds,
+			LeaseMode: protocol.LeaseModeRevocable,
+		})
+		if err == nil {
+			t.Fatal("expected error for non-JSON 400")
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1 (must not retry/downgrade non-JSON 400)", attempts.Load())
+		}
+	})
+
+	t.Run("old broker invalid_request body downgrades once and prints stderr notice", func(t *testing.T) {
+		origStderr := os.Stderr
+		f, err := os.CreateTemp(t.TempDir(), "stderr-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = f
+		t.Cleanup(func() {
+			os.Stderr = origStderr
+			_ = f.Close()
+		})
+
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(protocol.Response{Status: "invalid_request", Message: "invalid request body"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.Response{Status: protocol.StatusApproved, RequestID: "ok-1", Payload: "v2.ok"})
+		}))
+		defer srv.Close()
+
+		client := Client{BrokerURL: srv.URL, PairingToken: "dev-tok"}
+		resp, err := client.Request(context.Background(), protocol.Request{
+			Item:      "openai",
+			Mode:      protocol.ModeWrite,
+			Purpose:   "old broker notice",
+			TTL:       30,
+			Delivery:  protocol.DeliveryEphemeral,
+			LeaseTTL:  protocol.MaxRevocableLeaseTTLSeconds,
+			LeaseMode: protocol.LeaseModeRevocable,
+		})
+		if err != nil || resp.Status != protocol.StatusApproved {
+			t.Fatalf("downgraded Request = (%+v, %v)", resp, err)
+		}
+		stderrRaw, _ := os.ReadFile(f.Name())
+		if !strings.Contains(string(stderrRaw), "降级") {
+			t.Fatalf("expected downgrade notice on stderr, got: %q", string(stderrRaw))
+		}
+	})
 }
