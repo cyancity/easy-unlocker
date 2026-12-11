@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cyancity/easy-unlocker/cli"
@@ -38,7 +41,11 @@ func runMCP(settings cli.Settings, configPath string, args []string) error {
 		requester:  flags.requester,
 		ttl:        flags.ttl,
 	}
-	return cli.ServeMCP(context.Background(), os.Stdin, os.Stdout, handler, "easyGet", version)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	stopStdin := context.AfterFunc(sigCtx, func() { _ = os.Stdin.Close() })
+	defer stopStdin()
+	return cli.ServeMCP(sigCtx, os.Stdin, os.Stdout, handler, "easyGet", version)
 }
 
 func (h *easygetMCPHandler) Tools() []cli.MCPTool {
@@ -66,9 +73,9 @@ func (h *easygetMCPHandler) Tools() []cli.MCPTool {
 func (h *easygetMCPHandler) CallTool(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
 	switch name {
 	case "credentials_list":
-		return h.callCredentialsList(arguments)
+		return h.callCredentialsList(ctx, arguments)
 	default:
-		return nil, fmt.Errorf("unknown tool %q", name)
+		return nil, errors.New("unknown tool")
 	}
 }
 
@@ -97,7 +104,7 @@ type mcpListResult struct {
 	ActiveLeases    []mcpLease    `json:"active_leases"`
 }
 
-func (h *easygetMCPHandler) callCredentialsList(arguments json.RawMessage) (mcpListResult, error) {
+func (h *easygetMCPHandler) callCredentialsList(ctx context.Context, arguments json.RawMessage) (mcpListResult, error) {
 	refresh, purpose, err := parseMCPListArguments(arguments)
 	if err != nil {
 		return mcpListResult{}, err
@@ -108,7 +115,7 @@ func (h *easygetMCPHandler) callCredentialsList(arguments json.RawMessage) (mcpL
 		if strings.TrimSpace(purpose) == "" {
 			purpose = listPurpose
 		}
-		if err := h.refreshItemsCache(cachePath, purpose); err != nil {
+		if err := h.refreshItemsCache(ctx, cachePath, purpose); err != nil {
 			return mcpListResult{}, err
 		}
 		refreshed = true
@@ -120,6 +127,10 @@ func (h *easygetMCPHandler) callCredentialsList(arguments json.RawMessage) (mcpL
 		result.CacheMissing = true
 		result.Stale = true
 	case err != nil:
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			return mcpListResult{}, errors.New("读取本机条目名缓存失败")
+		}
 		return mcpListResult{}, err
 	default:
 		result.FetchedAt = list.FetchedAt
@@ -157,7 +168,7 @@ func (h *easygetMCPHandler) callCredentialsList(arguments json.RawMessage) (mcpL
 	return result, nil
 }
 
-func (h *easygetMCPHandler) refreshItemsCache(cachePath, purpose string) error {
+func (h *easygetMCPHandler) refreshItemsCache(ctx context.Context, cachePath, purpose string) error {
 	settings := h.settings
 	request := protocol.Request{
 		Item:      cli.ReservedListItem,
@@ -167,7 +178,7 @@ func (h *easygetMCPHandler) refreshItemsCache(cachePath, purpose string) error {
 		Requester: h.requester,
 		Delivery:  protocol.DeliveryEphemeral,
 	}
-	payload, err := release(settings, request)
+	payload, _, err := releaseWithResponseContext(ctx, settings, request)
 	if err != nil {
 		return err
 	}

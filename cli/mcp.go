@@ -80,41 +80,59 @@ func ServeMCP(ctx context.Context, in io.Reader, out io.Writer, handler MCPHandl
 	return nil
 }
 
-type mcpWireRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params"`
-}
-
 func handleMCPMessage(ctx context.Context, line []byte, handler MCPHandler, serverName, serverVersion string, initialized *bool) (map[string]any, bool) {
 	if !utf8.Valid(line) {
 		return mcpErrorResponse(nil, -32700, "parse error"), true
 	}
-	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(line, &envelope); err != nil || envelope == nil {
+	if !json.Valid(line) {
 		return mcpErrorResponse(nil, -32700, "parse error"), true
 	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(line, &envelope); err != nil || envelope == nil {
+		return mcpErrorResponse(nil, -32600, "invalid request"), true
+	}
 	idRaw, hasID := envelope["id"]
-	var req mcpWireRequest
-	if err := json.Unmarshal(line, &req); err != nil || req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" || !validMCPID(idRaw, hasID) {
-		if !hasID {
-			return nil, false
-		}
-		return mcpErrorResponse(idRaw, -32600, "invalid request"), true
+	idOK := validMCPID(idRaw, hasID)
+	responseID := json.RawMessage(nil)
+	if hasID && idOK {
+		responseID = idRaw
+	}
+	fields, err := protocol.ParseStrictJSONObject(line, map[string]bool{
+		"jsonrpc": true,
+		"id":      true,
+		"method":  true,
+		"params":  true,
+	})
+	if err != nil {
+		return mcpErrorResponse(responseID, -32600, "invalid request"), true
+	}
+
+	var jsonrpc, method string
+	jsonrpcOK := false
+	if raw, ok := fields["jsonrpc"]; ok && json.Unmarshal(raw, &jsonrpc) == nil && jsonrpc == "2.0" {
+		jsonrpcOK = true
+	}
+	methodOK := false
+	if raw, ok := fields["method"]; ok && json.Unmarshal(raw, &method) == nil && strings.TrimSpace(method) != "" {
+		methodOK = true
+	}
+	if !jsonrpcOK || !methodOK || !idOK {
+		return mcpErrorResponse(responseID, -32600, "invalid request"), true
 	}
 	if !hasID {
 		// MCP notifications never receive responses. This includes initialized and cancelled.
 		return nil, false
 	}
-	if !*initialized && req.Method != "initialize" && req.Method != "ping" {
+	params := fields["params"]
+	if !*initialized && method != "initialize" && method != "ping" {
 		return mcpErrorResponse(idRaw, -32602, "server is not initialized"), true
 	}
-	switch req.Method {
+	switch method {
 	case "initialize":
 		if *initialized {
 			return mcpErrorResponse(idRaw, -32602, "server is already initialized"), true
 		}
-		requestedVersion, err := parseMCPInitializeParams(req.Params)
+		requestedVersion, err := parseMCPInitializeParams(params)
 		if err != nil {
 			return mcpErrorResponse(idRaw, -32602, err.Error()), true
 		}
@@ -125,29 +143,33 @@ func handleMCPMessage(ctx context.Context, line []byte, handler MCPHandler, serv
 	case "tools/list":
 		return mcpResultResponse(idRaw, map[string]any{"tools": handler.Tools()}), true
 	case "tools/call":
-		var params struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-			Meta      json.RawMessage `json:"_meta"`
-		}
-		if len(req.Params) == 0 || string(req.Params) == "null" {
-			return mcpErrorResponse(idRaw, -32602, "tools/call params are required"), true
-		}
-		dec := json.NewDecoder(bytes.NewReader(req.Params))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&params); err != nil || strings.TrimSpace(params.Name) == "" {
+		paramsFields, err := protocol.ParseStrictJSONObject(params, map[string]bool{"name": true, "arguments": true, "_meta": true})
+		if err != nil {
 			return mcpErrorResponse(idRaw, -32602, "invalid tools/call params"), true
 		}
-		if len(params.Arguments) > 0 {
-			trimmed := bytes.TrimSpace(params.Arguments)
-			if len(trimmed) == 0 || trimmed[0] != '{' {
+		var name string
+		nameRaw, ok := paramsFields["name"]
+		if !ok || json.Unmarshal(nameRaw, &name) != nil || strings.TrimSpace(name) == "" {
+			return mcpErrorResponse(idRaw, -32602, "invalid tools/call params"), true
+		}
+		var arguments json.RawMessage
+		if raw, ok := paramsFields["arguments"]; ok {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) == 0 || trimmed[0] != '{' || bytes.Equal(trimmed, []byte("null")) {
 				return mcpErrorResponse(idRaw, -32602, "tools/call arguments must be an object"), true
 			}
+			arguments = raw
 		}
-		if !mcpToolKnown(handler.Tools(), params.Name) {
+		if raw, ok := paramsFields["_meta"]; ok {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) == 0 || trimmed[0] != '{' || bytes.Equal(trimmed, []byte("null")) {
+				return mcpErrorResponse(idRaw, -32602, "tools/call _meta must be an object"), true
+			}
+		}
+		if !mcpToolKnown(handler.Tools(), name) {
 			return mcpErrorResponse(idRaw, -32602, "unknown tool"), true
 		}
-		result, err := handler.CallTool(ctx, params.Name, params.Arguments)
+		result, err := handler.CallTool(ctx, name, arguments)
 		return mcpResultResponse(idRaw, mcpToolResult(result, err)), true
 	default:
 		return mcpErrorResponse(idRaw, -32601, "method not found"), true
@@ -159,8 +181,8 @@ func validMCPID(raw json.RawMessage, present bool) bool {
 		return true
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if bytes.Equal(trimmed, []byte("null")) {
-		return true
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
 	}
 	if len(trimmed) >= 2 && trimmed[0] == '"' {
 		var s string

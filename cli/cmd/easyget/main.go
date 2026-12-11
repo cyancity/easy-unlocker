@@ -166,13 +166,22 @@ func release(settings cli.Settings, request protocol.Request) ([]byte, error) {
 
 // releaseWithResponse 走完长轮询并返回解封后的明文与完整 Response（含 request_id 与 leases）。
 func releaseWithResponse(settings cli.Settings, request protocol.Request) ([]byte, protocol.Response, error) {
+	return releaseWithResponseContext(context.Background(), settings, request)
+}
+
+// releaseWithResponseContext is releaseWithResponse with caller cancellation preserved.
+func releaseWithResponseContext(parent context.Context, settings cli.Settings, request protocol.Request) ([]byte, protocol.Response, error) {
 	boxKey, err := boxpayload.Generate()
 	if err != nil {
 		return nil, protocol.Response{}, errors.New("无法创建本次传输密钥")
 	}
 	defer boxKey.Clear()
 	request.SealPublicKey = boxKey.PublicBase64()
-	ctx, cancel := cli.RequestContext(request.TTL)
+	ttl := request.TTL
+	if ttl < 1 {
+		ttl = 1
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(ttl+15)*time.Second)
 	defer cancel()
 	client := cli.Client{BrokerURL: settings.BrokerURL, PairingToken: settings.PairingToken, NoProxy: settings.NoProxy}
 	response, err := client.Request(ctx, request)

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,7 +57,7 @@ func TestMCPCredentialsListReturnsItemsAndLeaseMetadataOnly(t *testing.T) {
 	seedMCPLease(t, configPath, "https://broker.example.com", "dev-token-mcp", sentinel)
 
 	handler := &easygetMCPHandler{settings: cli.Settings{BrokerURL: "https://broker.example.com", PairingToken: "dev-token-mcp"}, configPath: configPath}
-	result, err := handler.callCredentialsList(json.RawMessage(`{"refresh":false}`))
+	result, err := handler.callCredentialsList(context.Background(), json.RawMessage(`{"refresh":false}`))
 	if err != nil {
 		t.Fatalf("credentials_list: %v", err)
 	}
@@ -83,7 +86,7 @@ func TestMCPCredentialsListReturnsItemsAndLeaseMetadataOnly(t *testing.T) {
 func TestMCPCredentialsListCacheMissingAndStaleStates(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "easy-unlocker", "config")
 	handler := &easygetMCPHandler{settings: cli.Settings{BrokerURL: "https://broker.example.com", PairingToken: "tok"}, configPath: configPath}
-	missing, err := handler.callCredentialsList(json.RawMessage(`{}`))
+	missing, err := handler.callCredentialsList(context.Background(), json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatalf("missing cache credentials_list: %v", err)
 	}
@@ -92,7 +95,7 @@ func TestMCPCredentialsListCacheMissingAndStaleStates(t *testing.T) {
 	}
 
 	writeMCPItemsCache(t, configPath, time.Now().Add(-48*time.Hour).UTC().Format(time.RFC3339))
-	stale, err := handler.callCredentialsList(json.RawMessage(`{"refresh":false,"purpose":"unused"}`))
+	stale, err := handler.callCredentialsList(context.Background(), json.RawMessage(`{"refresh":false,"purpose":"unused"}`))
 	if err != nil {
 		t.Fatalf("stale cache credentials_list: %v", err)
 	}
@@ -210,7 +213,7 @@ func TestMCPCredentialsListRefreshWritesCacheAndNeverEchoesWrongPayload(t *testi
 		var result mcpListResult
 		go func() {
 			var err error
-			result, err = handler.callCredentialsList(json.RawMessage(`{"refresh":true,"purpose":"refresh names for test"}`))
+			result, err = handler.callCredentialsList(context.Background(), json.RawMessage(`{"refresh":true,"purpose":"refresh names for test"}`))
 			done <- err
 		}()
 		note := <-notifications
@@ -243,7 +246,7 @@ func TestMCPCredentialsListRefreshWritesCacheAndNeverEchoesWrongPayload(t *testi
 		}
 		done := make(chan error, 1)
 		go func() {
-			_, err := handler.callCredentialsList(json.RawMessage(`{"refresh":true}`))
+			_, err := handler.callCredentialsList(context.Background(), json.RawMessage(`{"refresh":true}`))
 			done <- err
 		}()
 		note := <-notifications
@@ -261,4 +264,71 @@ func TestMCPCredentialsListRefreshWritesCacheAndNeverEchoesWrongPayload(t *testi
 			t.Fatalf("wrong payload wrote cache file, stat err=%v", statErr)
 		}
 	})
+}
+
+func TestMCPCallToolUnknownNameUsesFixedError(t *testing.T) {
+	handler := &easygetMCPHandler{}
+	_, err := handler.CallTool(context.Background(), "SECRET_TOOL_NAME_777", json.RawMessage(`{}`))
+	if err == nil {
+		t.Fatal("unknown tool accepted")
+	}
+	if err.Error() != "unknown tool" || strings.Contains(err.Error(), "SECRET_TOOL_NAME_777") {
+		t.Fatalf("unknown tool error is not fixed/static: %v", err)
+	}
+}
+
+func TestMCPCredentialsListCacheFilesystemErrorIsStatic(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "easy-unlocker", "config")
+	cachePath := cli.ItemsCachePath(configPath)
+	if err := os.MkdirAll(cachePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	handler := &easygetMCPHandler{settings: cli.Settings{BrokerURL: "https://broker.example.com", PairingToken: "tok"}, configPath: configPath}
+	_, err := handler.callCredentialsList(context.Background(), json.RawMessage(`{"refresh":false}`))
+	if err == nil {
+		t.Fatal("directory-shaped items cache accepted")
+	}
+	if strings.Contains(err.Error(), cachePath) || strings.Contains(err.Error(), configPath) {
+		t.Fatalf("cache filesystem error leaked local path: %v", err)
+	}
+	if err.Error() != "读取本机条目名缓存失败" {
+		t.Fatalf("unexpected cache filesystem error: %v", err)
+	}
+}
+
+func TestMCPCredentialsListRefreshHonorsContextCancellation(t *testing.T) {
+	releaseServer := make(chan struct{})
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-releaseServer:
+		}
+	}))
+	defer func() {
+		close(releaseServer)
+		hanging.Close()
+	}()
+	configPath := filepath.Join(t.TempDir(), "easy-unlocker", "config")
+	handler := &easygetMCPHandler{
+		settings:   cli.Settings{BrokerURL: hanging.URL, PairingToken: "pairing-token", Requester: "mcp-test"},
+		configPath: configPath,
+		requester:  "mcp-test",
+		ttl:        300,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := handler.callCredentialsList(ctx, json.RawMessage(`{"refresh":true}`))
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled refresh unexpectedly succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh ignored context cancellation")
+	}
 }

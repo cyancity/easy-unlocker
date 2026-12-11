@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 type mcpTestHandler struct {
@@ -254,5 +255,115 @@ func TestServeMCPNotificationsDoNotProduceFrames(t *testing.T) {
 	}
 	if output != "" {
 		t.Fatalf("notification produced stdout frame %q", output)
+	}
+}
+
+func TestServeMCPInvalidIDsAreNeverEchoedAndNullIsRejected(t *testing.T) {
+	handler := &mcpTestHandler{}
+	for name, line := range map[string]string{
+		"object id": `{"jsonrpc":"2.0","id":{"api_key":"SENSITIVE_ID_TOKEN_999"},"method":"ping"}`,
+		"array id":  `{"jsonrpc":"2.0","id":["SENSITIVE_ID_TOKEN_999"],"method":"ping"}`,
+		"float id":  `{"jsonrpc":"2.0","id":1.5,"method":"ping"}`,
+		"bool id":   `{"jsonrpc":"2.0","id":true,"method":"ping"}`,
+		"null id":   `{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			output, err := serveMCPForTest(t, line+"\n", handler)
+			if err != nil {
+				t.Fatalf("ServeMCP: %v", err)
+			}
+			if strings.Contains(output, "SENSITIVE_ID_TOKEN_999") {
+				t.Fatalf("invalid id echoed to stdout: %q", output)
+			}
+			responses := decodeMCPResponses(t, output)
+			if len(responses) != 1 || responses[0].Error == nil || responses[0].Error.Code != -32600 || string(responses[0].ID) != "null" {
+				t.Fatalf("response=%+v, want -32600 with id null", responses)
+			}
+		})
+	}
+
+	output, err := serveMCPForTest(t, "{}\n", handler)
+	if err != nil {
+		t.Fatalf("ServeMCP empty object: %v", err)
+	}
+	responses := decodeMCPResponses(t, output)
+	if len(responses) != 1 || responses[0].Error == nil || responses[0].Error.Code != -32600 || string(responses[0].ID) != "null" {
+		t.Fatalf("empty object response=%+v, want -32600 id null", responses)
+	}
+}
+
+func TestServeMCPStrictEnvelopeRejectsCaseAndUnknownKeys(t *testing.T) {
+	handler := &mcpTestHandler{}
+	for name, tc := range map[string]struct {
+		line   string
+		wantID string
+	}{
+		"uppercase envelope keys": {`{"JSONRPC":"2.0","id":1,"method":"ping"}`, "1"},
+		"unknown top-level key":   {`{"jsonrpc":"2.0","id":1,"method":"ping","unexpected":{"secret":"SENSITIVE_UNKNOWN_KEY"}}`, "1"},
+		"uppercase id key":        {`{"jsonrpc":"2.0","ID":1,"method":"ping"}`, "null"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			output, err := serveMCPForTest(t, tc.line+"\n", handler)
+			if err != nil {
+				t.Fatalf("ServeMCP: %v", err)
+			}
+			if strings.Contains(output, "SENSITIVE_UNKNOWN_KEY") {
+				t.Fatalf("unknown key payload echoed: %q", output)
+			}
+			responses := decodeMCPResponses(t, output)
+			if len(responses) != 1 || responses[0].Error == nil || responses[0].Error.Code != -32600 || string(responses[0].ID) != tc.wantID {
+				t.Fatalf("response=%+v, want -32600 id %s", responses, tc.wantID)
+			}
+		})
+	}
+}
+
+func TestServeMCPStrictToolCallParamsRejectCaseUnknownKeysAndBadMeta(t *testing.T) {
+	handler := &mcpTestHandler{
+		tools:  []MCPTool{{Name: "credentials_list", InputSchema: map[string]any{"type": "object"}}},
+		result: map[string]any{},
+	}
+	validInit := `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}` + "\n"
+	for name, call := range map[string]string{
+		"uppercase params": `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"NAME":"credentials_list","ARGUMENTS":{}}}`,
+		"unknown param":    `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"credentials_list","arguments":{},"unexpected":"SENSITIVE_PARAM"}}`,
+		"null meta":        `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"credentials_list","arguments":{},"_meta":null}}`,
+		"array meta":       `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"credentials_list","arguments":{},"_meta":[]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler.calls = 0
+			output, err := serveMCPForTest(t, validInit+call+"\n", handler)
+			if err != nil {
+				t.Fatalf("ServeMCP: %v", err)
+			}
+			if strings.Contains(output, "SENSITIVE_PARAM") {
+				t.Fatalf("invalid param payload echoed: %q", output)
+			}
+			responses := decodeMCPResponses(t, output)
+			last := responses[len(responses)-1]
+			if last.Error == nil || last.Error.Code != -32602 {
+				t.Fatalf("response=%+v, want -32602", last)
+			}
+			if handler.calls != 0 {
+				t.Fatalf("handler called for invalid params: %d", handler.calls)
+			}
+		})
+	}
+}
+
+func TestServeMCPDeepValidNonObjectDoesNotCrashOrHang(t *testing.T) {
+	depth := 400000
+	input := strings.Repeat("[", depth) + strings.Repeat("]", depth) + "\n"
+	start := time.Now()
+	output, err := serveMCPForTest(t, input, &mcpTestHandler{})
+	if err != nil {
+		t.Fatalf("ServeMCP deep non-object: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("deep non-object processing took too long: %v", elapsed)
+	}
+	responses := decodeMCPResponses(t, output)
+	if len(responses) != 1 || responses[0].Error == nil || (responses[0].Error.Code != -32700 && responses[0].Error.Code != -32600) || string(responses[0].ID) != "null" {
+		t.Fatalf("deep non-object response=%+v, want parse/invalid error id null", responses)
 	}
 }
