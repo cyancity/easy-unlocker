@@ -1,10 +1,15 @@
-/* .env 智能导入：单栏向导（最宽 680，居中），去向账本收进抽屉。段与段 24，组内 12。 */
+/* .env 智能导入：单栏向导（最宽 680，居中），去向账本收进抽屉。段与段 24，组内 12。
+   卡片和向导同宽、自然高度，底栏跟着内容走；核对页内容长时卡片封顶，底栏仍在卡片底部。 */
 .wiz { display: flex; flex: 1; min-height: 0; }
 .wiz > .wiz-main.card { background: transparent; border: 0; border-radius: 0; }
 .wiz-main { flex: 1; display: flex; flex-direction: column; min-height: 0; container: wiz / inline-size; }
-.wiz-body { flex: 1; overflow: auto; padding: 20px 24px 24px; }
-.wiz-col { max-width: 680px; margin: 0 auto; }
-.wiz-foot { flex: none; min-height: 56px; display: flex; align-items: center; padding: 10px 24px; border-top: 1px solid var(--hair); }
+.wiz-body { flex: 0 1 auto; overflow: auto; padding: 20px var(--pane-pad) 24px; }
+.wiz-col { max-width: var(--wiz-w); margin: 0 auto; }
+.wiz-foot { flex: none; min-height: 56px; display: flex; align-items: center; padding: 10px var(--pane-pad); border-top: 1px solid var(--hair); }
+@media (min-width: 761px) {
+  body:not(.bare) #page-import.active { max-width: var(--wiz-card); height: auto; max-height: 100%; }
+}
+@media (max-width: 1023px) and (min-width: 761px) { .wiz-body { padding-block: 16px 20px; } }
 .wiz-foot .wiz-col { flex: 1; display: flex; align-items: center; gap: 10px; min-width: 0; }
 .wiz-foot .grow { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wiz-foot .btn { height: var(--h-ctrl); }
@@ -19,7 +24,8 @@
 .step-sep { flex: 0 1 24px; min-width: 8px; height: 1px; background: var(--hair-strong); }
 .steps-short { display: none; color: var(--muted); }
 .steps-short b { color: var(--fg); font-weight: var(--fw-mid); }
-@container wiz (max-width: 759px) { .steps { display: none; } .steps-short { display: block; } }
+/* 完整步骤条自然宽约 400，加左右内边距放不下时才换成一行短文字 */
+@container wiz (max-width: 479px) { .steps { display: none; } .steps-short { display: block; } }
 .ledger-line { display: flex; align-items: center; gap: 8px; color: var(--muted); padding-bottom: 16px; margin-bottom: 20px; border-bottom: 1px solid var(--hair); }
 .ledger-line > .ic { width: 18px; height: 18px; color: var(--ok-text); }
 .ledger-line .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

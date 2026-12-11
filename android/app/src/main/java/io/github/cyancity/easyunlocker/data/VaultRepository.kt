@@ -134,7 +134,10 @@ class VaultRepository internal constructor(
         passwordClearedHere = false
     }
 
+    /** 清解锁密码同样要先解锁：锁屏上残留的弹层不能删掉密码包。 */
+    @Synchronized
     fun clearPassword() {
+        key ?: error("库已上锁，请先解锁")
         passwordWrap.clear()
         passwordClearedHere = true
     }

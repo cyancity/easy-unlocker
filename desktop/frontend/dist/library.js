@@ -34,9 +34,12 @@ function rowSub(it) {
   else if (it.cat === "totp" && it.recoveryTotal) t = `验证码和 ${fmtNum(it.recoveryTotal)} 个恢复码${it.recoveryUsed ? `，用掉 ${fmtNum(it.recoveryUsed)} 个` : ""}`;
   else if (it.cat === "db") { t = it.host || it.varName; mono = !it.host && !!t; }
   else if (it.cat === "key") t = it.keyType || it.keyPath;
-  if (!t) t = it.purposeShort || it.aliases.join("、") || (!it.hasValue && it.hasNote ? "只存了备注" : "");
+  if (!t) t = it.aliases.join("、") || (!it.hasValue && it.hasNote && !rowNote(it) ? "只存了备注" : "");
   return t ? `<div class="t2${mono ? " mono" : ""}">${esc(t)}</div>` : "";
 }
+
+// 备注（用途）小标题：有短版用短版，否则用全文，CSS 单行省略；没有就不出这一行。
+function rowNote(it) { return (it.purposeShort || it.purpose || "").replace(/\s+/g, " ").trim(); }
 
 function rowChips(it) {
   if (pendingFor(it.key).length) return `<span class="chip warn">${ic("clock")}在等批准</span>`;
@@ -49,7 +52,7 @@ function rowChips(it) {
 
 function itemRow(it, noSel) {
   return `<button type="button" class="row" role="option" data-sel="${esc(it.key)}" aria-selected="${!noSel && !lib.adding && lib.sel === it.key}">${monoTile(it)}
-    <span class="txt"><div class="t1">${esc(it.name)}</div>${rowSub(it)}</span><span class="side">${rowChips(it)}</span></button>`;
+    <span class="txt"><div class="t1">${esc(it.name)}</div>${rowNote(it) ? `<div class="t3">${esc(rowNote(it))}</div>` : ""}${rowSub(it)}</span><span class="side">${rowChips(it)}</span></button>`;
 }
 
 // 凭据库的工具条是内容卡的顶行：左边搜索框和列表栏同宽，右边「导入」「+ 添加」靠右。
@@ -179,9 +182,10 @@ function renderLibrary() {
   const hideList = isNarrow() && lib.mScreen === "home" && mode === "list";
   root.innerHTML = libToolbar(mode) + `<div class="content">${mobileHomeHtml(mode)}
     <section class="card pane lib-list${hideList ? " m-hide" : ""}" id="lib-list" aria-label="凭据列表">${listHtml(mode)}</section>
-    <section class="card pane detail lib-detail${isNarrow() && lib.mDetail ? " detail-sheet" : ""}" id="lib-detail" aria-label="凭据详情"></section></div>`;
+    ${splitterHtml()}<section class="card pane detail lib-detail${isNarrow() && lib.mDetail ? " detail-sheet" : ""}" id="lib-detail" aria-label="凭据详情"></section></div>`;
   renderLibDetail(mode);
   addRestore(keep);
+  lwSync();
   renderNav();
 }
 
@@ -197,10 +201,18 @@ function renderLibPanes() {
   renderNav();
 }
 
+// 空库时整页收成一张小卡、只留空态（样式见 library.css）；从空库手动添加时再挂 adding，卡里只放表单。
+function libShape(mode) {
+  const root = $("page-library");
+  root.classList.toggle("is-empty", (mode || libMode()) === "empty");
+  root.classList.toggle("adding", !!lib.adding);
+}
+
 function renderLibDetail(mode) {
   const el = $("lib-detail");
   if (!el) return;
   mode = mode || libMode();
+  libShape(mode);
   el.classList.toggle("detail-sheet", isNarrow() && lib.mDetail);
   document.body.style.overflow = isNarrow() && lib.mDetail ? "hidden" : "";
   if (mode === "loading") {
@@ -250,4 +262,5 @@ function bindLibrary() {
   });
   bindHold(root);
   bindAddPanel(root);
+  bindSplitter(root);
 }

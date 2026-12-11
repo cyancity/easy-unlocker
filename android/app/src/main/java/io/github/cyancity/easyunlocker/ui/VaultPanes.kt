@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.cyancity.easyunlocker.UiState
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
+import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
 
@@ -45,6 +46,7 @@ fun VaultPane(
     scroll: ScrollState,
     onOpen: (String) -> Unit,
     onSync: () -> Unit,
+    onLock: () -> Unit,
     onAdd: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
@@ -57,7 +59,12 @@ fun VaultPane(
         }
     }
     Column(Modifier.fillMaxSize()) {
-        PageTitle("条目") { AddBtn(onAdd) }
+        PageTitle("条目") {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                IconBtn(UnlockerIcons.Lock, "锁上", onLock, tint = Tokens.muted)
+                AddBtn(onAdd)
+            }
+        }
         if (state.paired) SyncRow(state.vaultSync, onSync)
         if (state.items.isNotEmpty()) {
             Box(Modifier.padding(horizontal = Dimens.page)) {
@@ -138,6 +145,7 @@ private fun EmptyVault(onAdd: () -> Unit) {
 @Composable
 fun ItemPane(
     item: VaultItem,
+    autoLock: AutoLockTimeout,
     onBack: () -> Unit,
     onMenu: () -> Unit,
     onCopy: (String) -> Unit,
@@ -166,7 +174,7 @@ fun ItemPane(
                 CaKeySection(ca)
             }
             Text(
-                "切到后台会自动上锁 · 已屏蔽截屏",
+                "${autoLock.hint} · 已屏蔽截屏",
                 color = Tokens.muted,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 14.dp),

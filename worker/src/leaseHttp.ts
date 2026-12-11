@@ -1,16 +1,22 @@
 const MAX_BODY = 64 * 1024;
+const utf8Encoder = new TextEncoder();
 
-export interface RequesterAuth {
+export interface DeviceAuth {
   id: string;
   name: string;
   tenant: string;
 }
 
+export type RequesterAuth = DeviceAuth;
+
 export interface LeaseHttpDeps {
   requireApproverTenant: (request: Request) => Promise<string | null>;
+  requireApproverDevice: (request: Request) => Promise<DeviceAuth | null>;
   requireRequesterDevice: (request: Request) => Promise<RequesterAuth | null>;
   callDo: <T>(path: string, body: unknown) => Promise<T>;
   sendDiskWritePush: (pushToken: string, gateway: string, eventId: string) => Promise<void>;
+  sendVaultWritePush: (pushToken: string, gateway: string, eventId: string) => Promise<void>;
+  validateVaultWriteAudit: (body: unknown) => string;
   audit?: (event: string, fields: Record<string, unknown>) => void;
 }
 
@@ -30,9 +36,72 @@ function optStr(v: unknown): { ok: boolean; value: string } {
   return typeof v === "string" ? { ok: true, value: v } : { ok: false, value: "" };
 }
 
-async function readStrictJson(request: Request, allowed: string[], allowEmpty = false): Promise<Record<string, unknown> | null> {
+function skipJsonWhitespace(text: string, i: number): number {
+  while (i < text.length && /\s/.test(text[i])) i++;
+  return i;
+}
+
+function scanJsonStringEnd(text: string, start: number): number {
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === "\\") i++;
+    else if (text[i] === '"') return i + 1;
+  }
+  return -1;
+}
+
+function scanJsonValueEnd(text: string, start: number): number {
+  if (text[start] === '"') return scanJsonStringEnd(text, start);
+  if (text[start] === "{" || text[start] === "[") {
+    let depth = 0;
+    for (let i = start; i < text.length; i++) {
+      if (text[i] === '"') {
+        i = scanJsonStringEnd(text, i) - 1;
+        continue;
+      }
+      if (text[i] === "{" || text[i] === "[") depth++;
+      if (text[i] === "}" || text[i] === "]") {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+    return -1;
+  }
+  let end = start;
+  while (end < text.length && text[end] !== "," && text[end] !== "}") end++;
+  return end;
+}
+
+/** 返回顶层某个数字键的所有原始 JSON 词素；用于区分 1、1.0 与 1e2（JSON.parse 会抹掉这个差异）。 */
+function topLevelNumberLexemes(text: string, wantedKey: string): string[] {
+  const out: string[] = [];
+  let i = skipJsonWhitespace(text, 0);
+  if (text[i] !== "{") return out;
+  i++;
+  while (i < text.length) {
+    i = skipJsonWhitespace(text, i);
+    if (text[i] === "}") return out;
+    if (text[i] !== '"') return [];
+    const keyEnd = scanJsonStringEnd(text, i);
+    if (keyEnd < 0) return [];
+    let key = "";
+    try { key = JSON.parse(text.slice(i, keyEnd)); } catch { return []; }
+    i = skipJsonWhitespace(text, keyEnd);
+    if (text[i] !== ":") return [];
+    i = skipJsonWhitespace(text, i + 1);
+    const valueEnd = scanJsonValueEnd(text, i);
+    if (valueEnd < 0) return [];
+    if (key === wantedKey) out.push(text.slice(i, valueEnd).trim());
+    i = skipJsonWhitespace(text, valueEnd);
+    if (text[i] === ",") { i++; continue; }
+    if (text[i] === "}") return out;
+    return [];
+  }
+  return [];
+}
+
+async function readStrictJson(request: Request, allowed: string[], allowEmpty = false, strictIntegerKeys: string[] = []): Promise<Record<string, unknown> | null> {
   const text = await request.text();
-  if (text.length > MAX_BODY) return null;
+  if (utf8Encoder.encode(text).length > MAX_BODY) return null;
   if (allowEmpty && text.trim() === "") return {};
   let parsed: unknown;
   try {
@@ -44,6 +113,11 @@ async function readStrictJson(request: Request, allowed: string[], allowEmpty = 
   const allow = new Set(allowed);
   for (const key of Object.keys(parsed as Record<string, unknown>)) {
     if (!allow.has(key)) return null;
+  }
+  for (const key of strictIntegerKeys) {
+    const lexemes = topLevelNumberLexemes(text, key);
+    // JSON.parse/encoding/json 都以后出现的重复键为准；这里同样检查最后一个词素，避免单键策略分叉。
+    if (lexemes.length === 0 || !/^-?(?:0|[1-9]\d*)$/.test(lexemes[lexemes.length - 1])) return null;
   }
   return parsed as Record<string, unknown>;
 }
@@ -169,6 +243,64 @@ export async function routeLeaseRequest(request: Request, path: string, deps: Le
       }
     }
     return jsonResp(res.status, res.body);
+  }
+
+  if (path === "/v1/audit/vault-write") {
+    if (request.method !== "POST") return methodNotAllowed();
+    const writer = await deps.requireApproverDevice(request);
+    if (writer === null) return jsonResp(401, { status: "unauthorized", message: "approver device required" });
+    const body = await readStrictJson(request, [
+      "request_id", "item", "field", "action", "vault_item_id", "vault_rev",
+      "requester_device_id", "requester_device_name", "written_at",
+    ], false, ["vault_rev"]);
+    if (body === null) return jsonResp(400, { status: "invalid_request", message: "invalid vault-write audit body" });
+    if (deps.validateVaultWriteAudit(body) !== "") {
+      return jsonResp(400, { status: "invalid_request", message: "invalid vault-write audit body" });
+    }
+    const gateway = new URL(request.url).origin;
+    const res = await deps.callDo<{ status: number; body: unknown; eventId?: string; pushTokens?: string[]; gateway?: string }>(
+      "/vault-write-audit",
+      {
+        tenant: writer.tenant,
+        writerDeviceId: writer.id,
+        writerDeviceName: writer.name,
+        requestId: String(body.request_id ?? ""),
+        item: String(body.item ?? ""),
+        field: String(body.field ?? ""),
+        action: String(body.action ?? ""),
+        vaultItemId: String(body.vault_item_id ?? ""),
+        vaultRev: body.vault_rev,
+        requesterDeviceId: String(body.requester_device_id ?? ""),
+        requesterDeviceName: String(body.requester_device_name ?? ""),
+        writtenAt: String(body.written_at ?? ""),
+        gateway,
+      },
+    );
+    if (res.status === 200 && res.eventId) {
+      emitAudit("vault_write_recorded", { tenant: writer.tenant, device_id: writer.id, event_id: res.eventId });
+      for (const pushToken of res.pushTokens ?? []) {
+        await deps.sendVaultWritePush(pushToken, res.gateway || gateway, res.eventId).catch(() => {});
+      }
+    }
+    return jsonResp(res.status, res.body);
+  }
+
+  if (path === "/v1/device/vault-write-events") {
+    if (request.method !== "GET") return methodNotAllowed();
+    const tenant = await deps.requireApproverTenant(request);
+    if (tenant === null) return jsonResp(401, { status: "unauthorized", message: "approver device required" });
+    return jsonResp(200, await deps.callDo("/vault-write-events-list", { tenant }));
+  }
+
+  if (path.startsWith("/v1/device/vault-write-events/")) {
+    if (request.method !== "GET") return methodNotAllowed();
+    const id = path.slice("/v1/device/vault-write-events/".length);
+    if (id === "" || id.includes("/")) return jsonResp(404, { status: "failed", message: "vault-write event not found" });
+    const tenant = await deps.requireApproverTenant(request);
+    if (tenant === null) return jsonResp(401, { status: "unauthorized", message: "approver device required" });
+    const res = await deps.callDo<{ found: boolean; event?: unknown }>("/vault-write-event-get", { tenant, id });
+    if (!res.found) return jsonResp(404, { status: "failed", message: "vault-write event not found" });
+    return jsonResp(200, res.event);
   }
 
   if (path === "/v1/device/disk-write-events") {

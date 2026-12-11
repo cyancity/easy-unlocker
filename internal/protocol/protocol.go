@@ -240,11 +240,37 @@ var allowedDecisionKeys = map[string]bool{
 	"decision": true, "decision_kind": true, "sig": true, "payload": true, "lease_grants": true,
 }
 
-// DecodeDecisionJSON strictly decodes POST /v1/decision/{id}; top-level keys are
-// case-sensitive because legacy approvals are security-sensitive capability proof.
+var allowedLeaseGrantKeys = map[string]bool{
+	"id": true, "item": true, "vault_item": true, "vault_item_id": true,
+	"field": true, "requested_field": true, "ttl": true,
+}
+
+// DecodeDecisionJSON strictly decodes POST /v1/decision/{id}; top-level and nested
+// lease_grants keys are case-sensitive because approvals are security-sensitive capability proof.
 func DecodeDecisionJSON(raw []byte) (Decision, error) {
-	if _, err := ParseStrictJSONObject(raw, allowedDecisionKeys); err != nil {
+	fields, err := ParseStrictJSONObject(raw, allowedDecisionKeys)
+	if err != nil {
 		return Decision{}, err
+	}
+	if rawKind, ok := fields["decision_kind"]; ok {
+		if isJSONNull(rawKind) {
+			return Decision{}, errors.New("decision_kind must be a non-empty string when present")
+		}
+		var kind string
+		if err := json.Unmarshal(rawKind, &kind); err != nil || kind == "" {
+			return Decision{}, errors.New("decision_kind must be a non-empty string when present")
+		}
+	}
+	if rawGrants, ok := fields["lease_grants"]; ok && !isJSONNull(rawGrants) {
+		var elems []json.RawMessage
+		if err := json.Unmarshal(rawGrants, &elems); err != nil {
+			return Decision{}, errors.New("lease_grants must be an array")
+		}
+		for _, elem := range elems {
+			if _, err := ParseStrictJSONObject(elem, allowedLeaseGrantKeys); err != nil {
+				return Decision{}, err
+			}
+		}
 	}
 	var decision Decision
 	if err := json.Unmarshal(raw, &decision); err != nil {
