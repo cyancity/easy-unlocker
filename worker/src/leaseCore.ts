@@ -15,7 +15,12 @@ export const DISK_WRITE_EVENT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 export const DISK_WRITE_MAX_EVENTS_PER_TENANT = 50;
 export const DISK_WRITE_PUSH_MAX_PER_MIN = 10;
 export const VAULT_WRITE_EVENT_RETENTION_MS = DISK_WRITE_EVENT_RETENTION_MS;
-export const VAULT_WRITE_MAX_EVENTS_PER_TENANT = DISK_WRITE_MAX_EVENTS_PER_TENANT;
+export const VAULT_WRITE_MAX_EVENTS_PER_TENANT = 200;
+export const VAULT_WRITE_REQUEST_ID_RETENTION_MS = DISK_WRITE_EVENT_RETENTION_MS;
+export const VAULT_WRITE_MAX_REQUEST_IDS_PER_TENANT = 1000;
+export const VAULT_WRITE_AUDIT_MAX_PER_DEVICE_PER_MIN = 30;
+export const VAULT_WRITE_PUSH_MAX_PER_MIN = 10;
+export const VAULT_WRITE_MAX_FUTURE_SKEW_MS = 5 * 60_000;
 
 const LEASE_MODE_NO_DISK = "no_disk" as const;
 const LEASE_ID_RE = /^[0-9a-f]{32}$/;
@@ -30,7 +35,12 @@ const LRATE_PREFIX = "lrate:";
 const DWT_PREFIX = "dwticket:";
 const DWE_PREFIX = "dwe:";
 const VWE_PREFIX = "vwe:";
+const VWR_PREFIX = "vwreq:";
 const DWPUSH_PREFIX = "dwpush:";
+const VWRATE_PREFIX = "vwrate:";
+const VWPUSH_PREFIX = "vwpush:";
+const DEV_PREFIX = "dev:";
+const VAULT_PREFIX = "vault:";
 const utf8Encoder = new TextEncoder();
 
 const utf8Bytes = (s: string) => utf8Encoder.encode(s).length;
@@ -80,6 +90,13 @@ export interface VaultWriteEventRecord {
   item: string; field: string; action: "added"; vaultItemId: string; vaultRev: number;
   writtenAt: number; createdAt: number; expiresAt: number;
 }
+export interface VaultWriteRequestRecord {
+  tenant: string; requestId: string; eventId: string;
+  item: string; field: string; vaultItemId?: string; vaultRev: number;
+  createdAt: number; expiresAt: number;
+}
+interface VaultBlobMeta { rev?: number }
+interface DeviceMeta { id: string; tenant?: string; role?: string; name: string; expiresAt: number }
 export interface LeaseCoreHooks {
   now?: () => number;
   approverPushTokens: (tenant: string) => Promise<string[]>;
@@ -150,6 +167,19 @@ async function consumeDiskWritePushQuota(txn: KVStoreOps, tenant: string, now: n
   return true;
 }
 
+
+async function consumeVaultWritePushQuota(txn: KVStoreOps, tenant: string, now: number): Promise<boolean> {
+  const key = VWPUSH_PREFIX + tenant;
+  const hits = ((await txn.get<number[]>(key)) ?? []).filter((t) => t > now - LEASE_RATE_WINDOW_MS);
+  if (hits.length >= VAULT_WRITE_PUSH_MAX_PER_MIN) { await txn.put(key, hits); return false; }
+  await txn.put(key, [...hits, now]);
+  return true;
+}
+
+function vaultWriteRequestKey(tenant: string, requestId: string): string {
+  return VWR_PREFIX + JSON.stringify([tenant, requestId]);
+}
+
 async function capTenantDiskWriteEvents(txn: KVStoreOps, tenant: string, now: number): Promise<void> {
   const live: DiskWriteEventRecord[] = [];
   const stale: string[] = [];
@@ -176,6 +206,20 @@ async function capTenantVaultWriteEvents(txn: KVStoreOps, tenant: string, now: n
     for (const drop of live.slice(VAULT_WRITE_MAX_EVENTS_PER_TENANT)) stale.push(VWE_PREFIX + drop.id);
   }
   if (stale.length > 0) await txn.delete(stale);
+}
+
+
+async function capTenantVaultWriteRequests(txn: KVStoreOps, tenant: string, now: number): Promise<void> {
+  const live: Array<{ key: string; rec: VaultWriteRequestRecord }> = [];
+  const stale: string[] = [];
+  for (const [key, rec] of await txn.list<VaultWriteRequestRecord>({ prefix: VWR_PREFIX })) {
+    if (rec.expiresAt <= now) stale.push(key);
+    else if (rec.tenant === tenant) live.push({ key, rec });
+  }
+  if (stale.length > 0) await txn.delete(stale);
+  if (live.length <= VAULT_WRITE_MAX_REQUEST_IDS_PER_TENANT) return;
+  live.sort((a, b) => b.rec.createdAt - a.rec.createdAt || a.rec.eventId.localeCompare(b.rec.eventId));
+  await txn.delete(live.slice(VAULT_WRITE_MAX_REQUEST_IDS_PER_TENANT).map((entry) => entry.key));
 }
 
 export class LeaseCore {
@@ -491,19 +535,21 @@ export class LeaseCore {
     return !ev || ev.tenant !== tenant || ev.expiresAt <= this.now() ? null : toDiskWriteEventView(ev);
   }
 
-  /** 记录批准端「新增条目已入库」的元数据审计。无票据：批准端本身就是写入者；request_id 幂等防重试重复推送。 */
+  /** 记录批准端「新增条目已入库」的元数据审计。request_id 幂等索引独立于事件列表容量，冲突复用 fail-closed。 */
   async recordVaultWriteAudit(input: {
     tenant: string; writerDeviceId: string; writerDeviceName: string;
     requestId: string; item: string; field: string; action: string; vaultItemId: string; vaultRev: number;
     requesterDeviceId: string; requesterDeviceName: string; writtenAt: string; gateway: string;
   }): Promise<{ status: number; body: unknown; eventId?: string; pushTokens?: string[]; gateway?: string }> {
     const textOK = (value: string, maxBytes: number, required: boolean) => {
-      if (trimSpaceOrFormat(value) === "") return !required;
-      return utf8Bytes(value) <= maxBytes && !CONTROL_OR_FORMAT_RE.test(value);
+      if (value === "") return !required;
+      return utf8Bytes(value) <= maxBytes && !CONTROL_OR_FORMAT_RE.test(value) && trimSpaceOrFormat(value) !== "";
     };
-    const invalid = { status: 400, body: { status: "invalid_request", message: "invalid vault-write audit body" } };
+    const invalid = { status: 400 as const, body: { status: "invalid_request", message: "invalid vault-write audit body" } };
+    const tenant = input.tenant || "default";
     if (
-      !textOK(input.requestId, 128, true) || !textOK(input.item, 200, true) || trimSpaceOrFormat(input.item) !== input.item ||
+      !textOK(input.requestId, 128, true) || trimSpaceOrFormat(input.requestId) !== input.requestId ||
+      !textOK(input.item, 200, true) || trimSpaceOrFormat(input.item) !== input.item ||
       input.item.startsWith("#") || isReservedItemName(input.item) ||
       !textOK(input.vaultItemId, 128, false) || !textOK(input.requesterDeviceId, 128, false) ||
       !textOK(input.requesterDeviceName, 128, false) ||
@@ -515,35 +561,71 @@ export class LeaseCore {
     if (input.writtenAt !== "") {
       const parsed = parseStrictRFC3339(input.writtenAt);
       if (parsed === null) return invalid;
+      if (parsed > now + VAULT_WRITE_MAX_FUTURE_SKEW_MS) return invalid;
       writtenAtMs = parsed;
     }
-    const txRes = await this.storage.transaction(async (txn) => {
-      const stale: string[] = [];
-      for (const [key, ev] of await txn.list<VaultWriteEventRecord>({ prefix: VWE_PREFIX })) {
-        if (ev.expiresAt <= now) {
-          stale.push(key);
-          continue;
-        }
-        if (ev.tenant === input.tenant && ev.requestId === input.requestId) {
-          if (stale.length > 0) await txn.delete(stale);
-          return { status: 200 as const, eventId: ev.id, isNew: false, body: { status: "ok", event_id: ev.id } };
-        }
+    const txRes: { status: number; body: unknown; eventId?: string; isNew?: boolean; shouldPush?: boolean } = await this.storage.transaction(async (txn) => {
+      const rateKey = VWRATE_PREFIX + JSON.stringify([tenant, input.writerDeviceId]);
+      const hits = ((await txn.get<number[]>(rateKey)) ?? []).filter((t) => t > now - LEASE_RATE_WINDOW_MS);
+      if (hits.length >= VAULT_WRITE_AUDIT_MAX_PER_DEVICE_PER_MIN) {
+        await txn.put(rateKey, hits);
+        return { status: 429 as const, body: { status: "rate_limited", message: "too many vault-write audit reports" } };
       }
-      if (stale.length > 0) await txn.delete(stale);
+      await txn.put(rateKey, [...hits, now]);
+
+      const vault = await txn.get<VaultBlobMeta>(VAULT_PREFIX + tenant);
+      const currentRev = vault ? (typeof vault.rev === "number" && vault.rev > 0 ? vault.rev : 1) : 0;
+      if (!vault || input.vaultRev > currentRev) return invalid;
+
+      let requesterDeviceName = "";
+      if (input.requesterDeviceId !== "") {
+        let known = false;
+        for (const [, device] of await txn.list<DeviceMeta>({ prefix: DEV_PREFIX })) {
+          if (
+            device.id === input.requesterDeviceId && (device.tenant || "default") === tenant &&
+            (device.role ?? "approver") === "requester" && device.expiresAt > now
+          ) {
+            known = true;
+            requesterDeviceName = device.name;
+            break;
+          }
+        }
+        if (!known) return invalid;
+      } else if (input.requesterDeviceName !== "") {
+        return invalid;
+      }
+
+      const requestKey = vaultWriteRequestKey(tenant, input.requestId);
+      const previous = await txn.get<VaultWriteRequestRecord>(requestKey);
+      if (previous && previous.expiresAt > now) {
+        if (previous.item !== input.item || previous.field !== input.field || (previous.vaultItemId ?? "") !== input.vaultItemId || previous.vaultRev !== input.vaultRev) {
+          return { status: 409 as const, body: { status: "conflict", message: "request_id already used for different vault-write metadata" } };
+        }
+        return { status: 200 as const, eventId: previous.eventId, isNew: false, shouldPush: false, body: { status: "ok", event_id: previous.eventId } };
+      }
+      if (previous) await txn.delete(requestKey);
+
       const eventId = randomHexId();
       await txn.put(VWE_PREFIX + eventId, {
-        id: eventId, tenant: input.tenant, requestId: input.requestId,
+        id: eventId, tenant, requestId: input.requestId,
         writerDeviceId: input.writerDeviceId, writerDeviceName: input.writerDeviceName,
-        requesterDeviceId: input.requesterDeviceId, requesterDeviceName: input.requesterDeviceName,
+        requesterDeviceId: input.requesterDeviceId, requesterDeviceName,
         item: input.item, field: input.field, action: "added", vaultItemId: input.vaultItemId, vaultRev: input.vaultRev,
         writtenAt: writtenAtMs, createdAt: now, expiresAt: now + VAULT_WRITE_EVENT_RETENTION_MS,
       } satisfies VaultWriteEventRecord);
-      await capTenantVaultWriteEvents(txn, input.tenant, now);
-      return { status: 200 as const, eventId, isNew: true, body: { status: "ok", event_id: eventId } };
+      await txn.put(requestKey, {
+        tenant, requestId: input.requestId, eventId,
+        item: input.item, field: input.field, vaultItemId: input.vaultItemId, vaultRev: input.vaultRev,
+        createdAt: now, expiresAt: now + VAULT_WRITE_REQUEST_ID_RETENTION_MS,
+      } satisfies VaultWriteRequestRecord);
+      await capTenantVaultWriteEvents(txn, tenant, now);
+      await capTenantVaultWriteRequests(txn, tenant, now);
+      const shouldPush = await consumeVaultWritePushQuota(txn, tenant, now);
+      return { status: 200 as const, eventId, isNew: true, shouldPush, body: { status: "ok", event_id: eventId } };
     });
     if (txRes.status !== 200) return txRes;
     if (txRes.isNew && this.hooks.scheduleAlarm) await this.hooks.scheduleAlarm(now + VAULT_WRITE_EVENT_RETENTION_MS);
-    const pushTokens = txRes.isNew ? await this.hooks.approverPushTokens(input.tenant) : [];
+    const pushTokens = txRes.isNew && txRes.shouldPush ? await this.hooks.approverPushTokens(tenant) : [];
     return { status: 200, body: txRes.body, eventId: txRes.eventId, pushTokens, gateway: input.gateway };
   }
 
@@ -574,7 +656,7 @@ export class LeaseCore {
       for (const [key, rec] of await txn.list<LeaseRecord>({ prefix: LEASE_PREFIX })) {
         if (rec.expiresAt <= now) del.push(key); else track(rec.expiresAt);
       }
-      for (const prefix of [LRATE_PREFIX, DWPUSH_PREFIX]) {
+      for (const prefix of [LRATE_PREFIX, DWPUSH_PREFIX, VWRATE_PREFIX, VWPUSH_PREFIX]) {
         for (const [key, arr] of await txn.list<number[]>({ prefix })) {
           const filtered = arr.filter((t) => t > cutoff);
           if (filtered.length === 0) del.push(key);
@@ -586,6 +668,9 @@ export class LeaseCore {
       }
       for (const [key, ev] of await txn.list<VaultWriteEventRecord>({ prefix: VWE_PREFIX })) {
         if (ev.expiresAt <= now) del.push(key); else track(ev.expiresAt);
+      }
+      for (const [key, rec] of await txn.list<VaultWriteRequestRecord>({ prefix: VWR_PREFIX })) {
+        if (rec.expiresAt <= now) del.push(key); else track(rec.expiresAt);
       }
       const touchedTenants = new Set<string>();
       for (const [key, ticket] of await txn.list<DiskWriteTicketRecord>({ prefix: DWT_PREFIX })) {

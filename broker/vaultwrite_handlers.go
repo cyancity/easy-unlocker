@@ -2,8 +2,10 @@ package broker
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/cyancity/easy-unlocker/internal/protocol"
 )
@@ -17,6 +19,28 @@ func (s *Server) sendVaultWritePush(tenant, eventID string) {
 	_ = s.push(ctx, tenant, Notification{Kind: "vault_write", EventID: eventID})
 }
 
+func (s *Server) vaultWriteAuditFacts(tenant, requesterDeviceID string) vaultWriteAuditFacts {
+	facts := vaultWriteAuditFacts{}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if vault, ok := s.vaults[tenant]; ok {
+		facts.VaultExists = true
+		facts.CurrentVaultRev = vault.Rev
+	}
+	if requesterDeviceID == "" {
+		return facts
+	}
+	now := time.Now().UTC()
+	for _, device := range s.devices {
+		if device.ID == requesterDeviceID && device.tenant() == tenant && device.role() == deviceRoleRequester && device.ExpiresAt.After(now) {
+			facts.RequesterDeviceKnown = true
+			facts.RequesterDeviceName = device.Name
+			break
+		}
+	}
+	return facts
+}
+
 func (s *Server) handleVaultWriteAudit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, protocol.Response{Status: protocol.StatusFailed, Message: "method not allowed"})
@@ -27,12 +51,19 @@ func (s *Server) handleVaultWriteAudit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "approver device required"})
 		return
 	}
-	var req protocol.VaultWriteAuditRequest
-	if err := decodeJSON(r, &req); err != nil {
+	defer r.Body.Close()
+	raw, readErr := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
+	if readErr != nil || len(raw) > maxRequestBody {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid vault-write audit body"})
 		return
 	}
-	status, body, eventID, shouldPush := s.leases.recordVaultWriteAudit(writer.tenant(), writer, req)
+	req, decodeErr := protocol.DecodeVaultWriteAuditJSON(raw)
+	if decodeErr != nil {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid vault-write audit body"})
+		return
+	}
+	facts := s.vaultWriteAuditFacts(writer.tenant(), req.RequesterDeviceID)
+	status, body, eventID, shouldPush := s.leases.recordVaultWriteAudit(writer.tenant(), writer, req, facts)
 	if status == http.StatusOK && eventID != "" {
 		_ = s.audit.Record(AuditEvent{
 			Event:     "vault_write_recorded",

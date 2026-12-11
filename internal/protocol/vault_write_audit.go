@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,10 +13,16 @@ const (
 	// overwrite remains phone-approved and does not need an after-the-fact alert.
 	VaultWriteActionAdded = "added"
 
-	// Vault-write audit uses the same retention/storage bounds as disk-write audit.
-	// These are retention bounds, not write approval quotas.
-	VaultWriteEventRetentionSeconds = DiskWriteEventRetentionSeconds
-	MaxVaultWriteEventsPerTenant    = MaxDiskWriteEventsPerTenant
+	// Vault-write audit uses the same time retention as disk-write audit, but
+	// keeps more metadata events and a separate request_id index so a burst cannot
+	// immediately erase either the user-visible alert or idempotency state.
+	VaultWriteEventRetentionSeconds      = DiskWriteEventRetentionSeconds
+	MaxVaultWriteEventsPerTenant         = 200
+	VaultWriteRequestIDRetentionSeconds  = DiskWriteEventRetentionSeconds
+	MaxVaultWriteRequestIDsPerTenant     = 1000
+	MaxVaultWriteAuditPerDevicePerMinute = 30
+	MaxVaultWritePushPerTenantPerMinute  = 10
+	VaultWriteMaxFutureSkewSeconds       = 300
 
 	maxVaultWriteAuditRev = 1<<53 - 1
 )
@@ -59,8 +66,7 @@ type VaultWriteEventListResponse struct {
 }
 
 func validateVaultWriteAuditText(name, value string, maxBytes int, required bool) error {
-	trimmed := TrimSpaceOrFormat(value)
-	if trimmed == "" {
+	if value == "" {
 		if required {
 			return fmt.Errorf("%s is required", name)
 		}
@@ -74,7 +80,30 @@ func validateVaultWriteAuditText(name, value string, maxBytes int, required bool
 			return fmt.Errorf("%s contains control or format characters", name)
 		}
 	}
+	if TrimSpaceOrFormat(value) == "" {
+		return fmt.Errorf("%s must not be whitespace-only", name)
+	}
 	return nil
+}
+
+var allowedVaultWriteAuditKeys = map[string]bool{
+	"request_id": true, "item": true, "field": true, "action": true,
+	"vault_item_id": true, "vault_rev": true,
+	"requester_device_id": true, "requester_device_name": true, "written_at": true,
+}
+
+// DecodeVaultWriteAuditJSON strictly decodes the audit endpoint body. Key case is
+// significant and vault_rev keeps encoding/json's integer-only representation rules
+// (1.0 and 1e2 are rejected), matching the Worker lexical check.
+func DecodeVaultWriteAuditJSON(raw []byte) (VaultWriteAuditRequest, error) {
+	if _, err := ParseStrictJSONObject(raw, allowedVaultWriteAuditKeys); err != nil {
+		return VaultWriteAuditRequest{}, err
+	}
+	var req VaultWriteAuditRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return VaultWriteAuditRequest{}, err
+	}
+	return req, nil
 }
 
 // Validate checks POST /v1/audit/vault-write. Audit events are broker-visible
@@ -82,6 +111,9 @@ func validateVaultWriteAuditText(name, value string, maxBytes int, required bool
 func (r VaultWriteAuditRequest) Validate() error {
 	if err := validateVaultWriteAuditText("request_id", r.RequestID, 128, true); err != nil {
 		return err
+	}
+	if TrimSpaceOrFormat(r.RequestID) != r.RequestID {
+		return errors.New("request_id must not have leading or trailing whitespace")
 	}
 	if err := validateVaultWriteAuditText("item", r.Item, 200, true); err != nil {
 		return err
@@ -109,6 +141,9 @@ func (r VaultWriteAuditRequest) Validate() error {
 	}
 	if err := validateVaultWriteAuditText("requester_device_name", r.RequesterDeviceName, 128, false); err != nil {
 		return err
+	}
+	if r.RequesterDeviceName != "" && r.RequesterDeviceID == "" {
+		return errors.New("requester_device_name requires requester_device_id")
 	}
 	if r.WrittenAt != "" {
 		if _, ok := ParseStrictRFC3339(r.WrittenAt); !ok {

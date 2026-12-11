@@ -41,47 +41,54 @@ type pendingResultRecord struct {
 }
 
 type leasePersistedSnapshot struct {
-	Leases           map[string]leaseRecord           `json:"leases,omitempty"`
-	Tickets          map[string]diskWriteTicketRecord `json:"tickets,omitempty"`
-	Events           map[string]diskWriteEventRecord  `json:"events,omitempty"`
-	VaultWriteEvents map[string]vaultWriteEventRecord `json:"vault_write_events,omitempty"`
+	Leases             map[string]leaseRecord             `json:"leases,omitempty"`
+	Tickets            map[string]diskWriteTicketRecord   `json:"tickets,omitempty"`
+	Events             map[string]diskWriteEventRecord    `json:"events,omitempty"`
+	VaultWriteEvents   map[string]vaultWriteEventRecord   `json:"vault_write_events,omitempty"`
+	VaultWriteRequests map[string]vaultWriteRequestRecord `json:"vault_write_requests,omitempty"`
 }
 
 type leaseState struct {
-	mu               sync.Mutex
-	file             string
-	leases           map[string]leaseRecord
-	tickets          map[string]*diskWriteTicketRecord
-	events           map[string]diskWriteEventRecord
-	vaultWriteEvents map[string]vaultWriteEventRecord
-	unlockRate       map[string][]time.Time
-	dwPushRate       map[string][]time.Time
-	pendingResults   map[string]*pendingResultRecord
-	closed           bool
-	nowFn            func() time.Time
-	unconfirmedDelay time.Duration
-	ticketTTL        time.Duration
-	eventRetention   time.Duration
-	rateWindow       time.Duration
-	onUnconfirmed    func(tenant, eventID string)
+	mu                 sync.Mutex
+	file               string
+	leases             map[string]leaseRecord
+	tickets            map[string]*diskWriteTicketRecord
+	events             map[string]diskWriteEventRecord
+	vaultWriteEvents   map[string]vaultWriteEventRecord
+	vaultWriteRequests map[string]vaultWriteRequestRecord
+	unlockRate         map[string][]time.Time
+	dwPushRate         map[string][]time.Time
+	vwAuditRate        map[string][]time.Time
+	vwPushRate         map[string][]time.Time
+	pendingResults     map[string]*pendingResultRecord
+	closed             bool
+	nowFn              func() time.Time
+	unconfirmedDelay   time.Duration
+	ticketTTL          time.Duration
+	eventRetention     time.Duration
+	rateWindow         time.Duration
+	onUnconfirmed      func(tenant, eventID string)
 }
 
 func newLeaseState(file string, onUnconfirmed func(tenant, eventID string)) *leaseState {
 	return &leaseState{
-		file:             strings.TrimSpace(file),
-		leases:           make(map[string]leaseRecord),
-		tickets:          make(map[string]*diskWriteTicketRecord),
-		events:           make(map[string]diskWriteEventRecord),
-		vaultWriteEvents: make(map[string]vaultWriteEventRecord),
-		unlockRate:       make(map[string][]time.Time),
-		dwPushRate:       make(map[string][]time.Time),
-		pendingResults:   make(map[string]*pendingResultRecord),
-		nowFn:            func() time.Time { return time.Now().UTC() },
-		unconfirmedDelay: time.Duration(protocol.DiskWriteUnconfirmedDelaySeconds) * time.Second,
-		ticketTTL:        time.Duration(protocol.DiskWriteTicketTTLSeconds) * time.Second,
-		eventRetention:   time.Duration(protocol.DiskWriteEventRetentionSeconds) * time.Second,
-		rateWindow:       time.Minute,
-		onUnconfirmed:    onUnconfirmed,
+		file:               strings.TrimSpace(file),
+		leases:             make(map[string]leaseRecord),
+		tickets:            make(map[string]*diskWriteTicketRecord),
+		events:             make(map[string]diskWriteEventRecord),
+		vaultWriteEvents:   make(map[string]vaultWriteEventRecord),
+		vaultWriteRequests: make(map[string]vaultWriteRequestRecord),
+		unlockRate:         make(map[string][]time.Time),
+		dwPushRate:         make(map[string][]time.Time),
+		vwAuditRate:        make(map[string][]time.Time),
+		vwPushRate:         make(map[string][]time.Time),
+		pendingResults:     make(map[string]*pendingResultRecord),
+		nowFn:              func() time.Time { return time.Now().UTC() },
+		unconfirmedDelay:   time.Duration(protocol.DiskWriteUnconfirmedDelaySeconds) * time.Second,
+		ticketTTL:          time.Duration(protocol.DiskWriteTicketTTLSeconds) * time.Second,
+		eventRetention:     time.Duration(protocol.DiskWriteEventRetentionSeconds) * time.Second,
+		rateWindow:         time.Minute,
+		onUnconfirmed:      onUnconfirmed,
 	}
 }
 
@@ -193,6 +200,13 @@ func (l *leaseState) loadLeases() {
 		ev.ID = id
 		l.vaultWriteEvents[id] = ev
 	}
+	for key, rec := range snap.VaultWriteRequests {
+		if !rec.ExpiresAt.After(now) || key == "" {
+			dirty = true
+			continue
+		}
+		l.vaultWriteRequests[key] = rec
+	}
 	for reqID, tk := range snap.Tickets {
 		if !tk.ExpiresAt.After(now) || reqID == "" {
 			dirty = true
@@ -224,10 +238,11 @@ func (l *leaseState) saveLeasesLocked() error {
 		return err
 	}
 	snap := leasePersistedSnapshot{
-		Leases:           l.leases,
-		Tickets:          make(map[string]diskWriteTicketRecord, len(l.tickets)),
-		Events:           l.events,
-		VaultWriteEvents: l.vaultWriteEvents,
+		Leases:             l.leases,
+		Tickets:            make(map[string]diskWriteTicketRecord, len(l.tickets)),
+		Events:             l.events,
+		VaultWriteEvents:   l.vaultWriteEvents,
+		VaultWriteRequests: l.vaultWriteRequests,
 	}
 	for k, v := range l.tickets {
 		copyTk := *v

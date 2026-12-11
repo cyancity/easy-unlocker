@@ -50,12 +50,12 @@
 |---|---|---|
 | `GET /v1/device/pending` | approver | 本租户 pending 列表（PendingView[]） |
 | `POST /v1/decision/{id}` | approver **或** body `sig` | `{decision: "approve"\|"deny", sig?, payload?, lease_grants?}` → `{status:"accepted"}`。带 `lease_grants` 时仅允许 `decision="approve"` + approver 设备令牌（禁 `sig`）+ `pending.mode="write"` + `pending.delivery="ephemeral"` + `pending.item!="#items"` + `pending.device_id!=""` + `v2.` 密封载荷 + `1..16` 条 + `1..2592000s`（单租户活跃上限 256，单设备上限 64）；批准落盘请求（`mode="write"` 且 `delivery!="ephemeral"`）自动签发一次性 5 分钟落盘票据并排 30 秒未回报兜底闹钟 |
-| `POST /v1/audit/vault-write` | approver 设备令牌 | `{request_id, item, field, action:"added", vault_item_id?, vault_rev, requester_device_id?, requester_device_name?, written_at?}` → `200 {status:"ok", event_id}` / `400`。批准端在**新增条目**入库后上报元数据审计；不得携带值、文件名或内容。`request_id` 幂等（重试返回原 event、不重复推送）；目前只接受 `added`，覆盖仍走手机批准 |
+| `POST /v1/audit/vault-write` | approver 设备令牌 | `{request_id, item, field, action:"added", vault_item_id?, vault_rev, requester_device_id?, requester_device_name?, written_at?}` → `200 {status:"ok", event_id}` / `400` / `409` / `429`。批准端在**新增条目**入库后上报元数据审计；不得携带值、文件名或内容。`request_id` 幂等（重试返回原 event、不重复推送），但同一 ID 携带不同 `item`/`field`/`vault_item_id`/`vault_rev` 返回 `409`；Broker 交叉核验 vault 已存在、`vault_rev<=当前 rev`、请求设备属于本租户并用设备表 canonical name 覆盖上报名，`written_at` 不得超前服务端 5 分钟；每设备每租户 30 次/分。目前只接受 `added`，覆盖仍走手机批准 |
 | `GET /v1/leases` | approver | 可选 `?device_id=` → `{leases:[...]}`。返回本租户活跃租约元数据，**永不返回 `broker_share`** |
 | `POST /v1/leases/revoke` | approver | `{id?, device_id?, vault_item_id?, all?}` → `{status:"ok", revoked}`。至少提供一个选择器，立即永久销毁匹配租约的 `broker_share` |
 | `GET /v1/device/disk-write-events` | approver | → `{events:[...]}`。返回本租户最近 7 天最多 50 条落盘审计事件（倒序） |
 | `GET /v1/device/disk-write-events/{id}` | approver | → `DiskWriteEvent` / `404`。单条落盘审计事件详情（供推送后台拉取与详情页） |
-| `GET /v1/device/vault-write-events` | approver | → `{events:[...]}`。返回本租户最近 7 天最多 50 条保险库新增写入审计事件（倒序）；存储上限不是写入审批配额 |
+| `GET /v1/device/vault-write-events` | approver | → `{events:[...]}`。返回本租户最近 7 天最多 200 条保险库新增写入审计事件（倒序）；存储上限不是写入审批配额。`request_id` 幂等索引另外保留 7 天、每租户最多 1000 条，避免事件列表驱逐后重复推送 |
 | `GET /v1/device/vault-write-events/{id}` | approver | → `VaultWriteEvent` / `404`。单条保险库新增写入审计详情（供推送后台拉取与详情页） |
 | `POST /v1/device/pair` | pairing token | `{name, vault_id?}` → `{device_token, name}`。approver 上岗入口 |
 | `POST /v1/device/pair-code` | approver | `{role?: "requester"\|"approver"}` → `{code, expires_at}`（10 分钟，一次性）。省略 role = `requester`；`approver` 码配出批准端设备（桌面/第二台手机），不触发换机独占 |
@@ -218,7 +218,7 @@ wire  = "v2." + b64url( eph_pub[32] | nonce[12] | ct )
 - approver 注册 `push-token` 后，新请求触发 FCM：`{request_id, approve_sig, deny_sig}`，**只发同租户设备**；`#bundle` 请求不携带 `approve_sig`（禁用通知栏直批）
 - 推送式接入触发 FCM：`{kind: "join", join_request_id, gateway}`（不向 FCM 传设备名或来源 IP），无通知栏直批签名，用户点进 App 核对 6 位 SAS 校验码（`SHA-256("eu-join/v2" | session | pub | broker_nonce)` 前 6 位十进制）后生物识别批准；同一链接下出现相同校验码或相同设备名的多条申请时，手机端显示警告提示
 - 落盘审计触发 FCM（方案 N2）：**data-only 高优推送**（`android.priority = "HIGH"`，不带 `notification` 块），`data` 仅含 `{kind: "disk_write", event_id, gateway}`，**零敏感路径/条目名/设备名经过 Google FCM**，由手机端凭 `GET /v1/device/disk-write-events/{id}` 拉取详情；每租户 10 次/分推送限流（超限事件仍入库）；落盘批准后 30 秒内若 CLI 未回报，Broker 闹钟自动生成 `status="unconfirmed"` 兜底事件并推送
-- 保险库新增写入审计同样触发 **data-only 高优推送**，`data` 仅含 `{kind: "vault_write", event_id, gateway}`；详情只能由 approver 凭 `GET /v1/device/vault-write-events/{id}` 拉取。新增写入告警不做推送配额（避免靠刷屏压住后续告警），只按 7 天/每租户 50 条做审计存储保留上限
+- 保险库新增写入审计同样触发 **data-only 高优推送**，`data` 仅含 `{kind: "vault_write", event_id, gateway}`；详情只能由 approver 凭 `GET /v1/device/vault-write-events/{id}` 拉取。每租户直推上限 10 次/分：超限事件仍完整入库，并随已收到的告警入口/详情列表合并呈现，不用 HIGH 优 FCM 逐条轰炸；审计事件按 7 天/每租户 200 条保留
 - 无 FCM 时 App 前台 3s 轮询 `GET /v1/device/pending` 与 `GET /v1/device/join-requests` 兜底
 
 ## 8. Broker 视野（威胁模型）

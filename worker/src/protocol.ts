@@ -439,9 +439,10 @@ const ALLOWED_VAULT_WRITE_AUDIT_KEYS = new Set([
 ]);
 
 function auditTextError(name: string, value: string, maxBytes: number, required: boolean): string {
-  if (trimSpaceOrFormat(value) === "") return required ? `${name} is required` : "";
+  if (value === "") return required ? `${name} is required` : "";
   if (utf8Bytes(value) > maxBytes) return `${name} is too long`;
   if (CONTROL_OR_FORMAT_RE.test(value)) return `${name} contains control or format characters`;
+  if (trimSpaceOrFormat(value) === "") return `${name} must not be whitespace-only`;
   return "";
 }
 
@@ -466,6 +467,7 @@ export function validateVaultWriteAudit(body: unknown): string {
   if (!requestId.ok) return "request_id must be a string";
   const requestIdErr = auditTextError("request_id", requestId.value, 128, true);
   if (requestIdErr !== "") return requestIdErr;
+  if (trimSpaceOrFormat(requestId.value) !== requestId.value) return "request_id must not have leading or trailing whitespace";
   const item = optStr(obj.item);
   if (!item.ok) return "item must be a string";
   const itemErr = auditTextError("item", item.value, 200, true);
@@ -491,6 +493,7 @@ export function validateVaultWriteAudit(body: unknown): string {
   if (!requesterName.ok) return "requester_device_name must be a string";
   const requesterNameErr = auditTextError("requester_device_name", requesterName.value, 128, false);
   if (requesterNameErr !== "") return requesterNameErr;
+  if (requesterName.value !== "" && requesterId.value === "") return "requester_device_name requires requester_device_id";
   const writtenAt = optStr(obj.written_at);
   if (!writtenAt.ok) return "written_at must be a string";
   if (writtenAt.value !== "" && !isStrictRFC3339(writtenAt.value)) return "written_at must be RFC3339";

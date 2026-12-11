@@ -323,6 +323,12 @@ func (l *leaseState) pruneExpired(now time.Time) []diskWriteAlert {
 	for k, hits := range l.dwPushRate {
 		saveRateHits(l.dwPushRate, k, pruneWindow(hits, cutoff))
 	}
+	for k, hits := range l.vwAuditRate {
+		saveRateHits(l.vwAuditRate, k, pruneWindow(hits, cutoff))
+	}
+	for k, hits := range l.vwPushRate {
+		saveRateHits(l.vwPushRate, k, pruneWindow(hits, cutoff))
+	}
 	for id, ev := range l.events {
 		if !ev.ExpiresAt.After(now) {
 			delete(l.events, id)
@@ -332,6 +338,12 @@ func (l *leaseState) pruneExpired(now time.Time) []diskWriteAlert {
 	for id, ev := range l.vaultWriteEvents {
 		if !ev.ExpiresAt.After(now) {
 			delete(l.vaultWriteEvents, id)
+			dirty = true
+		}
+	}
+	for key, rec := range l.vaultWriteRequests {
+		if !rec.ExpiresAt.After(now) {
+			delete(l.vaultWriteRequests, key)
 			dirty = true
 		}
 	}

@@ -265,6 +265,95 @@
         "vault_rev": 1
       },
       "expect_ok": false
+    },
+    {
+      "name": "whitespace_only_vault_item_id",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": " ​\t",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "nul_in_vault_item_id",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item\u0000id",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "bidi_in_requester_device_name",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "dev‮name",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "request_id_edge_whitespace",
+      "expect_ok": false,
+      "body": {
+        "request_id": " req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "oversized_whitespace_vault_item_id",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "                                                                                                                                 ",
+        "vault_rev": 3,
+        "requester_device_id": "dev-1",
+        "requester_device_name": "build box",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
+    },
+    {
+      "name": "requester_name_without_verifiable_id",
+      "expect_ok": false,
+      "body": {
+        "request_id": "req-1",
+        "item": "android-google-services",
+        "field": "note",
+        "action": "added",
+        "vault_item_id": "item-1",
+        "vault_rev": 3,
+        "requester_device_name": "unverifiable",
+        "written_at": "2026-12-11T16:00:00Z"
+      }
     }
   ]
 }
