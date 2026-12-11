@@ -1,181 +1,32 @@
 package io.github.cyancity.easyunlocker.ui
 
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.cyancity.easyunlocker.UiState
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
-import io.github.cyancity.easyunlocker.data.AutoLockTimeout
-import io.github.cyancity.easyunlocker.data.VaultField
-import io.github.cyancity.easyunlocker.data.VaultItem
-
-@Composable
-fun ItemPane(
-    item: VaultItem,
-    autoLock: AutoLockTimeout,
-    onBack: () -> Unit,
-    onMenu: () -> Unit,
-    onCopy: (String) -> Unit,
-) {
-    Column(Modifier.fillMaxSize()) {
-        AppBar(item.name, onBack, trailing = { IconBtn(UnlockerIcons.More, "更多操作", onMenu) })
-        Column(
-            Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = Dimens.page)
-                .verticalScroll(rememberScrollState())
-                .padding(top = 12.dp, bottom = 20.dp),
-        ) {
-            if (item.aliases.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    item.aliases.forEach { Chip("别名 $it") }
-                }
-            }
-            ValueSection("密码", item.secret) { onCopy(VaultField.PASSWORD) }
-            ValueSection("备注", item.note) { onCopy(VaultField.NOTE) }
-            val ca = remember(item.note, item.secret) {
-                OpenSshKey.parseOrNull(item.note) ?: OpenSshKey.parseOrNull(item.secret)
-            }
-            if (ca != null) {
-                CaKeySection(ca)
-            }
-            Text(
-                "${autoLock.hint} · 已屏蔽截屏",
-                color = Tokens.muted,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(top = 14.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ValueSection(label: String, value: String, onCopy: () -> Unit) {
-    val empty = value.isBlank()
-    Row(
-        Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(label.uppercase(), color = Tokens.muted, fontFamily = FontFamily.Monospace, fontSize = 11.sp, letterSpacing = 1.1.sp)
-        if (!empty) CopyChip(onCopy)
-    }
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(Dimens.rCard))
-            .background(Tokens.surface)
-            .border(1.dp, Tokens.border, RoundedCornerShape(Dimens.rCard))
-            .padding(horizontal = 16.dp, vertical = 16.dp),
-    ) {
-        Text(
-            if (empty) "--" else value,
-            color = if (empty) Tokens.muted else Tokens.fg,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 15.sp,
-            lineHeight = 23.sp,
-            letterSpacing = 0.15.sp,
-        )
-    }
-}
-
-/**
- * 条目里存着 OpenSSH ed25519 私钥时，它就能当 SSH CA 用。这里给出 CA 公钥——
- * 把这行加到目标机的 TrustedUserCAKeys，`easyGet ssh <这条>` 就能签证书登录。
- * 公钥不是秘密，复制走普通剪贴板、不做 30 秒清空。
- */
-@Composable
-private fun CaKeySection(ca: OpenSshKey.Private) {
-    val clipboard = LocalClipboardManager.current
-    Row(
-        Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text("SSH CA 公钥", color = Tokens.muted, fontFamily = FontFamily.Monospace, fontSize = 11.sp, letterSpacing = 1.1.sp)
-        CopyChip { clipboard.setText(AnnotatedString(ca.authorizedLine())) }
-    }
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(Dimens.rCard))
-            .background(Tokens.accentQuiet)
-            .border(1.dp, Tokens.border, RoundedCornerShape(Dimens.rCard))
-            .padding(horizontal = 16.dp, vertical = 16.dp),
-    ) {
-        Column {
-            Text(
-                ca.authorizedLine(),
-                color = Tokens.fg,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                lineHeight = 18.sp,
-            )
-            Text(
-                ca.fingerprint(),
-                color = Tokens.muted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(top = 6.dp),
-            )
-            Text(
-                "把上面那行放进目标机的 TrustedUserCAKeys 文件，这条目就能给 easyGet ssh 签证书。",
-                color = Tokens.muted,
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun CopyChip(onClick: () -> Unit) {
-    val shape = RoundedCornerShape(999.dp)
-    Box(
-        Modifier
-            .clip(shape)
-            .background(Tokens.raised)
-            .border(1.dp, Tokens.borderStrong, shape)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 5.dp)
-            .focusRing(999.dp),
-    ) {
-        Text("复制", color = Tokens.accentText, fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = W650)
-    }
-}
 
 @Composable
 fun EditPane(

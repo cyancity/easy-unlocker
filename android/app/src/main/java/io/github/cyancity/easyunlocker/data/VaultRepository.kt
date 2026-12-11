@@ -317,6 +317,18 @@ class VaultRepository internal constructor(
         }))
     }
 
+    /** 只改条目 extra（用途、排序首字母这类桌面元数据），名字、值、别名不动；没变就不写盘。 */
+    @Synchronized
+    fun updateExtra(id: String, transform: (Map<String, String>) -> Map<String, String>) {
+        val vault = cache ?: error("locked")
+        val existing = vault.items.firstOrNull { it.id == id } ?: error("这条凭据已经不在了")
+        val next = transform(existing.extra)
+        if (next == existing.extra) return
+        save(vault.copy(items = vault.items.map {
+            if (it.id == id) it.copy(extra = next, updatedAt = nextStamp(vault, id)) else it
+        }))
+    }
+
     @Synchronized
     fun delete(id: String) {
         val vault = cache ?: error("locked")
