@@ -112,6 +112,20 @@
     }
     return "";
   };
+  const cleanAliases = (name, rawList) => {
+    const out = [];
+    const seen = new Set([name.toLowerCase()]);
+    for (const raw of rawList || []) {
+      const a = String(raw || "").trim();
+      if (!a) continue;
+      const low = a.toLowerCase();
+      if (seen.has(low)) continue;
+      if (out.length >= 32) throw new Error("别名数量不能超过 32 个");
+      seen.add(low);
+      out.push(a);
+    }
+    return out;
+  };
 
   const legacy = {
     ConsumeStartupNotice: () => Promise.resolve(""),
@@ -214,12 +228,16 @@
       for (const k of Object.keys(fields)) {
         if (!VALUE_KEYS.has(k) && !META_KEYS.includes(k)) return Promise.reject(new Error(`不支持的字段「${k}」`));
       }
-      const aliases = Array.isArray(inp.aliases) ? [...new Set(inp.aliases.map((a) => String(a || "").trim()).filter((a) => a && a.toLowerCase() !== name.toLowerCase()))] : [];
+      let aliases = [];
+      if (Array.isArray(inp.aliases)) {
+        try { aliases = cleanAliases(name, inp.aliases); } catch (e) { return Promise.reject(e); }
+      }
       const dup = checkDup(name, aliases, null);
       if (dup) return Promise.reject(new Error(dup));
       const secret = String(fields.secret || "");
       const note = String(fields.note || "");
       const recovery = parseRecovery(fields.recovery);
+      if (recovery.length > 256) return Promise.reject(new Error("恢复码条数不能超过 256 条"));
       if (!secret.trim() && !note.trim() && recovery.length === 0) return Promise.reject(new Error("密码、备注或恢复码至少填一项"));
       const meta = { name, aliases, category, has_value: secret !== "", has_note: note !== "", tail: tailOf(category, secret) };
       for (const k of META_KEYS) if (fields[k] && String(fields[k]).trim()) meta[k] = String(fields[k]).trim();
@@ -240,9 +258,12 @@
       if (nextName.startsWith("#")) return Promise.reject(new Error("条目名不合法"));
       const nextCat = inp.category != null && String(inp.category).trim() ? String(inp.category).trim() : existing.category;
       if (nextCat && !VALID_CATS.has(nextCat)) return Promise.reject(new Error("无效的凭据类别"));
-      const nextAliases = Array.isArray(inp.aliases)
-        ? [...new Set(inp.aliases.map((a) => String(a || "").trim()).filter((a) => a && a.toLowerCase() !== nextName.toLowerCase()))]
-        : (existing.aliases || []).filter((a) => a.toLowerCase() !== nextName.toLowerCase());
+      let nextAliases;
+      if (Array.isArray(inp.aliases)) {
+        try { nextAliases = cleanAliases(nextName, inp.aliases); } catch (e) { return Promise.reject(e); }
+      } else {
+        nextAliases = (existing.aliases || []).filter((a) => a.toLowerCase() !== nextName.toLowerCase());
+      }
       const dup = checkDup(nextName, nextAliases, existing);
       if (dup) return Promise.reject(new Error(dup));
       const fields = inp.fields || {};
@@ -254,10 +275,13 @@
         note: existing.has_note ? "演示备注，不是真实内容" : "",
         recovery: null,
       };
+      const hasRecoveryField = Object.prototype.hasOwnProperty.call(fields, "recovery");
       const secret = Object.prototype.hasOwnProperty.call(fields, "secret") ? String(fields.secret || "") : prevSec.secret;
       const note = Object.prototype.hasOwnProperty.call(fields, "note") ? String(fields.note || "") : prevSec.note;
-      const recovery = Object.prototype.hasOwnProperty.call(fields, "recovery") ? parseRecovery(fields.recovery) : (prevSec.recovery || []);
-      if (!secret.trim() && !note.trim() && recovery.length === 0 && !existing.recovery_total) return Promise.reject(new Error("密码、备注或恢复码至少保留一项"));
+      const recovery = hasRecoveryField ? parseRecovery(fields.recovery) : (prevSec.recovery || []);
+      if (recovery.length > 256) return Promise.reject(new Error("恢复码条数不能超过 256 条"));
+      const hasExistingRecovery = !hasRecoveryField && (existing.recovery_total > 0);
+      if (!secret.trim() && !note.trim() && recovery.length === 0 && !hasExistingRecovery) return Promise.reject(new Error("密码、备注或恢复码至少保留一项"));
       const oldName = existing.name;
       existing.name = nextName;
       existing.aliases = nextAliases;

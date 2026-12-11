@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func ptrStr(s string) *string { return &s }
@@ -241,5 +246,296 @@ func TestAddItemRevConflictMergeRetryAndTombstoneNoResurrection(t *testing.T) {
 	}
 	if fb.currentVault().Blob != beforeBlob || strings.Contains(strings.Join(itemNames(t, app), ","), "WILL_FAIL") {
 		t.Fatal("double conflict must not overwrite remote or local vault")
+	}
+}
+
+// Regression F1: requireClient/requireApprover must run after syncMu.Lock() so concurrent
+// Unpair/re-pair + Unlock(Vault B) never uploads Vault B ciphertext to old Broker A.
+func TestRegressionF1_RepairedBeforeSyncMuNeverUploadsToOldBroker(t *testing.T) {
+	isolateConfig(t)
+	brokerA := newFakeBroker(t)
+	brokerA.revMode = "json"
+	blobA := sealTestBlob(t, testVaultKey, `{"vault_id":"vault-A","items":[{"id":"a1","name":"A_ITEM","aliases":[],"secret":"sa","note":""}]}`)
+	brokerA.setVault(blobA, "wrap-A")
+
+	brokerB := newFakeBroker(t)
+	brokerB.revMode = "json"
+	keyB := []byte("fedcba9876543210fedcba9876543210")
+	blobB := sealTestBlob(t, keyB, `{"vault_id":"vault-B","items":[{"id":"b1","name":"B_SECRET_ITEM","aliases":[],"secret":"sb-confidential","note":""}]}`)
+	brokerB.setVault(blobB, "wrap-B")
+
+	app := unlockedTestApp(t, brokerA.URL(), blobA)
+	app.cached.Rev = 1
+
+	app.syncMu.Lock()
+	var wg sync.WaitGroup
+	var addErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, addErr = app.AddItem(ManualItemInput{
+			Name: "B_NEW_ITEM", Category: "api",
+			Fields: map[string]string{"secret": "sk-vault-B-secret"},
+		})
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	plainB, err := decryptVault(blobB, keyB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	app.epoch++
+	app.vault.clear()
+	app.cfg = config{BrokerURL: brokerB.URL(), Token: fbApproverToken, Role: "approver"}
+	app.cached = vaultCache{Blob: blobB, Wrap: "wrap-B", UpdatedAt: "2026-12-11T01:00:00Z", Rev: 1}
+	app.vault = &vault{key: append([]byte(nil), keyB...), plain: plainB, blob: blobB}
+	app.mu.Unlock()
+
+	app.syncMu.Unlock()
+	wg.Wait()
+
+	if len(brokerA.putBodies()) != 0 {
+		t.Fatalf("F1: Vault B ciphertext leaked to old Broker A (puts=%d, addErr=%v)", len(brokerA.putBodies()), addErr)
+	}
+}
+
+// Regression F3 (Desktop): 409 conflict replays on latest remote for partial UpdateItem,
+// UpdateItem vs remote deletion tombstone, and ImportEnvCommit PolicySkip.
+func TestRegressionF3_DesktopConflictReplaysPreservingRotationTombstoneAndImportPolicy(t *testing.T) {
+	t.Run("PartialUpdatePreservesPhoneRotation", func(t *testing.T) {
+		isolateConfig(t)
+		fb := newFakeBroker(t)
+		fb.revMode = "json"
+		v1 := `{"vault_id":"v-rot","items":[{"id":"2","name":"OPENAI_API_KEY","aliases":["openai"],"secret":"sk-OLD-REVOKED-SECRET","note":"","updated_at":100,"category":"api","purpose":"old"}]}`
+		v2 := `{"vault_id":"v-rot","items":[{"id":"2","name":"OPENAI_API_KEY","aliases":["openai"],"secret":"sk-NEW-ROTATED-ON-PHONE","note":"","updated_at":` + strconvI(time.Now().UnixMilli()-1000) + `,"category":"api","purpose":"old"}]}`
+		blob1, blob2 := sealTestBlob(t, testVaultKey, v1), sealTestBlob(t, testVaultKey, v2)
+		fb.setVault(blob1, "wrap-1")
+		app := unlockedTestApp(t, fb.URL(), blob1)
+		app.cached.Rev = 1
+
+		fb.conflictsLeft = 1
+		fb.onConflict = func(f *fakeBroker) {
+			f.vault = &vaultPayload{Blob: blob2, Wrap: "wrap-1", UpdatedAt: "2026-12-11T01:00:00Z"}
+			f.rev = 2
+		}
+		meta, err := app.UpdateItem("OPENAI_API_KEY", ManualItemInput{Purpose: ptrStr("生产环境推理")})
+		if err != nil {
+			t.Fatalf("UpdateItem failed: %v", err)
+		}
+		doc := openTestBlob(t, testVaultKey, fb.currentVault().Blob)
+		item := doc["items"].([]any)[0].(map[string]any)
+		if item["secret"] != "sk-NEW-ROTATED-ON-PHONE" || meta.Tail != "HONE" || meta.Purpose != "生产环境推理" {
+			t.Fatalf("F3: phone secret rotation rolled back: secret=%v meta=%+v", item["secret"], meta)
+		}
+	})
+
+	t.Run("UpdateOnDeletedItemDoesNotResurrectTombstone", func(t *testing.T) {
+		isolateConfig(t)
+		fb := newFakeBroker(t)
+		fb.revMode = "json"
+		v1 := `{"vault_id":"v-tomb","items":[{"id":"2","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-1","note":"","updated_at":100,"category":"api"}]}`
+		deletedAt := time.Now().UnixMilli() - 5000
+		v2 := `{"vault_id":"v-tomb","items":[],"deleted":{"2":` + strconvI(deletedAt) + `}}`
+		blob1, blob2 := sealTestBlob(t, testVaultKey, v1), sealTestBlob(t, testVaultKey, v2)
+		fb.setVault(blob1, "wrap-1")
+		app := unlockedTestApp(t, fb.URL(), blob1)
+		app.cached.Rev = 1
+
+		fb.conflictsLeft = 1
+		fb.onConflict = func(f *fakeBroker) {
+			f.vault = &vaultPayload{Blob: blob2, Wrap: "wrap-1", UpdatedAt: "2026-12-11T01:00:00Z"}
+			f.rev = 2
+		}
+		if _, err := app.UpdateItem("OPENAI_API_KEY", ManualItemInput{Purpose: ptrStr("编辑已删条目")}); err == nil {
+			t.Fatal("F3: UpdateItem on remote-deleted item must fail instead of resurrecting tombstone")
+		}
+		doc := openTestBlob(t, testVaultKey, fb.currentVault().Blob)
+		if len(doc["items"].([]any)) != 0 || doc["deleted"] == nil {
+			t.Fatalf("F3: remote deletion tombstone resurrected: %v", doc)
+		}
+	})
+
+	t.Run("ImportEnvCommitConflictRespectsPolicySkip", func(t *testing.T) {
+		isolateConfig(t)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("OPENAI_API_KEY=sk-from-dotenv-12345\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fb := newFakeBroker(t)
+		fb.revMode = "json"
+		blob1 := sealTestBlob(t, testVaultKey, `{"vault_id":"v-imp-race","items":[]}`)
+		fb.setVault(blob1, "wrap-1")
+		app := unlockedTestApp(t, fb.URL(), blob1)
+		app.cached.Rev = 1
+		if _, err := app.ImportEnvScan([]string{dir}, nil); err != nil {
+			t.Fatalf("ImportEnvScan: %v", err)
+		}
+
+		phonePlain := `{"vault_id":"v-imp-race","items":[{"id":"phone-manual-id","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-PHONE-MANUAL-SECRET","note":"","updated_at":` + strconvI(time.Now().UnixMilli()-2000) + `}]}`
+		blob2 := sealTestBlob(t, testVaultKey, phonePlain)
+		fb.conflictsLeft = 1
+		fb.onConflict = func(f *fakeBroker) {
+			f.vault = &vaultPayload{Blob: blob2, Wrap: "wrap-1", UpdatedAt: "2026-12-11T01:00:00Z"}
+			f.rev = 2
+		}
+		res, err := app.ImportEnvCommit(nil)
+		if err != nil {
+			t.Fatalf("ImportEnvCommit err: %v", err)
+		}
+		doc := openTestBlob(t, testVaultKey, fb.currentVault().Blob)
+		items := doc["items"].([]any)
+		if res.Added != 0 || res.Skipped != 1 || len(items) != 1 {
+			t.Fatalf("F3: ImportEnvCommit violated PolicySkip: res=%+v items=%v", res, items)
+		}
+		only := items[0].(map[string]any)
+		if only["name"] != "OPENAI_API_KEY" || only["secret"] != "sk-PHONE-MANUAL-SECRET" {
+			t.Fatalf("F3: phone manual item was altered: %v", only)
+		}
+	})
+}
+
+// Regression F4: Lock() or vault switch during in-flight POST /v1/vault must fail closed,
+// emit no vault:changed, return no metadata, and never overwrite/lock the new vault.
+func TestRegressionF4_MidFlightLockAndVaultSwitchDuringPutFailClosed(t *testing.T) {
+	t.Run("LockDuringPut", func(t *testing.T) {
+		isolateConfig(t)
+		var hook func()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/vault" && r.Method == http.MethodPost {
+				if hook != nil {
+					hook()
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "rev": 2, "updated_at": "2026-12-11T02:00:00Z"})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		blob1 := sealTestBlob(t, testVaultKey, testPlainJSON)
+		app := unlockedTestApp(t, srv.URL, blob1)
+		app.cached.Rev = 1
+		var events []string
+		app.emit = func(name string) { events = append(events, name) }
+		hook = func() { app.Lock() }
+
+		meta, err := app.AddItem(ManualItemInput{
+			Name: "LEAKED_AFTER_LOCK", Category: "api",
+			Fields: map[string]string{"secret": "sk-12345678-TAIL", "vendor": "OpenAI"}, Purpose: ptrStr("敏感用途"),
+		})
+		if err == nil || meta.Name != "" || len(events) != 0 {
+			t.Fatalf("F4: lock during PUT must fail closed: err=%v meta=%+v events=%v", err, meta, events)
+		}
+	})
+
+	t.Run("SwitchVaultDuringPut", func(t *testing.T) {
+		desktopDir, _ := isolateConfig(t)
+		var hook func()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/vault" && r.Method == http.MethodPost {
+				if hook != nil {
+					hook()
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "rev": 2, "updated_at": "2026-12-11T02:00:00Z"})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		blob1 := sealTestBlob(t, testVaultKey, testPlainJSON)
+		key2 := []byte("fedcba9876543210fedcba9876543210")
+		blob2 := sealTestBlob(t, key2, `{"vault_id":"vault-NEW-2","items":[{"id":"n1","name":"NEW_VAULT_ITEM","aliases":[],"secret":"s2","note":""}]}`)
+
+		app := unlockedTestApp(t, srv.URL, blob1)
+		app.cached.Rev = 1
+		var events []string
+		app.emit = func(name string) { events = append(events, name) }
+		hook = func() {
+			plain2, _ := decryptVault(blob2, key2)
+			app.mu.Lock()
+			app.epoch++
+			if app.vault != nil {
+				app.vault.clear()
+			}
+			app.cached = vaultCache{Blob: blob2, Wrap: "wrap-2", UpdatedAt: "2026-12-11T01:59:00Z"}
+			_ = saveVaultCache(app.cached)
+			app.vault = &vault{key: append([]byte(nil), key2...), plain: plain2, blob: blob2}
+			app.mu.Unlock()
+		}
+
+		if _, err := app.AddItem(ManualItemInput{Name: "OLD_VAULT_WRITE", Category: "api", Fields: map[string]string{"secret": "sk-old-12345678"}}); err == nil {
+			t.Fatal("F4: switch vault during PUT must return error")
+		}
+		app.mu.Lock()
+		cachedBlob, unlocked := app.cached.Blob, app.vault != nil
+		app.mu.Unlock()
+		diskRaw, _ := os.ReadFile(filepath.Join(desktopDir, "vault-cache.json"))
+		var diskCache vaultCache
+		_ = json.Unmarshal(diskRaw, &diskCache)
+		if !unlocked || cachedBlob != blob2 || diskCache.Blob != blob2 || len(events) != 0 {
+			t.Fatalf("F4: old PUT corrupted new vault: unlocked=%v cachedOK=%v diskOK=%v events=%v",
+				unlocked, cachedBlob == blob2, diskCache.Blob == blob2, events)
+		}
+	})
+}
+
+// Regression F9: ErrKeyChanged during write must automatically lock vault and emit vault:locked.
+func TestRegressionF9_RemoteRekeyAutoLocksVault(t *testing.T) {
+	isolateConfig(t)
+	fb := newFakeBroker(t)
+	fb.revMode = "json"
+	blob1 := sealTestBlob(t, testVaultKey, testPlainJSON)
+	fb.setVault(blob1, "wrap-1")
+	app := unlockedTestApp(t, fb.URL(), blob1)
+	app.cached.Rev = 1
+
+	var events []string
+	app.emit = func(name string) { events = append(events, name) }
+
+	otherKey := []byte("fedcba9876543210fedcba9876543210")
+	rekeyedBlob := sealTestBlob(t, otherKey, `{"vault_id":"vault-test-1","items":[{"id":"1","name":"REKEYED","aliases":[],"secret":"new","note":""}]}`)
+	fb.setVault(rekeyedBlob, "wrap-2")
+
+	if _, err := app.AddItem(ManualItemInput{Name: "AFTER_REKEY", Category: "api", Fields: map[string]string{"secret": "sk-attempt"}}); err == nil {
+		t.Fatal("F9: write after remote rekey must fail")
+	}
+	if app.isVaultUnlocked() || strings.Join(events, ",") != "vault:locked" || fb.currentVault().Blob != rekeyedBlob {
+		t.Fatalf("F9: remote rekey must auto-lock and preserve remote: unlocked=%v events=%v", app.isVaultUnlocked(), events)
+	}
+}
+
+// Regression F10: mock-bridge.js must match Go contract on case-insensitive alias dedupe and
+// rejecting clearing the last recovery code on a recovery-only item.
+func TestRegressionF10_MockBridgeMatchesGoContract(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync("frontend/tests/mock-bridge.js", "utf8");
+const ctx = { window: { __EU_MOCK: { fixture: "empty", caps: "all" } }, setTimeout, clearTimeout, Date, Promise, Error, Object, Array, Set, Map, JSON, String, Number, RegExp, encodeURIComponent };
+ctx.globalThis = ctx;
+vm.runInNewContext(code, ctx);
+const App = ctx.window.go.main.App;
+(async () => {
+  const m1 = await App.AddItem({ name: "TEST_ALIAS", category: "api", aliases: ["gh", "GH"], fields: { secret: "sk-12345678" } });
+  if (JSON.stringify(m1.aliases) !== JSON.stringify(["gh"])) throw new Error("aliases not case-insensitive deduped: " + JSON.stringify(m1.aliases));
+  await App.AddItem({ name: "RC_ONLY", category: "totp", fields: { recovery: "RC-1\nRC-2 (used)" } });
+  let rejected = false;
+  try {
+    await App.UpdateItem("RC_ONLY", { fields: { recovery: "" } });
+  } catch (e) { rejected = true; }
+  if (!rejected) throw new Error("clearing last recovery code must be rejected");
+})().catch((e) => { console.error(e.message); process.exit(1); });
+`
+	out, err := exec.Command(nodeBin, "-e", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("F10 mock-bridge contract mismatch: %v\n%s", err, out)
 	}
 }

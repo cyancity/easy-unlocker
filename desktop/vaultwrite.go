@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
+	"time"
 
 	"github.com/cyancity/easy-unlocker/cli"
 	"github.com/cyancity/easy-unlocker/internal/vaultfile"
@@ -169,36 +171,44 @@ func (a *App) commitVaultEdit(edit func(*vaultPlaintext) error) error {
 }
 
 // commitVaultEditResult 委托 internal/vaultwrite.Commit 完成加锁、重加密、expected_rev 乐观锁推送与
-// 409 冲突拉取合并重试一次；只有上传成功才更新本地缓存并广播 vault:changed。
+// 409 冲突拉取最新远端重放重试一次；只有上传成功且会话未变更才更新本地缓存并广播 vault:changed。
 func (a *App) commitVaultEditResult(edit func(*vaultPlaintext) error) (vaultwrite.CommitResult, error) {
-	if err := a.requireApprover(); err != nil {
-		return vaultwrite.CommitResult{}, err
+	a.mu.Lock()
+	preSession, preEpoch := a.vault, a.epoch
+	a.mu.Unlock()
+	if preSession == nil {
+		return vaultwrite.CommitResult{}, errVaultLocked
 	}
-	client, err := a.requireClient()
-	if err != nil {
-		return vaultwrite.CommitResult{}, err
-	}
+
 	a.syncMu.Lock()
 	defer a.syncMu.Unlock()
 
-	var key []byte
-	var session *vault
-	if err := a.withVault(func(v *vault) error {
-		key, session = append([]byte(nil), v.key...), v
-		return nil
-	}); err != nil {
-		return vaultwrite.CommitResult{}, err
+	a.mu.Lock()
+	if a.vault == nil || a.vault != preSession || a.epoch != preEpoch {
+		a.mu.Unlock()
+		return vaultwrite.CommitResult{}, errVaultLocked
 	}
+	if a.cfg.Role != "approver" {
+		a.mu.Unlock()
+		return vaultwrite.CommitResult{}, errors.New("这台设备是取凭据角色，不能批准——用「配对桌面批准端」生成的码重配")
+	}
+	if a.cfg.Token == "" {
+		a.mu.Unlock()
+		return vaultwrite.CommitResult{}, errors.New("还没有配对——先在「设备」页输入手机上生成的配对码")
+	}
+	client := newBrokerClient(a.cfg.BrokerURL, a.cfg.Token)
+	session := a.vault
+	startEpoch := a.epoch
+	key := append([]byte(nil), session.key...)
+	local := a.cached
+	a.mu.Unlock()
 	defer cli.ClearBytes(key)
 
 	stillUnlocked := func() bool {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		return a.vault == session
+		return a.vault == session && a.epoch == startEpoch
 	}
-	a.mu.Lock()
-	local := a.cached
-	a.mu.Unlock()
 
 	res, err := vaultwrite.Commit(context.Background(), brokerRemote{client: client}, vaultwrite.Session{
 		Key:           key,
@@ -214,9 +224,55 @@ func (a *App) commitVaultEditResult(edit func(*vaultPlaintext) error) (vaultwrit
 		if errors.Is(err, vaultwrite.ErrLocked) {
 			return vaultwrite.CommitResult{}, errVaultLocked
 		}
+		if errors.Is(err, vaultwrite.ErrKeyChanged) {
+			a.lockIfSession(session, startEpoch)
+		}
 		return vaultwrite.CommitResult{}, err
 	}
-	locked := a.adoptVaultCache(vaultCache{Blob: res.Blob, Wrap: res.Wrap, UpdatedAt: res.UpdatedAt, Rev: res.Rev})
+	adopted, locked := a.adoptVaultCacheForSession(vaultCache{Blob: res.Blob, Wrap: res.Wrap, UpdatedAt: res.UpdatedAt, Rev: res.Rev}, session, startEpoch)
+	if !adopted {
+		vaultwrite.ClearPlaintext(&res.Plaintext)
+		return vaultwrite.CommitResult{}, errVaultLocked
+	}
 	a.emitVaultEvents(true, locked)
 	return res, nil
+}
+
+// adoptVaultCacheForSession 仅在当前仍是同一解锁会话且代次未变时采纳新密文，避免在途写回覆盖切库后的新库。
+func (a *App) adoptVaultCacheForSession(next vaultCache, session *vault, startEpoch uint64) (adopted, locked bool) {
+	if next.UpdatedAt == "" {
+		next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	a.mu.Lock()
+	if a.vault != session || a.epoch != startEpoch {
+		a.mu.Unlock()
+		return false, false
+	}
+	a.cached = next
+	if err := saveVaultCache(next); err != nil {
+		log.Println("saveVaultCache:", err)
+	}
+	locked = a.refreshPlainLocked()
+	a.mu.Unlock()
+	if locked {
+		a.clearTrackedClipboard()
+		a.resetImportState()
+	}
+	return true, locked
+}
+
+// lockIfSession 在远端换密钥等场景下仅锁当前同一会话并发射 vault:locked，不误锁并发切换的新库。
+func (a *App) lockIfSession(session *vault, startEpoch uint64) {
+	a.mu.Lock()
+	if a.vault != session || a.epoch != startEpoch {
+		a.mu.Unlock()
+		return
+	}
+	a.epoch++
+	a.vault.clear()
+	a.vault = nil
+	a.mu.Unlock()
+	a.clearTrackedClipboard()
+	a.resetImportState()
+	a.emitEvent("vault:locked")
 }
