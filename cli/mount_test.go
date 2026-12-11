@@ -66,6 +66,43 @@ func TestMountSecretsRejectsDuplicateFilenameAndUnsafeInput(t *testing.T) {
 	}
 }
 
+func TestMountSecretsIgnoresEnvironmentControlledTempDirs(t *testing.T) {
+	hijack := filepath.Join(t.TempDir(), "project-or-downloads")
+	if err := os.Mkdir(hijack, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", hijack)
+	t.Setenv("TMP", hijack)
+	t.Setenv("TEMP", hijack)
+	mounts, err := MountSecrets([]MountedSecret{{Env: "SERVICE_FILE", Filename: "service.json", Value: []byte("fixture")}})
+	if err != nil {
+		t.Fatalf("MountSecrets: %v", err)
+	}
+	defer mounts.Cleanup()
+	if sameOrWithinPath(hijack, mounts.Dir) {
+		t.Fatalf("mount directory followed environment-controlled temp dir: %q", mounts.Dir)
+	}
+}
+
+func TestPrivateTempRootRejectsCurrentWorkspace(t *testing.T) {
+	workspace := t.TempDir()
+	root := filepath.Join(workspace, "tmp")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workspace); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(oldwd) }()
+	if _, err := validatePrivateTempRootSafety(root); err == nil {
+		t.Fatal("temporary root inside the current workspace accepted")
+	}
+}
+
 func TestMountedPathDoesNotContainSecretBytes(t *testing.T) {
 	secret := []byte("mount-path-fixture-secret")
 	mounts, err := MountSecrets([]MountedSecret{{Env: "SERVICE_FILE", Filename: "service.json", Value: secret}})

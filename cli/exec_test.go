@@ -10,7 +10,11 @@ import (
 
 func countAnonFiles(t *testing.T) int {
 	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(os.TempDir(), ".easyget-*"))
+	root, err := privateTempRoot()
+	if err != nil {
+		t.Fatalf("private temp root: %v", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(root, ".easyget-*"))
 	if err != nil {
 		t.Fatalf("glob: %v", err)
 	}
@@ -72,6 +76,16 @@ func TestRunWithSecretForwardsExitCode(t *testing.T) {
 	}
 	if code != 7 {
 		t.Fatalf("exit code = %d, want 7", code)
+	}
+}
+
+func TestRunWithSecretMapsSignaledChildTo128PlusSignal(t *testing.T) {
+	code, err := RunWithSecret("kill -9 $$", []byte("value"), "item", "")
+	if err != nil {
+		t.Fatalf("RunWithSecret: %v", err)
+	}
+	if code != 137 {
+		t.Fatalf("exit code = %d, want 137", code)
 	}
 }
 

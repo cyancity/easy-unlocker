@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -95,7 +96,12 @@ func MountSecrets(inputs []MountedSecret) (*SecretMountSet, error) {
 		}
 	}
 
-	dir, err := os.MkdirTemp(os.TempDir(), ".easyget-mount-*")
+	root, err := privateTempRoot()
+	if err != nil {
+		return nil, err
+	}
+	sweepOrphanMountDirs(root)
+	dir, err := os.MkdirTemp(root, mountDirPrefix+strconv.Itoa(os.Getpid())+"-*")
 	if err != nil {
 		return nil, errors.New("无法创建私有挂载目录")
 	}
@@ -105,7 +111,7 @@ func MountSecrets(inputs []MountedSecret) (*SecretMountSet, error) {
 	}
 	set := &SecretMountSet{Dir: dir, Paths: make(map[string]string, len(inputs))}
 	cleanupOnError := func() {
-		_ = os.RemoveAll(dir)
+		_ = secureRemoveTreeBestEffort(dir)
 	}
 	if err := hardenMountDir(dir); err != nil {
 		cleanupOnError()
@@ -146,17 +152,17 @@ func writeMountedSecret(path string, value []byte) error {
 	return nil
 }
 
-// Cleanup is deliberately idempotent and best-effort. SecureDeleteFile first
-// zeroes each credential when it is still a regular file; RemoveAll then removes
-// the private directory even if the child left extra artifacts or deleted a file.
+// Cleanup is deliberately idempotent and best-effort. It restores permissions
+// changed by the child, zeroes regular files without following symlinks or
+// blocking on FIFOs, then removes the whole tree even if one file failed.
 func (s *SecretMountSet) Cleanup() {
 	if s == nil || s.Dir == "" {
 		return
 	}
-	for _, path := range s.files {
-		_ = SecureDeleteFile(path)
+	dir := s.Dir
+	if err := secureRemoveTreeBestEffort(dir); err != nil {
+		fmt.Fprintf(os.Stderr, "easyGet: 私有挂载目录清理未完成（%v）：%s\n", err, dir)
 	}
-	_ = os.RemoveAll(s.Dir)
 	s.Dir = ""
 	s.files = nil
 	for key := range s.Paths {

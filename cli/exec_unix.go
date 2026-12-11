@@ -91,7 +91,11 @@ func runWithSecret(command string, secret []byte, item string, envName string, m
 
 // anonymousSecretFile 把值写成"没有名字"的临时文件：写完立刻 unlink，只留 fd。
 func anonymousSecretFile(secret []byte) (*os.File, error) {
-	file, err := os.CreateTemp(os.TempDir(), ".easyget-*")
+	root, err := privateTempRoot()
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.CreateTemp(root, ".easyget-*")
 	if err != nil {
 		return nil, errors.New("无法创建临时载体")
 	}

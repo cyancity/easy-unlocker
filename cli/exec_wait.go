@@ -17,9 +17,17 @@ func runManagedCommand(cmd *exec.Cmd) (int, error) {
 	signal.Notify(sigCh, signals...)
 	defer signal.Stop(sigCh)
 
+	prepareProcessContainment(cmd)
 	if err := cmd.Start(); err != nil {
 		return 0, errors.New("无法执行目标命令")
 	}
+	containment, err := attachProcessContainment(cmd)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return 0, err
+	}
+	defer containment.close()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
@@ -27,13 +35,13 @@ func runManagedCommand(cmd *exec.Cmd) (int, error) {
 	case err := <-done:
 		return commandExitResult(err)
 	case sig := <-sigCh:
-		forwardTerminationSignal(cmd.Process, sig)
+		containment.forward(sig)
 		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-done:
 			_ = timer.Stop()
 		case <-timer.C:
-			_ = cmd.Process.Kill()
+			containment.kill()
 			<-done
 		}
 		return terminationExitCode(sig), nil
@@ -46,7 +54,7 @@ func commandExitResult(err error) (int, error) {
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode(), nil
+		return managedProcessExitCode(exitErr), nil
 	}
 	return 0, errors.New("无法执行目标命令")
 }

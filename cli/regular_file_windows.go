@@ -194,5 +194,10 @@ func SecureDeleteVerifiedFile(path string, original *os.File, expectedIdentity s
 	if err := windows.SetFileInformationByHandle(windows.Handle(file.Fd()), windows.FileDispositionInfo, &deleteMe, 1); err != nil {
 		return err
 	}
+	// Windows completes a handle-level deletion only after every open handle closes.
+	// Close both handles here so the directory entry is gone before returning; callers'
+	// deferred closes are harmless no-ops after this ownership-consuming success path.
+	_ = original.Close()
+	_ = file.Close()
 	return nil
 }

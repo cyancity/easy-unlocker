@@ -130,7 +130,9 @@ RELEASE MODES (choose exactly one)
   --exec "<command>"  Runs <command> with the value in environment variables and
                       a temporary carrier, removed when the child exits. Unix
                       unlinks the carrier immediately; Windows keeps a private
-                      temp file until exit. The child's exit code is preserved.
+                      file in the OS-controlled per-user temp root until exit.
+                      TMPDIR/TMP/TEMP cannot redirect credential files. The
+                      child's exit code is preserved (signals as 128+signal).
                       PREFER THIS for API keys and private keys. Add --mount-as
                       <filename> when a tool needs a real basename such as
                       google-services.json: the env var then carries the mounted
@@ -147,8 +149,8 @@ ENVIRONMENT GIVEN TO --exec
                        insist on a file path (oci key_file, ssh -i, ...); with
                        --mount-as this is the same mounted file
                        unix: /dev/fd/3 — an anonymous fd, unlinked immediately.
-                       Windows: a private temp file in the per-user temp dir,
-                       deleted when the child exits.
+                       Windows: a private temp file in the OS-controlled per-user
+                       temp root, deleted when the child exits.
 
 FLAGS
   --for "<reason>"     required; shown on the phone so the user knows why
@@ -158,7 +160,8 @@ FLAGS
                        update only KEY inside the --write-to .env file (preserves other lines)
   --exec "<command>"   release to this command instead of a file
   --env-name <NAME>    env var name for the value in --exec (default EASYGET_SECRET)
-  --mount-as <name>    mount value as <name> in a private temp dir; the env var
+  --mount-as <name>    mount value as <name> in the OS-controlled private temp
+                       root (never redirected by TMPDIR/TMP/TEMP); the env var
                        receives that file path and the dir is removed on exit
   --lease <duration>   ephemeral-only lease duration (e.g. 15m, 2h, 8h, 7d, 30d, or 0)
   --field <password|note>

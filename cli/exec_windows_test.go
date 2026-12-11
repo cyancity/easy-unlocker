@@ -111,6 +111,9 @@ func TestRunWithSecretFileMountWindowsUsesPathAndCleansDirectory(t *testing.T) {
 	if filepath.Base(mountedPath) != "google-services.json" {
 		t.Fatalf("mounted basename = %q", filepath.Base(mountedPath))
 	}
+	if strings.HasPrefix(strings.ToUpper(mountedPath), strings.ToUpper(dir+string(filepath.Separator))) {
+		t.Fatalf("mounted path followed TMP/TEMP hijack %q: %q", dir, mountedPath)
+	}
 	if _, err := os.Stat(mountedPath); !os.IsNotExist(err) {
 		t.Fatalf("mounted secret file remains after child exit: err=%v", err)
 	}

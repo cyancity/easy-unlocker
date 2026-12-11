@@ -200,6 +200,9 @@ func applySecretMounts(resolved map[string]string, items []protocol.BundleItem) 
 		return func() {}, nil
 	}
 	mounts, err := cli.MountSecrets(inputs)
+	for i := range inputs {
+		cli.ClearBytes(inputs[i].Value)
+	}
 	if err != nil {
 		return nil, err
 	}

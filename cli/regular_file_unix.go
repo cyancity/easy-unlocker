@@ -172,5 +172,6 @@ func SecureDeleteVerifiedFile(path string, original *os.File, expectedIdentity s
 	if err := unix.Unlinkat(dirFD, base, 0); err != nil {
 		return err
 	}
+	_ = original.Close()
 	return nil
 }

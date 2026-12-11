@@ -2,17 +2,19 @@
 
 package cli
 
-import "os"
+import (
+	"os"
+	"os/exec"
+)
 
 func terminationSignals() []os.Signal {
 	return []os.Signal{os.Interrupt}
 }
 
-func forwardTerminationSignal(_ *os.Process, _ os.Signal) {
-	// Windows cannot deliver os.Interrupt through Process.Signal. Console Ctrl+C
-	// already reaches the child process group; waiting here is what matters.
-}
-
 func terminationExitCode(_ os.Signal) int {
 	return 130
+}
+
+func managedProcessExitCode(exitErr *exec.ExitError) int {
+	return exitErr.ExitCode()
 }
