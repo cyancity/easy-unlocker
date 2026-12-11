@@ -217,8 +217,8 @@ class DiskWriteNotificationTest {
         assertEquals(prompt, nextItemLeasePromptAfterRevoke(prompt, clearPrompt = false, succeeded = true))
 
         // In-flight disk-write detail callback must be dropped when vault is locked or lockGen advanced.
-        assertTrue(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = true, startGen = 3, currentGen = 3))
-        assertFalse(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = false, startGen = 3, currentGen = 3))
-        assertFalse(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = true, startGen = 3, currentGen = 4))
+        assertTrue(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = true, startedLockGen = 3, currentLockGen = 3))
+        assertFalse(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = false, startedLockGen = 3, currentLockGen = 3))
+        assertFalse(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = true, startedLockGen = 3, currentLockGen = 4))
     }
 }
