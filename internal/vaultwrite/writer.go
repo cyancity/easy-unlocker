@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/cyancity/easy-unlocker/internal/vaultfile"
@@ -53,8 +54,9 @@ type CommitResult struct {
 
 // Commit applies mutate on an unlocked local vault, re-encrypts the whole vault with a fresh nonce,
 // and pushes it with expected_rev optimistic locking. On a 409 ErrConflict it fetches the latest
-// remote blob, performs Android-compatible item-level Merge, and retries once; a second conflict
-// fails with ErrConflict without overwriting.
+// remote vault, replays mutate on top of that fresh remote plaintext (preserving remote rotations,
+// additions, and deletion tombstones), and retries once; a second conflict fails with ErrConflict
+// without overwriting.
 func Commit(ctx context.Context, remote Remote, sess Session, mutate func(*Plaintext) error) (CommitResult, error) {
 	if remote == nil || mutate == nil {
 		return CommitResult{}, ErrInvalidInput
@@ -72,7 +74,9 @@ func Commit(ctx context.Context, remote Remote, sess Session, mutate func(*Plain
 	if err != nil {
 		return CommitResult{}, err
 	}
+	localVaultID := working.VaultID
 	baseBlob, baseWrap, baseRev := sess.Blob, sess.Wrap, sess.Rev
+
 	if baseRev <= 0 {
 		rem, state, ferr := remote.Fetch(ctx, 0)
 		if ferr != nil {
@@ -85,22 +89,21 @@ func Commit(ctx context.Context, remote Remote, sess Session, mutate func(*Plain
 		}
 		if state == FetchOK {
 			if rem.Blob != sess.Blob {
-				remPlain, oerr := openRemoteBlob(rem.Blob, key, working.VaultID)
+				remPlain, oerr := openRemoteBlob(rem.Blob, key, localVaultID)
 				if oerr != nil {
 					ClearPlaintext(&working)
 					return CommitResult{}, oerr
 				}
-				merged := Merge(remPlain, working).Plaintext
-				ClearPlaintext(&remPlain)
 				ClearPlaintext(&working)
-				working = merged
+				working = remPlain
+				if strings.TrimSpace(working.VaultID) != "" {
+					localVaultID = working.VaultID
+				}
 			}
-			baseBlob, baseRev = rem.Blob, rem.Rev
-			if rem.Wrap != "" {
-				baseWrap = rem.Wrap
-			}
+			baseBlob, baseWrap, baseRev = rem.Blob, rem.Wrap, rem.Rev
 		}
 	}
+
 	if err := mutate(&working); err != nil {
 		ClearPlaintext(&working)
 		return CommitResult{}, err
@@ -111,46 +114,33 @@ func Commit(ctx context.Context, remote Remote, sess Session, mutate func(*Plain
 		ClearPlaintext(&working)
 		return CommitResult{}, err
 	}
-
-	// Conflict on first push: pull latest remote, item-level merge, and retry once.
-	merged, rem, state, ferr := fetchAndMerge(ctx, remote, sess, key, working)
 	ClearPlaintext(&working)
+
+	// Conflict on first push: fetch latest remote, replay mutate on it, and retry once.
+	rem, state, ferr := remote.Fetch(ctx, 0)
 	if ferr != nil {
 		return CommitResult{}, ferr
+	}
+	if !isUnlocked(sess) {
+		return CommitResult{}, ErrLocked
 	}
 	if state != FetchOK {
 		return CommitResult{}, ErrConflict
 	}
-	retryWrap := baseWrap
-	if rem.Wrap != "" {
-		retryWrap = rem.Wrap
+	remPlain, oerr := openRemoteBlob(rem.Blob, key, localVaultID)
+	if oerr != nil {
+		return CommitResult{}, oerr
 	}
-	res, err := sealAndPush(ctx, remote, sess, key, rem.Blob, retryWrap, rem.Rev, merged)
+	if err := mutate(&remPlain); err != nil {
+		ClearPlaintext(&remPlain)
+		return CommitResult{}, err
+	}
+	res, err := sealAndPush(ctx, remote, sess, key, rem.Blob, rem.Wrap, rem.Rev, remPlain)
 	if err != nil {
-		ClearPlaintext(&merged)
+		ClearPlaintext(&remPlain)
 		return CommitResult{}, err
 	}
 	return res, nil
-}
-
-func fetchAndMerge(ctx context.Context, remote Remote, sess Session, key []byte, local Plaintext) (Plaintext, RemoteVault, FetchState, error) {
-	rem, state, err := remote.Fetch(ctx, 0)
-	if err != nil {
-		return Plaintext{}, RemoteVault{}, state, err
-	}
-	if !isUnlocked(sess) {
-		return Plaintext{}, RemoteVault{}, state, ErrLocked
-	}
-	if state != FetchOK {
-		return Plaintext{}, rem, state, nil
-	}
-	remPlain, err := openRemoteBlob(rem.Blob, key, local.VaultID)
-	if err != nil {
-		return Plaintext{}, RemoteVault{}, state, err
-	}
-	merged := Merge(remPlain, local).Plaintext
-	ClearPlaintext(&remPlain)
-	return merged, rem, state, nil
 }
 
 func sealAndPush(ctx context.Context, remote Remote, sess Session, key []byte, templateBlob, wrap string, expectedRev int64, p Plaintext) (CommitResult, error) {
@@ -220,5 +210,12 @@ func sealBlob(templateBlob string, key []byte, p Plaintext) (string, error) {
 		return "", errors.New("无法编码 vault")
 	}
 	defer clear(raw)
-	return sealed.Seal(key, raw)
+	out, err := sealed.Seal(key, raw)
+	if err != nil {
+		return "", err
+	}
+	if len(out) > MaxVaultBlobBytes {
+		return "", fmt.Errorf("%w：加密后的凭据库超过 2 MiB 上限，请精简大段文本或恢复码", ErrInvalidInput)
+	}
+	return out, nil
 }

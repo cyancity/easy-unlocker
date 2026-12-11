@@ -116,7 +116,7 @@ func DecodePlaintext(raw []byte, strict bool) (Plaintext, error) {
 	if strict {
 		for _, it := range p.Items {
 			name := strings.TrimSpace(it.Name)
-			if strings.TrimSpace(it.ID) == "" || name == "" || strings.HasPrefix(name, "#") || protocol.IsReservedItemName(name) {
+			if strings.TrimSpace(it.ID) == "" || name == "" || protocol.IsReservedItemName(name) {
 				return Plaintext{}, errors.New("远端 vault 含无效条目 id 或保留名")
 			}
 		}

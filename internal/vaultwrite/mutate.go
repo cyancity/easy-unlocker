@@ -14,9 +14,13 @@ import (
 )
 
 const (
-	MaxValueBytes   = 512 * 1024
-	MaxMetaRunes    = 500
-	MaxPurposeRunes = 1000
+	MaxValueBytes        = 512 * 1024
+	MaxMetaRunes         = 500
+	MaxPurposeRunes      = 1000
+	MaxAliases           = 32
+	MaxRecoveryCodes     = 256
+	MaxRecoveryCodeRunes = 256
+	MaxVaultBlobBytes    = 2 << 20
 )
 
 var (
@@ -70,14 +74,14 @@ func ValidCategory(cat string) bool {
 func CleanItemName(name string) (string, error) {
 	name = strings.TrimSpace(name)
 	switch {
-	case name == "":
+	case name == "" || protocol.TrimSpaceOrFormat(name) == "":
 		return "", fmt.Errorf("%w：条目名不能为空", ErrInvalidInput)
 	case len(name) > 200:
 		return "", fmt.Errorf("%w：条目名太长", ErrInvalidInput)
 	case strings.HasPrefix(name, "#") || protocol.IsReservedItemName(name):
 		return "", fmt.Errorf("%w：以 # 开头的名字是保留名", ErrInvalidInput)
-	case strings.IndexFunc(name, unicode.IsControl) >= 0:
-		return "", fmt.Errorf("%w：条目名不能含控制字符", ErrInvalidInput)
+	case strings.IndexFunc(name, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0:
+		return "", fmt.Errorf("%w：条目名不能含控制或不可见格式字符", ErrInvalidInput)
 	}
 	return name, nil
 }
@@ -95,6 +99,9 @@ func CleanAliases(name string, aliases []string) ([]string, error) {
 			return nil, fmt.Errorf("%w：别名不可用", ErrInvalidInput)
 		}
 		if low := strings.ToLower(clean); !seen[low] {
+			if len(out) >= MaxAliases {
+				return nil, fmt.Errorf("%w：别名数量不能超过 %d 个", ErrInvalidInput, MaxAliases)
+			}
 			seen[low] = true
 			out = append(out, clean)
 		}
@@ -135,6 +142,48 @@ func ParseRecoveryLines(text string) []RecoveryCode {
 	return out
 }
 
+// ExtractRecoveryCodes reads recovery codes from Extra["recovery_codes"] or legacy Extra["recovery"],
+// supporting object arrays, string arrays, and newline-separated text.
+func ExtractRecoveryCodes(extra map[string]json.RawMessage) []RecoveryCode {
+	for _, field := range []string{"recovery_codes", "recovery"} {
+		raw, ok := extra[field]
+		if !ok || len(raw) == 0 {
+			continue
+		}
+		var entries []RecoveryCode
+		if json.Unmarshal(raw, &entries) == nil && len(entries) > 0 {
+			out := make([]RecoveryCode, 0, len(entries))
+			for _, e := range entries {
+				if code := strings.TrimSpace(e.Code); code != "" {
+					out = append(out, RecoveryCode{Code: code, Used: e.Used})
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+		var list []string
+		if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
+			out := make([]RecoveryCode, 0, len(list))
+			for _, s := range list {
+				if code := strings.TrimSpace(s); code != "" {
+					out = append(out, RecoveryCode{Code: code})
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			if out := ParseRecoveryLines(text); len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return nil
+}
+
 // ValidateItemInput validates name/category/fields/purpose without mutating any vault.
 // Returned errors never contain field values.
 func ValidateItemInput(in ItemInput, isAdd bool) error {
@@ -156,6 +205,17 @@ func ValidateItemInput(in ItemInput, isAdd bool) error {
 		case allowedValueFields[k]:
 			if len(v) > MaxValueBytes {
 				return fmt.Errorf("%w：字段「%s」内容超过上限", ErrInvalidInput, k)
+			}
+			if k == "recovery" {
+				codes := ParseRecoveryLines(v)
+				if len(codes) > MaxRecoveryCodes {
+					return fmt.Errorf("%w：恢复码条数不能超过 %d 条", ErrInvalidInput, MaxRecoveryCodes)
+				}
+				for _, c := range codes {
+					if len([]rune(c.Code)) > MaxRecoveryCodeRunes {
+						return fmt.Errorf("%w：单条恢复码太长", ErrInvalidInput)
+					}
+				}
 			}
 		case allowedMetaFields[k]:
 			trimmed := strings.TrimSpace(v)
@@ -180,6 +240,9 @@ func ValidateItemInput(in ItemInput, isAdd bool) error {
 
 // AddItem appends a new manual item to p, rejecting duplicate names/aliases and invalid inputs.
 func AddItem(p *Plaintext, in ItemInput, now int64) (Item, error) {
+	if p == nil {
+		return Item{}, fmt.Errorf("%w：凭据库不能为空", ErrInvalidInput)
+	}
 	if err := ValidateItemInput(in, true); err != nil {
 		return Item{}, err
 	}
@@ -206,6 +269,9 @@ func AddItem(p *Plaintext, in ItemInput, now int64) (Item, error) {
 
 // UpdateItem updates an existing item located by targetName (case-insensitive primary name).
 func UpdateItem(p *Plaintext, targetName string, in ItemInput, now int64) (Item, error) {
+	if p == nil {
+		return Item{}, fmt.Errorf("%w：凭据库不能为空", ErrInvalidInput)
+	}
 	if err := ValidateItemInput(in, false); err != nil {
 		return Item{}, err
 	}
@@ -252,6 +318,9 @@ func UpdateItem(p *Plaintext, targetName string, in ItemInput, now int64) (Item,
 
 // UpsertItem creates or updates an item by primary name (preserving legacy SaveItem semantics).
 func UpsertItem(p *Plaintext, name string, aliases []string, secret, note string, now int64) (Item, error) {
+	if p == nil {
+		return Item{}, fmt.Errorf("%w：凭据库不能为空", ErrInvalidInput)
+	}
 	cleanName, err := CleanItemName(name)
 	if err != nil {
 		return Item{}, err
@@ -290,6 +359,9 @@ func UpsertItem(p *Plaintext, name string, aliases []string, secret, note string
 
 // DeleteItem deletes an item by primary name and writes a deletion tombstone.
 func DeleteItem(p *Plaintext, name string, now int64) error {
+	if p == nil {
+		return fmt.Errorf("%w：凭据库不能为空", ErrInvalidInput)
+	}
 	idx := NameIndex(p.Items, strings.TrimSpace(name))
 	if idx < 0 {
 		return ErrItemNotFound
@@ -356,8 +428,7 @@ func itemHasContent(it Item) bool {
 	if strings.TrimSpace(it.Secret) != "" || strings.TrimSpace(it.Note) != "" {
 		return true
 	}
-	var codes []RecoveryCode
-	return json.Unmarshal(it.Extra["recovery_codes"], &codes) == nil && len(codes) > 0
+	return len(ExtractRecoveryCodes(it.Extra)) > 0
 }
 
 func checkNameCollision(items []Item, skipIdx int, name string, aliases []string) error {
