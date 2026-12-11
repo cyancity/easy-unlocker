@@ -197,7 +197,7 @@ func approvePutTestPending(t *testing.T, rig *putTestRig, view broker.PendingVie
 	if err != nil {
 		t.Fatal(err)
 	}
-	decision := protocol.Decision{Decision: "approve", Payload: sealedReceipt}
+	decision := protocol.Decision{Decision: "approve", DecisionKind: protocol.DecisionKindPutReceipt, Payload: sealedReceipt}
 	if leaseID != "" {
 		decision.LeaseGrants = []protocol.LeaseGrant{{ID: leaseID, Item: payload.Item, Field: payload.Field, RequestedField: payload.Field, TTL: leaseTTL}}
 	}
