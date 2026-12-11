@@ -445,3 +445,153 @@ test("routeLeaseRequest enforces approver vs requester auth, strict JSON, and re
   assert.equal(rEv.status, 200);
   assert.equal((await rEv.json()).path, "/home/u/.env");
 });
+
+test("Regression P1-1: whitespace-only revoke selector returns 400 and never wipes tenant leases", async () => {
+  const storage = new MemStorage();
+  const core = new LeaseCore(storage, { approverPushTokens: async () => [] });
+  const lid1 = hexId(901);
+  const lid2 = hexId(902);
+  await storage.transaction((txn) =>
+    core.issueGrantsInTxn(txn, {
+      tenant: "t1",
+      deviceId: "dev-1",
+      deviceName: "box",
+      grants: [
+        { id: lid1, item: "openai", ttl: 3600 },
+        { id: lid2, item: "stripe", ttl: 3600 },
+      ],
+      now: Date.now(),
+    }),
+  );
+
+  const dispatch = async (body) =>
+    await routeLeaseRequest(
+      new Request("https://gw/v1/leases/revoke", {
+        method: "POST",
+        headers: { Authorization: "Bearer approver-tok", "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+      "/v1/leases/revoke",
+      {
+        requireApproverTenant: async () => "t1",
+        requireRequesterDevice: async () => null,
+        callDo: async (doPath, payload) => await core.dispatchDo(doPath, payload, "default"),
+        sendDiskWritePush: async () => {},
+        audit: () => {},
+      },
+    );
+
+  // Whitespace-only selectors with all:false must return 400 and delete 0 leases.
+  for (const badBody of [
+    { id: "   " },
+    { id: "   ", all: false },
+    { device_id: "\t\n " },
+    { vault_item_id: "  " },
+    { id: " ", device_id: " ", vault_item_id: " ", all: false },
+  ]) {
+    const resp = await dispatch(badBody);
+    assert.equal(resp.status, 400, `expected 400 for ${JSON.stringify(badBody)}`);
+    assert.equal((await core.listLeases("t1", "")).leases.length, 2);
+  }
+
+  // Defense-in-depth: LeaseCore.revokeLeases itself must reject empty/whitespace selector with all:false.
+  await assert.rejects(
+    () => core.revokeLeases("t1", { id: "   ", deviceId: "", vaultItemId: "", all: false }),
+    /selector/i,
+  );
+  assert.equal((await core.listLeases("t1", "")).leases.length, 2);
+});
+
+test("Regression P1-2: broker_share is burned from req:* on delivery, revoke, and device revoke", async () => {
+  const now = 1_700_000_000_000;
+  const storage = new MemStorage();
+  const core = new LeaseCore(storage, { now: () => now, approverPushTokens: async () => [] });
+
+  const assertZeroShareInStorage = async (share, label) => {
+    const all = await storage.list();
+    for (const [k, v] of all.entries()) {
+      assert.equal(JSON.stringify(v).includes(share), false, `${label}: broker_share leaked in key ${k}`);
+    }
+  };
+
+  // Case A: Delivery burn — offline waiter picks up req:req-deliver, req: must immediately wipe leases.
+  const lidDeliver = hexId(911);
+  const resA = await storage.transaction((txn) =>
+    core.issueGrantsInTxn(txn, {
+      tenant: "t1", deviceId: "dev-1", deviceName: "box",
+      grants: [{ id: lidDeliver, item: "a", ttl: 3600 }], now,
+    }),
+  );
+  const shareA = resA.issued[0].broker_share;
+  await storage.put("req:req-deliver", { id: "req-deliver", state: "approved", payload: "v2.x", leases: resA.issued });
+  const delivered = await core.consumePendingLeases("req:req-deliver");
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].broker_share, shareA);
+  // req:req-deliver must no longer contain broker_share; second consume gets empty.
+  const reqAfterDeliver = await storage.get("req:req-deliver");
+  assert.equal(JSON.stringify(reqAfterDeliver).includes(shareA), false);
+  assert.deepEqual(await core.consumePendingLeases("req:req-deliver"), []);
+
+  // Case B: Revoke burn — phone revokes lease BEFORE late wait(); storage has 0 share anywhere & late wait gets none.
+  const lidRev = hexId(912);
+  const resB = await storage.transaction((txn) =>
+    core.issueGrantsInTxn(txn, {
+      tenant: "t1", deviceId: "dev-1", deviceName: "box",
+      grants: [{ id: lidRev, item: "b", ttl: 3600 }], now,
+    }),
+  );
+  const shareB = resB.issued[0].broker_share;
+  await storage.put("req:req-rev", { id: "req-rev", state: "approved", payload: "v2.y", leases: resB.issued });
+  assert.equal((await core.revokeLeases("t1", { id: lidRev })).revoked, 1);
+  await assertZeroShareInStorage(shareB, "after revokeLeases");
+  assert.deepEqual(await core.consumePendingLeases("req:req-rev"), []);
+
+  // Case C: Device revoke cascade burn — revoking device scrubs lease:* AND req:* everywhere in DO storage.
+  const lidDev = hexId(913);
+  const resC = await storage.transaction((txn) =>
+    core.issueGrantsInTxn(txn, {
+      tenant: "t1", deviceId: "dev-2", deviceName: "box2",
+      grants: [{ id: lidDev, item: "c", ttl: 3600 }], now,
+    }),
+  );
+  const shareC = resC.issued[0].broker_share;
+  await storage.put("req:req-dev", { id: "req-dev", state: "approved", payload: "v2.z", leases: resC.issued });
+  const removed = await storage.transaction((txn) => core.revokeDeviceLeasesInTxn(txn, "t1", "dev-2"));
+  assert.equal(removed, 1);
+  await assertZeroShareInStorage(shareC, "after revokeDeviceLeasesInTxn");
+  assert.deepEqual(await core.consumePendingLeases("req:req-dev"), []);
+});
+
+test("Regression P2: written_at strictly requires RFC3339 (parity with Go time.RFC3339)", async () => {
+  const now = 1_700_000_000_000;
+  const storage = new MemStorage();
+  const core = new LeaseCore(storage, { now: () => now, approverPushTokens: async () => [] });
+  await storage.transaction((txn) =>
+    core.createDiskWriteTicketInTxn(txn, {
+      requestId: "req-rfc", tenant: "t1", deviceId: "dev-1", deviceName: "box",
+      item: "openai", target: "/tmp/.env", gateway: "https://gw", now,
+    }),
+  );
+
+  for (const badTs of [
+    "Jan 1 2000",
+    "2026-12-11",
+    "2026-12-11 07:45:00Z",
+    "2026-12-11T07:45:00",
+    "2026-02-30T00:00:00Z",
+    "2026-12-11T07:45:00+25:00",
+  ]) {
+    const r = await core.recordDiskWriteAudit({
+      tenant: "t1", deviceId: "dev-1", requestId: "req-rfc",
+      path: "/tmp/.env", envKey: "", writtenAt: badTs, gateway: "https://gw",
+    });
+    assert.equal(r.status, 400, `expected 400 for non-RFC3339 written_at=${badTs}`);
+  }
+
+  // Valid RFC3339 with offset + fractional seconds succeeds (ticket was not consumed by invalid requests).
+  const ok = await core.recordDiskWriteAudit({
+    tenant: "t1", deviceId: "dev-1", requestId: "req-rfc",
+    path: "/tmp/.env", envKey: "", writtenAt: "2026-12-11T07:45:00.123456+08:00", gateway: "https://gw",
+  });
+  assert.equal(ok.status, 200);
+});

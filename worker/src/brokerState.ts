@@ -378,7 +378,14 @@ export class BrokerState extends DurableObject<Env> {
     const timeoutMs = Math.max(1000, Number(body.timeoutMs ?? 60_000));
     const record = await this.ctx.storage.get<PendingRecord>(REQ_PREFIX + id);
     if (!record) return { state: "expired" };
-    if (record.state !== "waiting") return outcomeOf(record);
+    if (record.state !== "waiting") {
+      // 交付即焚：离线重连取走暂存的 broker_share 后立即从 req:<id> 抹除，绝不在 DO 存储中残留。
+      if (record.leases && record.leases.length > 0) {
+        const leases = await this.leaseCore().consumePendingLeases(REQ_PREFIX + id);
+        return { state: record.state, payload: record.payload, message: record.message, leases: leases.length > 0 ? leases : undefined };
+      }
+      return outcomeOf(record);
+    }
     if (record.expiresAt <= Date.now()) return { state: "expired" };
     return await new Promise<Outcome>((resolve) => {
       let done = false;
@@ -437,6 +444,7 @@ export class BrokerState extends DurableObject<Env> {
       }
 
       let alarmAt: number | null = null;
+      let issuedLeases: LeaseIssued[] | undefined;
       if (decision === "deny") {
         record.state = "denied";
       } else if (record.sealPublicKey !== "") {
@@ -453,7 +461,10 @@ export class BrokerState extends DurableObject<Env> {
               now,
             });
             if (!issued.ok) return { ok: false as const, status: issued.status, reason: issued.reason };
-            record.leases = issued.issued;
+            issuedLeases = issued.issued;
+            // 交付即焚：在线 waiter 直接走内存唤醒，不把 broker_share 写入持久化 req:<id>；
+            // 仅在无在线 waiter 时暂存，并在 /wait 消费或吊销时立即抹除。
+            if (!waiters.has(id)) record.leases = issued.issued;
             alarmAt = Math.min(issued.earliestExpiry, now + 60_000);
           } else if (shouldIssueDiskWriteTicket(record.mode, record.delivery, record.item)) {
             const ticket = await this.leaseCore().createDiskWriteTicketInTxn(txn, {
@@ -477,14 +488,14 @@ export class BrokerState extends DurableObject<Env> {
         record.message = "spike 不实现服务端取值，请让 CLI 带上 seal_public_key";
       }
       await txn.put(REQ_PREFIX + id, record);
-      return { ok: true as const, record, alarmAt };
+      return { ok: true as const, record, issuedLeases, alarmAt };
     });
     if (!txRes.ok) return { ok: false, status: txRes.status, reason: txRes.reason };
     if (txRes.alarmAt !== null) {
       const current = await this.ctx.storage.getAlarm();
       if (current === null || txRes.alarmAt < current) await this.ctx.storage.setAlarm(txRes.alarmAt);
     }
-    this.wake(txRes.record);
+    this.wake(txRes.record, txRes.issuedLeases);
     return { ok: true };
   }
 
@@ -841,8 +852,8 @@ export class BrokerState extends DurableObject<Env> {
     });
   }
 
-  private wake(record: PendingRecord): void {
+  private wake(record: PendingRecord, leases?: LeaseIssued[]): void {
     const waiter = waiters.get(record.id);
-    if (waiter) waiter(outcomeOf(record));
+    if (waiter) waiter(leases ? { ...outcomeOf(record), leases } : outcomeOf(record));
   }
 }

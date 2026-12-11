@@ -18,8 +18,10 @@ export const DISK_WRITE_PUSH_MAX_PER_MIN = 10;
 const LEASE_MODE_NO_DISK = "no_disk" as const;
 const LEASE_ID_RE = /^[0-9a-f]{32}$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const RFC3339_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 const CTRL_RE = /\p{Cc}+/gu;
 const EDGE_RE = /^[\s\p{Cf}\p{Cc}\u0085\uFEFF]+|[\s\p{Cf}\p{Cc}\u0085\uFEFF]+$/gu;
+const REQ_PREFIX = "req:";
 const LEASE_PREFIX = "lease:";
 const LRATE_PREFIX = "lrate:";
 const DWT_PREFIX = "dwticket:";
@@ -30,65 +32,46 @@ const utf8Encoder = new TextEncoder();
 const utf8Bytes = (s: string) => utf8Encoder.encode(s).length;
 const trimSpaceOrFormat = (s: string) => s.replace(EDGE_RE, "");
 const isValidLeaseId = (id: string) => LEASE_ID_RE.test(id);
+const isValidField = (s: string) => s === "" || s === "password" || s === "note";
 const isReservedItemName = (n: string) => { const l = trimSpaceOrFormat(n).toLowerCase(); return l === "#items" || l === "#bundle"; };
 const isValidEnvName = (n: string) => n !== "" && utf8Bytes(n) <= 128 && ENV_NAME_RE.test(n);
+
 export function sanitizeDiskWritePath(raw: string): string {
   const cleaned = raw.replace(CTRL_RE, "").trim();
   return cleaned === "" || utf8Bytes(cleaned) > MAX_DISK_WRITE_PATH_BYTES ? "" : cleaned;
 }
 
+/** 严格校验 RFC3339 / RFC3339Nano（与 Go time.Parse(time.RFC3339) 100% 对齐，拒绝非标日期与溢出日历日）。 */
+export function parseStrictRFC3339(s: string): number | null {
+  const m = RFC3339_RE.exec(s);
+  if (!m) return null;
+  const [year, month, day, hour, min, sec] = m.slice(1, 7).map(Number);
+  if (month < 1 || month > 12 || hour > 23 || min > 59 || sec > 59) return null;
+  if (day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
+  if (m[7] && (Number(m[8]) > 23 || Number(m[9]) > 59)) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 export interface LeaseRecord {
-  id: string;
-  tenant: string;
-  deviceId: string;
-  deviceName: string;
-  item: string;
-  vaultItem: string;
-  vaultItemId: string;
-  field: string;
-  requestedField: string;
-  mode: "no_disk";
-  brokerShare: string;
-  createdAt: number;
-  expiresAt: number;
-  lastUsedAt?: number;
-  useCount: number;
+  id: string; tenant: string; deviceId: string; deviceName: string; item: string;
+  vaultItem: string; vaultItemId: string; field: string; requestedField: string;
+  mode: "no_disk"; brokerShare: string; createdAt: number; expiresAt: number; lastUsedAt?: number; useCount: number;
 }
 export interface DiskWriteTicketRecord {
-  requestId: string;
-  tenant: string;
-  deviceId: string;
-  deviceName: string;
-  item: string;
-  target: string;
-  gateway: string;
-  approvedAt: number;
-  unconfirmedAt: number;
-  expiresAt: number;
-  unconfirmedSent?: boolean;
+  requestId: string; tenant: string; deviceId: string; deviceName: string; item: string;
+  target: string; gateway: string; approvedAt: number; unconfirmedAt: number; expiresAt: number; unconfirmedSent?: boolean;
 }
 export interface DiskWriteEventRecord {
-  id: string;
-  tenant: string;
-  requestId: string;
-  deviceId: string;
-  deviceName: string;
-  item: string;
-  path: string;
-  envKey: string;
-  status: "confirmed" | "unconfirmed";
-  approvedAt: number;
-  writtenAt?: number;
-  createdAt: number;
-  expiresAt: number;
+  id: string; tenant: string; requestId: string; deviceId: string; deviceName: string; item: string;
+  path: string; envKey: string; status: "confirmed" | "unconfirmed"; approvedAt: number;
+  writtenAt?: number; createdAt: number; expiresAt: number;
 }
 export interface LeaseCoreHooks {
   now?: () => number;
   approverPushTokens: (tenant: string) => Promise<string[]>;
   scheduleAlarm?: (deadline: number) => Promise<void>;
 }
-
-const isValidField = (s: string) => s === "" || s === "password" || s === "note";
 
 function randomHexId(): string {
   return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -104,45 +87,41 @@ function randomShare(): string {
 /** 构造给批准端看的租约视图：显式白名单，绝不包含 brokerShare。 */
 function toLeaseView(r: LeaseRecord): LeaseView {
   return {
-    id: r.id,
-    device_id: r.deviceId,
-    device_name: r.deviceName || undefined,
-    item: r.item,
-    vault_item: r.vaultItem || undefined,
-    vault_item_id: r.vaultItemId || undefined,
-    field: r.field || undefined,
-    requested_field: r.requestedField || undefined,
-    mode: r.mode,
-    created_at: new Date(r.createdAt).toISOString(),
-    expires_at: new Date(r.expiresAt).toISOString(),
-    last_used_at: r.lastUsedAt ? new Date(r.lastUsedAt).toISOString() : undefined,
-    use_count: r.useCount,
+    id: r.id, device_id: r.deviceId, device_name: r.deviceName || undefined, item: r.item,
+    vault_item: r.vaultItem || undefined, vault_item_id: r.vaultItemId || undefined,
+    field: r.field || undefined, requested_field: r.requestedField || undefined, mode: r.mode,
+    created_at: new Date(r.createdAt).toISOString(), expires_at: new Date(r.expiresAt).toISOString(),
+    last_used_at: r.lastUsedAt ? new Date(r.lastUsedAt).toISOString() : undefined, use_count: r.useCount,
   };
 }
 
 function toDiskWriteEventView(r: DiskWriteEventRecord): DiskWriteEventView {
   return {
-    id: r.id,
-    request_id: r.requestId,
-    device_id: r.deviceId || undefined,
-    device_name: r.deviceName || undefined,
-    item: r.item,
-    path: r.path,
-    env_key: r.envKey || undefined,
-    status: r.status,
+    id: r.id, request_id: r.requestId, device_id: r.deviceId || undefined, device_name: r.deviceName || undefined,
+    item: r.item, path: r.path, env_key: r.envKey || undefined, status: r.status,
     approved_at: new Date(r.approvedAt).toISOString(),
     written_at: r.writtenAt ? new Date(r.writtenAt).toISOString() : undefined,
     created_at: new Date(r.createdAt).toISOString(),
   };
 }
 
+/** 吊销/覆写即焚：同步扫除所有 req:* 中已吊销 lease_id 的 broker_share 副本，杜绝延迟残留。 */
+async function scrubPendingLeasesInTxn(txn: KVStoreOps, revokedIds: Set<string>, clearAll = false): Promise<void> {
+  if (!clearAll && revokedIds.size === 0) return;
+  for (const [key, rec] of await txn.list<{ leases?: LeaseIssued[] }>({ prefix: REQ_PREFIX })) {
+    if (!rec.leases || rec.leases.length === 0) continue;
+    const kept = clearAll ? [] : rec.leases.filter((l) => !revokedIds.has(l.id));
+    if (kept.length !== rec.leases.length) {
+      rec.leases = kept.length > 0 ? kept : undefined;
+      await txn.put(key, rec);
+    }
+  }
+}
+
 async function consumeDiskWritePushQuota(txn: KVStoreOps, tenant: string, now: number): Promise<boolean> {
   const key = DWPUSH_PREFIX + tenant;
   const hits = ((await txn.get<number[]>(key)) ?? []).filter((t) => t > now - LEASE_RATE_WINDOW_MS);
-  if (hits.length >= DISK_WRITE_PUSH_MAX_PER_MIN) {
-    await txn.put(key, hits);
-    return false;
-  }
+  if (hits.length >= DISK_WRITE_PUSH_MAX_PER_MIN) { await txn.put(key, hits); return false; }
   await txn.put(key, [...hits, now]);
   return true;
 }
@@ -181,10 +160,8 @@ export class LeaseCore {
         return await this.listLeases(tenant, String(body.deviceId ?? ""));
       case "/leases-revoke":
         return await this.revokeLeases(tenant, {
-          id: String(body.id ?? ""),
-          deviceId: String(body.deviceId ?? ""),
-          vaultItemId: String(body.vaultItemId ?? ""),
-          all: body.all === true,
+          id: String(body.id ?? ""), deviceId: String(body.deviceId ?? ""),
+          vaultItemId: String(body.vaultItemId ?? ""), all: body.all === true,
         });
       case "/lease-unlock":
         return await this.unlockLease({
@@ -211,6 +188,19 @@ export class LeaseCore {
     }
   }
 
+  /** 交付即焚：离线重连的 /wait 取出 req:<id> 中暂存的 leases 后立即从 DO 存储抹除。 */
+  async consumePendingLeases(reqKeyOrId: string): Promise<LeaseIssued[]> {
+    const key = reqKeyOrId.startsWith(REQ_PREFIX) ? reqKeyOrId : REQ_PREFIX + reqKeyOrId;
+    return await this.storage.transaction(async (txn) => {
+      const rec = await txn.get<{ leases?: LeaseIssued[] }>(key);
+      if (!rec?.leases || rec.leases.length === 0) return [];
+      const out = rec.leases;
+      rec.leases = undefined;
+      await txn.put(key, rec);
+      return out;
+    });
+  }
+
   /** 在 BrokerState.decide 事务内原子签发租约，覆盖同键旧租约并强制配额（租户 256 / 设备 64）。 */
   async issueGrantsInTxn(
     txn: KVStoreOps,
@@ -219,14 +209,16 @@ export class LeaseCore {
     const grantIds = new Set(p.grants.map((g) => g.id));
     const grantTuples = new Set(p.grants.map((g) => `${g.item}\0${g.requested_field ?? ""}`));
     const del: string[] = [];
+    const scrubbedIds = new Set<string>();
     let tenantActive = 0;
     let deviceActive = 0;
     for (const [key, rec] of await txn.list<LeaseRecord>({ prefix: LEASE_PREFIX })) {
-      if (rec.expiresAt <= p.now) { del.push(key); continue; }
+      if (rec.expiresAt <= p.now) { del.push(key); scrubbedIds.add(rec.id); continue; }
       const sameOwner = rec.tenant === p.tenant && rec.deviceId === p.deviceId;
       if (grantIds.has(rec.id) && !sameOwner) return { ok: false, status: 409, reason: "lease_id collision" };
       if (sameOwner && (grantIds.has(rec.id) || grantTuples.has(`${rec.item}\0${rec.requestedField}`))) {
         del.push(key);
+        scrubbedIds.add(rec.id);
         continue;
       }
       if (rec.tenant === p.tenant) {
@@ -238,6 +230,7 @@ export class LeaseCore {
       return { ok: false, status: 429, reason: "lease quota exceeded" };
     }
     if (del.length > 0) await txn.delete(del);
+    await scrubPendingLeasesInTxn(txn, scrubbedIds);
 
     const issued: LeaseIssued[] = [];
     let earliestExpiry = Number.POSITIVE_INFINITY;
@@ -313,6 +306,7 @@ export class LeaseCore {
       const rec = await txn.get<LeaseRecord>(LEASE_PREFIX + id);
       if (!rec || rec.tenant !== tenant || rec.deviceId !== deviceId) return { status: "ok" as const, revoked: 0 as const };
       await txn.delete(LEASE_PREFIX + id);
+      await scrubPendingLeasesInTxn(txn, new Set([id]));
       return { status: "ok" as const, revoked: 1 as const };
     });
   }
@@ -336,38 +330,51 @@ export class LeaseCore {
     tenant: string,
     filter: { id?: string; deviceId?: string; vaultItemId?: string; all?: boolean },
   ): Promise<{ status: "ok"; revoked: number }> {
+    const id = (filter.id ?? "").trim();
+    const deviceId = (filter.deviceId ?? "").trim();
+    const vaultItemId = (filter.vaultItemId ?? "").trim();
+    const all = filter.all === true;
+    // 纵深 fail-closed 防御：all=false 且全部选择器为空时严禁回退匹配全租户。
+    if (!all && !id && !deviceId && !vaultItemId) {
+      throw new Error("revokeLeases requires at least one selector or all=true");
+    }
     return await this.storage.transaction(async (txn) => {
-      const { id = "", deviceId = "", vaultItemId = "", all = false } = filter;
       const keys: string[] = [];
+      const revokedIds = new Set<string>();
       if (!all && id !== "" && deviceId === "" && vaultItemId === "") {
         const rec = await txn.get<LeaseRecord>(LEASE_PREFIX + id);
-        if (rec && rec.tenant === tenant) keys.push(LEASE_PREFIX + id);
+        if (rec && rec.tenant === tenant) { keys.push(LEASE_PREFIX + id); revokedIds.add(rec.id); }
       } else {
         for (const [key, rec] of await txn.list<LeaseRecord>({ prefix: LEASE_PREFIX })) {
           if (rec.tenant !== tenant) continue;
           if (all || ((id === "" || rec.id === id) && (deviceId === "" || rec.deviceId === deviceId) && (vaultItemId === "" || rec.vaultItemId === vaultItemId))) {
             keys.push(key);
+            revokedIds.add(rec.id);
           }
         }
       }
       if (keys.length > 0) await txn.delete(keys);
+      await scrubPendingLeasesInTxn(txn, revokedIds);
       return { status: "ok" as const, revoked: keys.length };
     });
   }
 
   async revokeDeviceLeasesInTxn(txn: KVStoreOps, tenant: string, deviceId: string): Promise<number> {
     const keys: string[] = [];
+    const revokedIds = new Set<string>();
     for (const [key, rec] of await txn.list<LeaseRecord>({ prefix: LEASE_PREFIX })) {
-      if (rec.tenant === tenant && rec.deviceId === deviceId) keys.push(key);
+      if (rec.tenant === tenant && rec.deviceId === deviceId) { keys.push(key); revokedIds.add(rec.id); }
     }
     if (keys.length > 0) await txn.delete(keys);
     await txn.delete(LRATE_PREFIX + deviceId);
+    await scrubPendingLeasesInTxn(txn, revokedIds);
     return keys.length;
   }
 
   async clearAllLeasesInTxn(txn: KVStoreOps): Promise<void> {
     const keys = [...(await txn.list({ prefix: LEASE_PREFIX })).keys(), ...(await txn.list({ prefix: LRATE_PREFIX })).keys()];
     if (keys.length > 0) await txn.delete(keys);
+    await scrubPendingLeasesInTxn(txn, new Set(), true);
   }
 
   async recordDiskWriteAudit(input: {
@@ -384,8 +391,8 @@ export class LeaseCore {
     const now = this.now();
     let writtenAtMs = now;
     if (input.writtenAt !== "") {
-      const parsed = Date.parse(input.writtenAt);
-      if (Number.isNaN(parsed)) return { status: 400, body: { status: "invalid_request", message: "invalid written_at" } };
+      const parsed = parseStrictRFC3339(input.writtenAt);
+      if (parsed === null) return { status: 400, body: { status: "invalid_request", message: "invalid written_at" } };
       writtenAtMs = parsed;
     }
     const txRes = await this.storage.transaction(async (txn) => {

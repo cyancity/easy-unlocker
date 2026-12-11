@@ -72,16 +72,19 @@ export async function routeLeaseRequest(request: Request, path: string, deps: Le
     const id = optStr(body.id);
     const deviceId = optStr(body.device_id);
     const vaultItemId = optStr(body.vault_item_id);
+    const idVal = id.value.trim();
+    const deviceVal = deviceId.value.trim();
+    const vaultItemVal = vaultItemId.value.trim();
     const allOk = body.all === undefined || body.all === null || typeof body.all === "boolean";
     const all = body.all === true;
-    if (!id.ok || !deviceId.ok || !vaultItemId.ok || !allOk || (!all && !id.value && !deviceId.value && !vaultItemId.value)) {
+    if (!id.ok || !deviceId.ok || !vaultItemId.ok || !allOk || (!all && !idVal && !deviceVal && !vaultItemVal)) {
       return jsonResp(400, { status: "invalid_request", message: "invalid revoke selector" });
     }
     const res = await deps.callDo<{ status: string; revoked: number }>("/leases-revoke", {
       tenant,
-      id: id.value.trim(),
-      deviceId: deviceId.value.trim(),
-      vaultItemId: vaultItemId.value.trim(),
+      id: idVal,
+      deviceId: deviceVal,
+      vaultItemId: vaultItemVal,
       all,
     });
     emitAudit("leases_revoked", { tenant, revoked: res.revoked, all });
