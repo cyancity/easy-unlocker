@@ -194,8 +194,8 @@ func (r Request) Validate(maxTTL int) error {
 		if r.Target != "" || r.PublicKey != "" || r.SSHUser != "" || r.CertTTL != 0 || r.Field != "" {
 			return errors.New("put mode does not allow target, field, sign fields or cert_ttl")
 		}
-		if r.LeaseTTL > 0 && r.LeaseMode != LeaseModeRevocable {
-			return errors.New("put mode leases must be revocable")
+		if r.LeaseTTL != 0 || r.LeaseMode != "" {
+			return errors.New("put mode does not allow leases")
 		}
 	}
 	// 服务端没有 CA：sign 只能由手机签发并密封回来，少了这两样请求永远批不下来。

@@ -48,7 +48,7 @@ func loadIntakePins(path string) (intakePinFile, error) {
 	if strings.TrimSpace(path) == "" {
 		return out, errors.New("intake pin path is empty")
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readPrivateNoFollow(path)
 	if err != nil {
 		return out, err
 	}
@@ -68,10 +68,7 @@ func writeIntakePins(path string, file intakePinFile) error {
 	if err != nil {
 		return errors.New("cannot encode intake pin file")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return errors.New("cannot create intake pin directory")
-	}
-	return WriteSecret(path, encoded)
+	return writePrivateAtomic(path, encoded)
 }
 
 // FindIntakePin returns the pinned key for scope. os.ErrNotExist means no pin yet.
@@ -106,6 +103,11 @@ func SaveIntakePin(path, scope, intakePub string) error {
 	if err := protocol.ValidateIntakePublicKey(intakePub); err != nil {
 		return err
 	}
+	unlock, err := lockLeaseStore(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("cannot lock intake pin file: %w", err)
+	}
+	defer unlock()
 	file, err := loadIntakePins(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

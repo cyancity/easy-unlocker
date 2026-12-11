@@ -6,8 +6,8 @@
 ## 当前状态
 - [x] `easyGet put <item>` 命令与三种安全输入：`--from-file` / `--stdin`（拒绝交互 TTY）/ `--from-env`（校验环境变量名）；刻意不提供 `--value`，来源文件按 Unix `O_NOFOLLOW`/Windows reparse 检查打开，拒绝 FIFO/软链/目录。
 - [x] `cli.SubmitPut`：本地生成并保留 `request_key`，用 pinned `intake_pub` 按 `easy-unlocker/v1/put/<request_key>` 密封 payload，复用现有幂等长轮询，解 `seal_public_key` 回执并严格校验 item/field/action 与 `on_conflict` 矩阵；未申请租约时收到租约元数据会 fail-closed。
-- [x] intake pin：配置目录 `intake.json`，按 `(broker, device_token)` scope 隔离；pair-code/QR join grant 已携带 `intake_pub` 时立即 pin；老设备首次 put GET 后 pin；每次 put 都重新 GET 做一致性比对，同 scope 换 key fail-closed。
-- [x] 每次 put 发请求前在 stderr 显示 6 位 intake fingerprint；高保证路径是人工在批准端核对。
+- [x] intake pin：配置目录 `intake.json`，按 `(broker, device_token)` scope 隔离；pair-code/QR join grant 已携带 `intake_pub` 时立即 pin；老设备首次 put GET 后 pin；每次 put 都重新 GET 做一致性比对，同 scope 换 key fail-closed。`intake.json` 读取使用私有权限 + 非软链校验，写入走目录锁与私有原子替换，防止并发 pin 互相覆盖。
+- [x] 每次 put 发请求前在 stderr 显示 6 位 intake fingerprint；高保证路径是在批准端核对后用 `--expect-intake-fingerprint "000 000"` 显式校验；指纹不匹配时未 pin 的 key 不落盘，且任何写入密文都不会提交。
 - [x] `--field` 默认 `auto`：多行、合法 JSON object/array 或超过 256 字节入 `note`，短单行入 `password`。
 - [x] `--on-conflict` 默认 `fail`；`overwrite` 只把意图交给批准端，CLI 不自行降级。
 - [x] 成功后更新 `items.json` 名缓存；`aliases` 省略时保留已有缓存 alias，与协议“overwrite 省略 aliases=保留”的语义一致。
@@ -15,8 +15,8 @@
 - [x] `docs/PROTOCOL.md` 与 `docs/PARITY.md` 已同步。
 
 ## 关键取舍
-- 本 PR 只放核心安全写入链路；`--delete-source` 安全删除与 `--grant-lease` 存入即签租约已经拆分出去做下一个 stacked PR。核心仍包含 intake pin、跨平台安全文件打开和命令层，非测试实现约 680 行，继续硬拆会把同一条安全信任链切碎，故在此明确说明体量取舍。
-- `intake.json` 不是保密文件（里面是公钥），但仍写 0600，和 pairing token/lease 文件处在同一本地信任边界。
+- 本 PR 只放核心安全写入链路；`--delete-source` 安全删除拆分出去做下一个 stacked PR。原拟的存入即签租约在安全审查后已取消：put 永不顺带签租约。核心仍包含 intake pin、跨平台安全文件打开和命令层，非测试实现约 680 行，继续硬拆会把同一条安全信任链切碎，故在此明确说明体量取舍。
+- `intake.json` 不是保密文件（里面是公钥），但仍写 0600、拒绝软链和非私有权限，并和 pairing token/lease 文件处在同一本地信任边界；配置目录也必须保持 0700/私有 ACL。
 - 配对 grant 分发只是 TOFU 便利：当前协议中 Broker 参与 grant 生成，因此它不是抗主动恶意 Broker 的独立信任根；指纹人工核对才是高保证路径。CLI 对同 scope 换 key 一律失败，不做自动迁移。
 - pin 按 `(broker, device_token)` 隔离；重新配对得到新 device token 等同一次新的信任建立，必须重新核对指纹。
 - 不做交互式“是否信任这个新 key”提示：agent 场景里这种提示容易变成习惯性 yes；安全结果是 fail-closed，恢复要求用户人工删除/重置 pin。

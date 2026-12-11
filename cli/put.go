@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/cyancity/easy-unlocker/internal/boxpayload"
 	"github.com/cyancity/easy-unlocker/internal/dotenv"
@@ -16,20 +15,21 @@ import (
 // PutInput is the safe metadata for one vault write. Value is sensitive: callers
 // pass it only in memory, never through argv, logs, stdout, or a temp file.
 type PutInput struct {
-	Item          string
-	Aliases       []string
-	Category      string
-	Field         string
-	Value         string
-	Filename      string
-	ContentType   string
-	OnConflict    string
-	Origin        string
-	Purpose       string
-	Requester     string
-	TTL           int
-	LeaseTTL      int
-	LeaseScopeDir string
+	Item        string
+	Aliases     []string
+	Category    string
+	Field       string
+	Value       string
+	Filename    string
+	ContentType string
+	OnConflict  string
+	Origin      string
+	Purpose     string
+	Requester   string
+	TTL         int
+	// ExpectIntakeFingerprint optionally pins down the first fetched intake key before use.
+	// NormalizeIntakeFingerprint canonicalizes it as "000 000".
+	ExpectIntakeFingerprint string
 }
 
 // PutResult contains only non-secret metadata about the completed write.
@@ -37,16 +37,38 @@ type PutResult struct {
 	Action            string
 	RequestID         string
 	VaultRev          int64
-	LeaseID           string
-	LeaseTTL          int
-	LeaseSaved        bool
-	LeaseWarning      string
 	IntakeFingerprint string
 }
 
 type intakePinInfo struct {
 	PublicKey   string
 	Fingerprint string
+}
+
+// NormalizeIntakeFingerprint accepts the six digits with or without the display space
+// and returns the canonical "000 000" form used on approval devices.
+func NormalizeIntakeFingerprint(raw string) (string, error) {
+	compact := strings.ReplaceAll(strings.TrimSpace(raw), " ", "")
+	if len(compact) != 6 {
+		return "", errors.New("intake 指纹必须是 6 位数字（格式 000 000）")
+	}
+	for _, r := range compact {
+		if r < '0' || r > '9' {
+			return "", errors.New("intake 指纹必须是 6 位数字（格式 000 000）")
+		}
+	}
+	return compact[:3] + " " + compact[3:], nil
+}
+
+func intakeFingerprintInfo(publicKey, expected string) (intakePinInfo, error) {
+	fp, err := protocol.IntakePublicKeyFingerprint(publicKey)
+	if err != nil {
+		return intakePinInfo{}, err
+	}
+	if expected != "" && fp != expected {
+		return intakePinInfo{}, fmt.Errorf("vault intake 公钥指纹 %s 与期望的 %s 不一致；已拒绝发送写入内容", fp, expected)
+	}
+	return intakePinInfo{PublicKey: publicKey, Fingerprint: fp}, nil
 }
 
 func intakePinMismatchError(pinnedPub, fetchedPub, pinPath string) error {
@@ -60,9 +82,20 @@ func intakePinMismatchError(pinnedPub, fetchedPub, pinPath string) error {
 
 // acquireIntakePin loads the local pin, or fetches the public key once and pins it.
 // Later changes for the same broker/device scope are fail-closed in SaveIntakePin.
-func acquireIntakePin(ctx context.Context, client Client, pinPath, scope string) (intakePinInfo, error) {
+func acquireIntakePin(ctx context.Context, client Client, pinPath, scope, expectedFingerprint string) (intakePinInfo, error) {
+	if strings.TrimSpace(expectedFingerprint) != "" {
+		normalized, err := NormalizeIntakeFingerprint(expectedFingerprint)
+		if err != nil {
+			return intakePinInfo{}, err
+		}
+		expectedFingerprint = normalized
+	}
 	pin, err := FindIntakePin(pinPath, scope)
 	if err == nil {
+		info, fpErr := intakeFingerprintInfo(pin.IntakePub, expectedFingerprint)
+		if fpErr != nil {
+			return intakePinInfo{}, fpErr
+		}
 		fetched, fetchErr := client.FetchIntakeKey(ctx)
 		if fetchErr != nil {
 			return intakePinInfo{}, fetchErr
@@ -70,17 +103,17 @@ func acquireIntakePin(ctx context.Context, client Client, pinPath, scope string)
 		if fetched.IntakePub != pin.IntakePub {
 			return intakePinInfo{}, intakePinMismatchError(pin.IntakePub, fetched.IntakePub, pinPath)
 		}
-		fp, err := protocol.IntakePublicKeyFingerprint(pin.IntakePub)
-		if err != nil {
-			return intakePinInfo{}, err
-		}
-		return intakePinInfo{PublicKey: pin.IntakePub, Fingerprint: fp}, nil
+		return info, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return intakePinInfo{}, err
 	}
 
 	fetched, err := client.FetchIntakeKey(ctx)
+	if err != nil {
+		return intakePinInfo{}, err
+	}
+	info, err := intakeFingerprintInfo(fetched.IntakePub, expectedFingerprint)
 	if err != nil {
 		return intakePinInfo{}, err
 	}
@@ -92,11 +125,7 @@ func acquireIntakePin(ctx context.Context, client Client, pinPath, scope string)
 		}
 		return intakePinInfo{}, err
 	}
-	fp, err := protocol.IntakePublicKeyFingerprint(fetched.IntakePub)
-	if err != nil {
-		return intakePinInfo{}, err
-	}
-	return intakePinInfo{PublicKey: fetched.IntakePub, Fingerprint: fp}, nil
+	return info, nil
 }
 
 // SubmitPut seals one credential to the tenant intake key, submits mode=put with
@@ -136,7 +165,7 @@ func SubmitPut(ctx context.Context, settings Settings, configPath string, input 
 	client := Client{BrokerURL: settings.BrokerURL, PairingToken: settings.PairingToken, NoProxy: settings.NoProxy}
 	pinPath := IntakePinPath(configPath)
 	scope := LeaseScopeID(settings.BrokerURL, settings.PairingToken)
-	pin, err := acquireIntakePin(ctx, client, pinPath, scope)
+	pin, err := acquireIntakePin(ctx, client, pinPath, scope, input.ExpectIntakeFingerprint)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -165,10 +194,6 @@ func SubmitPut(ctx context.Context, settings Settings, configPath string, input 
 		Item: payload.Item, Mode: protocol.ModePut, Purpose: input.Purpose, TTL: input.TTL,
 		Requester: input.Requester, Delivery: protocol.DeliveryEphemeral,
 		SealPublicKey: receiptKey.PublicBase64(), PutPayload: sealedPut, RequestKey: requestKey,
-	}
-	if input.LeaseTTL > 0 {
-		req.LeaseTTL = input.LeaseTTL
-		req.LeaseMode = protocol.LeaseModeRevocable
 	}
 	if err := req.Validate(3600); err != nil {
 		return PutResult{}, fmt.Errorf("put 请求不符合协议：%w", err)
@@ -207,56 +232,10 @@ func SubmitPut(ctx context.Context, settings Settings, configPath string, input 
 	if !validAction {
 		return result, fmt.Errorf("写入回执动作 %s 违反 on_conflict=%s", receipt.Action, payload.OnConflict)
 	}
-	if receipt.LeaseID != "" && (input.LeaseTTL == 0 || receipt.LeaseTTL > input.LeaseTTL) {
-		return result, errors.New("写入回执的租约超出本次请求范围")
+	if receipt.LeaseID != "" || receipt.LeaseTTL != 0 {
+		return result, errors.New("put 不允许签发租约；写入回执包含租约")
 	}
 	result.Action = receipt.Action
 	result.VaultRev = receipt.VaultRev
-	result.LeaseID = receipt.LeaseID
-	result.LeaseTTL = receipt.LeaseTTL
-
-	if input.LeaseTTL > 0 && (receipt.Action == protocol.PutActionAdded || receipt.Action == protocol.PutActionUpdated) {
-		result.LeaseSaved, result.LeaseWarning = savePutLease(settings, configPath, input, payload, response, receipt)
-	}
 	return result, nil
-}
-
-func savePutLease(settings Settings, configPath string, input PutInput, payload protocol.PutPayload, response protocol.Response, receipt protocol.PutReceipt) (bool, string) {
-	if receipt.LeaseID == "" || receipt.LeaseTTL == 0 {
-		return false, "批准端没有签发本机租约"
-	}
-	var issued protocol.LeaseIssued
-	found := false
-	for _, candidate := range response.Leases {
-		if candidate.ID == receipt.LeaseID {
-			issued = candidate
-			found = true
-			break
-		}
-	}
-	if !found {
-		return false, "Broker 响应缺少匹配租约密钥片"
-	}
-	exp, err := ValidateIssuedLease(issued, payload.Item, payload.Field, receipt.LeaseTTL, time.Now().UTC())
-	if err != nil {
-		return false, "租约校验失败"
-	}
-	secretBytes := []byte(payload.Value)
-	err = NewLeaseStore(configPath).Put(RevocableLeasePutInput{
-		Delivery:       protocol.DeliveryEphemeral,
-		BrokerScope:    LeaseScopeID(settings.BrokerURL, settings.PairingToken),
-		LeaseID:        issued.ID,
-		Item:           payload.Item,
-		RequestedField: payload.Field,
-		Field:          payload.Field,
-		ScopeDir:       input.LeaseScopeDir,
-		BrokerShare:    issued.BrokerShare,
-		ExpiresAt:      exp,
-		Secret:         secretBytes,
-	})
-	ClearBytes(secretBytes)
-	if err != nil {
-		return false, fmt.Sprintf("写入本机租约失败（%v）", err)
-	}
-	return true, ""
 }

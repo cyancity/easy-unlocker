@@ -35,7 +35,7 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	contentType := flagsSetString(flags, "content-type", "", "content type metadata for file credentials")
 	onConflict := flagsSetString(flags, "on-conflict", protocol.PutConflictFail, "conflict policy: fail, skip or overwrite")
 	deleteSource := flags.Bool("delete-source", false, "best-effort erase and remove --from-file after the vault write is confirmed")
-	grantLease := flagsSetString(flags, "grant-lease", "", "also request a revocable no-disk lease for this machine (for example 2h, 8h or 30d)")
+	expectIntakeFingerprint := flagsSetString(flags, "expect-intake-fingerprint", "", "expected six-digit intake key fingerprint (000 000), verified before first use")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -76,10 +76,12 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	var value []byte
 	var err error
 	sourcePath := ""
+	sourceIdentity := ""
+	var sourceFile *os.File
 	switch {
 	case strings.TrimSpace(*fromFile) != "":
 		sourcePath = strings.TrimSpace(*fromFile)
-		value, err = readPutFile(sourcePath)
+		value, sourceIdentity, sourceFile, err = readPutFileWithIdentity(sourcePath)
 	case strings.TrimSpace(*fromEnv) != "":
 		value, err = readPutEnv(strings.TrimSpace(*fromEnv))
 	default:
@@ -88,21 +90,14 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if sourceFile != nil {
+		defer sourceFile.Close()
+	}
 	defer cli.ClearBytes(value)
 	if !utf8.Valid(value) {
 		return errors.New("写入内容必须是合法 UTF-8（二进制文件型凭据当前不支持）")
 	}
 
-	leaseTTL := 0
-	if strings.TrimSpace(*grantLease) != "" {
-		leaseTTL, err = cli.ParseLeaseDurationWithMode(*grantLease, protocol.LeaseModeRevocable)
-		if err != nil {
-			return err
-		}
-		if leaseTTL == 0 {
-			return errors.New("--grant-lease 必须大于 0；不申请租约请省略该参数")
-		}
-	}
 	aliases, err := parsePutAliases(*aliasesRaw)
 	if err != nil {
 		return err
@@ -117,9 +112,13 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	if fieldValue == "" || fieldValue == "auto" {
 		fieldValue = autoPutField(value)
 	}
-	cwd, cwdErr := os.Getwd()
-	if cwdErr != nil && leaseTTL > 0 {
-		return errors.New("无法确定当前目录，不能安全签发目录范围租约")
+	expectedFingerprint := ""
+	if strings.TrimSpace(*expectIntakeFingerprint) != "" {
+		var fpErr error
+		expectedFingerprint, fpErr = cli.NormalizeIntakeFingerprint(*expectIntakeFingerprint)
+		if fpErr != nil {
+			return fpErr
+		}
 	}
 	ctx, cancel := cli.RequestContext(flags.ttl)
 	defer cancel()
@@ -127,7 +126,8 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 		Item: item, Aliases: aliases, Category: strings.ToLower(strings.TrimSpace(*category)),
 		Field: fieldValue, Value: string(value), Filename: strings.TrimSpace(*filename),
 		ContentType: strings.TrimSpace(*contentType), OnConflict: strings.ToLower(strings.TrimSpace(*onConflict)),
-		Purpose: flags.purpose, Requester: flags.requester, TTL: flags.ttl, LeaseTTL: leaseTTL, LeaseScopeDir: cwd,
+		Purpose: flags.purpose, Requester: flags.requester, TTL: flags.ttl,
+		ExpectIntakeFingerprint: expectedFingerprint,
 	})
 	if err != nil {
 		return err
@@ -147,20 +147,16 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	if err := updateItemsCacheAfterPut(configPath, item, aliases); err != nil {
 		fmt.Fprintf(os.Stderr, "easyGet: 更新本机条目名缓存失败（%v）；不影响已完成的入库\n", err)
 	}
-	if *deleteSource {
-		if err := deletePutSourceIfUnchanged(sourcePath, value); err != nil {
-			fmt.Fprintf(os.Stderr, "easyGet: 入库已完成，但源文件安全删除失败（%v）；请手动处理\n", err)
-		}
-	}
 	actionText := "新增"
 	if result.Action == protocol.PutActionUpdated {
 		actionText = "更新"
 	}
 	fmt.Fprintf(os.Stdout, "已%s入库：条目 %s，字段 %s，库 rev %d\n", actionText, item, fieldValue, result.VaultRev)
-	if result.LeaseWarning != "" {
-		fmt.Fprintf(os.Stderr, "easyGet: %s；入库本身已完成，之后取用会走正常审批\n", result.LeaseWarning)
-	} else if result.LeaseSaved {
-		fmt.Fprintf(os.Stdout, "本机不落盘租约已签发：%s\n", result.LeaseID)
+	if *deleteSource {
+		if err := deletePutSourceIfUnchanged(sourcePath, sourceFile, sourceIdentity, value); err != nil {
+			fmt.Fprintf(os.Stderr, "easyGet: 入库已完成，但源文件尽力擦除删除失败（%v）；请手动处理\n", err)
+			return exitError{code: putSourceCleanupFailedExitCode}
+		}
 	}
 	return nil
 }
@@ -178,17 +174,10 @@ func autoPutField(value []byte) string {
 	return protocol.FieldPassword
 }
 
-func deletePutSourceIfUnchanged(path string, original []byte) error {
-	current, err := readPutFile(path)
-	if err != nil {
-		return errors.New("删除前复核源文件失败")
-	}
-	same := bytes.Equal(current, original)
-	cli.ClearBytes(current)
-	if !same {
-		return errors.New("源文件在等待审批期间已变化，未删除")
-	}
-	return cli.SecureDeleteFile(path)
+const putSourceCleanupFailedExitCode = 2
+
+func deletePutSourceIfUnchanged(path string, originalFile *os.File, originalIdentity string, original []byte) error {
+	return cli.SecureDeleteVerifiedFile(path, originalFile, originalIdentity, original)
 }
 
 func readPutStream(r io.Reader, name string) ([]byte, error) {
@@ -208,13 +197,25 @@ func readPutStream(r io.Reader, name string) ([]byte, error) {
 	return raw, nil
 }
 
-func readPutFile(path string) ([]byte, error) {
-	file, _, err := cli.OpenRegularFile(path)
+func readPutFileWithIdentity(path string) ([]byte, string, *os.File, error) {
+	file, _, identity, err := cli.OpenRegularFileWithIdentity(path)
 	if err != nil {
-		return nil, errors.New("来源必须是可读的普通文件（拒绝软链接、FIFO 与目录）")
+		return nil, "", nil, errors.New("来源必须是可读的普通文件（拒绝软链接、FIFO 与目录）")
 	}
-	defer file.Close()
-	return readPutStream(file, "来源文件")
+	value, err := readPutStream(file, "来源文件")
+	if err != nil {
+		_ = file.Close()
+		return nil, "", nil, err
+	}
+	return value, identity, file, nil
+}
+
+func readPutFile(path string) ([]byte, error) {
+	value, _, file, err := readPutFileWithIdentity(path)
+	if file != nil {
+		defer file.Close()
+	}
+	return value, err
 }
 
 func readPutEnv(name string) ([]byte, error) {

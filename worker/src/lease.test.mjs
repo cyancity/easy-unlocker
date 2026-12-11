@@ -77,7 +77,7 @@ test("validateLeaseGrants enforces strict bounds, IDs, fields, and 30d TTL cap",
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, decision: "deny" }).status, 400);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, deviceOK: false }).status, 403);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, mode: "sign" }).status, 400);
-  assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, mode: "put" }).ok, true);
+  assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, mode: "put" }).status, 400);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, delivery: "file" }).status, 400);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, delivery: "" }).status, 400);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, item: "#items" }).status, 400);

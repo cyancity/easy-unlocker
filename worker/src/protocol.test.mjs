@@ -109,15 +109,13 @@ test("put pending view carries opaque payload and binding key, and direct sig is
     sshUser: "",
     certTTL: 0,
     putPayload: "v2.opaque-ciphertext",
-    leaseTTL: 2592000,
-    leaseMode: "revocable",
     deviceId: "dev1",
     deviceName: "workstation",
     requestKey: "0123456789abcdef",
   });
   assert.equal(view.put_payload, "v2.opaque-ciphertext");
   assert.equal(view.request_key, "0123456789abcdef");
-  assert.equal(view.lease_ttl, 2592000);
+  assert.equal(view.lease_ttl, undefined);
   assert.equal(allowsDirectSigApproval("android-google-services", "approve", "put"), false);
   assert.equal(allowsDirectSigApproval("android-google-services", "deny", "put"), true);
 });

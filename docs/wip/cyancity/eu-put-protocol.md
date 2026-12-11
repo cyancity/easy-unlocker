@@ -23,6 +23,6 @@
 ## 决策记录
 - 2026-12-11: `mode=put` 复用客户端随机 `request_key` 作为 boxpayload 绑定，避免为拿 request_id 增加两阶段协议。
 - 2026-12-11: 所有 `mode=put` 禁止通知栏 approve sig 直批；新增条目的“免批准”由后续批准端自动写入器完成，Broker 不解密也无法区分新增/覆盖。
-- 2026-12-11: `seal_public_key` 在 put 中必填，但用途不是接收凭据明文，而是接收不含 value 的 `PutReceipt`（action/vault_rev/lease_id），让 `--on-conflict skip` 与 `--grant-lease` 有明确回执。
+- 2026-12-11: `seal_public_key` 在 put 中必填，但用途不是接收凭据明文，而是接收不含 value 的 `PutReceipt`（action/vault_rev），让 `--on-conflict skip` 有明确回执。安全审查后明确：put 不携带租约请求、receipt 不含租约字段，Broker 也不接受 put 的 `lease_grants`。
 - 2026-12-11: 新增写入的“中转”不另做 W2 收件箱/配额：复用现有长轮询 pending 与 `request_key` 幂等重连，由在线 Desktop/Android 自动写入器处理；Go broker 重启或无人上线时仍会丢/超时，这是有意的简单取舍，后续 PR 描述需写明。
 - 2026-12-11: `kind=vault_write` data-only 审计推送不在本协议 PR 里做，避免继续膨胀；紧随其后的 broker 小 PR 先落地双端事件与推送接口，再由批准端写入集成调用。

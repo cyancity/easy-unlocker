@@ -22,7 +22,7 @@
 | vault `rev` 乐观锁（`expected_rev` → 409）与 `since_rev` 增量检查（→ 304） | ✅ | ✅ | 不带参数的老客户端照旧整份覆盖；老库读出按 `rev=1`；见 PROTOCOL.md「vault 版本号」 |
 | `mode=put` 请求线格式与大小上限（`put_payload` ≤192KiB、put 请求体 ≤256KiB、普通请求 ≤64KiB） | ✅ | ✅ | 共享 `internal/protocol/testdata/put_parity.json`；put 强制 ephemeral、`request_key` 绑定与 receipt `seal_public_key` |
 | vault 写入入口公钥 `GET/PUT/POST /v1/vault/intake-key` 与配对 grant 分发 | ✅ | ✅ | 同租户 requester 可 GET；仅 approver 可替换；Go 落 `<vaultFile>.intake-keys.json`，worker 落 DO storage；pair offer 与 join grant 在已注册时携带 `intake_pub` |
-| `mode=put` pending 转发、密封 receipt、禁通知栏 approve sig、`--grant-lease` 租约签发资格 | ✅ | ✅ | Broker 不解密，无法区分新增/覆盖，因此 approve 必须进批准端；deny sig 仍可用 |
+| `mode=put` pending 转发、密封 receipt、禁通知栏 approve sig、禁止 put 租约请求与 `lease_grants` | ✅ | ✅ | Broker 不解密，无法区分新增/覆盖，因此 approve 必须进批准端；deny sig 仍可用；存入绝不顺带签租约 |
 | QR 配对 `POST+GET /v1/pair/offer` | ✅ | ✅ | 密封 grant（X25519+HKDF+AES-GCM，session 作 AAD），5min TTL 取一次即焚；worker 侧走 WebCrypto |
 | 设备列表/撤销/续期 | ✅ | ✅ | 租户内；时间字段两端都是 RFC3339（worker 早先透传 epoch 毫秒，已对齐） |
 | 设备改名 `POST /v1/device/rename` | ✅ | ✅ | 租户内，approver |
@@ -80,7 +80,7 @@
 | 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED` 同 uid）；Windows 经 `SIO_AF_UNIX_GETPEERPID` 校验对端进程 Token SID；租约读写失败明确报错并回退正常审批；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
 | 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置；grant 携带 `intake_pub` 时同步写入本机 pin |
 | `.env` 批量导入（`easyGet import-env <file>`） | ✅ | 仅限负责人主力机：需 approver 令牌（`EASY_UNLOCKER_APPROVER_TOKEN`）和库的解锁密码。源文件只读打开、导入后原样保留；`internal/dotenv` 严格解析（引号、注释、`export`、BOM、CRLF，拒绝非法键名/控制符/超过 1MiB）；本地解密合并后重新加密，带 `expected_rev` 上传，409 只提示不覆盖；`--dry-run` 只打印去向账本（键名、6 类分组建议 login/totp/api/token/db/key，对齐 v2 设计稿分类色、新增/更新/未变/跳过），任何输出都不含值；冲突策略 `--on-conflict skip\|overwrite\|fail`，`.env` 内重复键不分大小写；overwrite 只改带 `origin:"dotenv"` 的单栏条目，不经别名、不碰手工条目，单行与多行互换时清空另一栏；写入条目带单调 `updated_at` 并清掉对应 `deleted` 墓碑；FIFO 等非普通文件直接拒绝不阻塞 |
-| `easyGet put`（agent 自助写入保险库） | ✅ | 只能从 `--from-file`/`--stdin`/`--from-env` 读值，刻意无 `--value`；本机 pin/校验 intake 公钥并显示 6 位指纹，put payload 端到端密封、receipt 只含元数据；默认 `--on-conflict fail`，`skip` 不删源文件，`overwrite` 留给批准端手机生物识别；`--delete-source` 仅在 confirmed added/updated 后重读比对、零化覆盖+fsync+unlink（CoW/SSD 上为尽力删除）；`--grant-lease` 复用 revocable 2-of-2 no-disk 租约；成功后无损更新本地 items 名缓存，任何 stdout/stderr 不含值；本行只表示 CLI 客户端完成，批准端自动写入仍待 Desktop/Android PR |
+| `easyGet put`（agent 自助写入保险库） | ✅ | 只能从 `--from-file`/`--stdin`/`--from-env` 读值，刻意无 `--value`；本机 pin/校验 intake 公钥并显示 6 位指纹，`intake.json` 私有权限/非软链/目录锁保护，`--expect-intake-fingerprint` 可在首次 pin 和发送密文前强制核对；put payload 端到端密封、receipt 只含元数据；默认 `--on-conflict fail`，`skip` 不删源文件，`overwrite` 留给批准端手机生物识别；`--delete-source` 仅在 confirmed added/updated 后保持原句柄、校验文件身份/未变字节/非硬链接并在同一句柄零化+fsync 后删除（CoW/SSD 上为尽力删除），清理失败退出 2；put 永不签租约，后续读取走正常审批；成功后无损更新本地 items 名缓存，任何 stdout/stderr 不含值；本行只表示 CLI 客户端完成，批准端自动写入仍待 Desktop/Android PR |
 
 ## Desktop（Wails，Windows/macOS）
 

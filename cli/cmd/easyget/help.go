@@ -78,6 +78,9 @@ PUT (store a credential)
     --stdin              standard input (interactive TTY is rejected)
     --from-env <ENV>     an environment variable
   There is intentionally no --value flag: never place a credential in argv.
+  For high-assurance first use, compare the intake fingerprint shown on the
+  approval device and pass --expect-intake-fingerprint "000 000"; a mismatch
+  is rejected before the key is pinned or any ciphertext is submitted.
 
   The value is sealed on this machine to the vault write-intake public key. The
   broker forwards only ciphertext. The approval side returns a metadata-only
@@ -95,13 +98,13 @@ PUT (store a credential)
   and --content-type when needed. Values must be UTF-8 text.
 
   --delete-source   only valid with --from-file; after a confirmed added/updated
-                    receipt, re-read and compare it, then zero-overwrite, fsync and unlink.
-                    A source changed while waiting is left untouched. This is
-                    best-effort on CoW/SSD filesystems, not cryptographic erasure.
-                    It never runs for a skipped write.
-  --grant-lease 2h  also create a revocable no-disk lease for this machine, so
-                    later reads in the current directory can use the normal lease
-                    path. The value still never touches the project directory.
+                    receipt, keep the original handle open, verify file identity and
+                    unchanged bytes, refuse hard-linked sources, then zero-overwrite,
+                    fsync and unlink. A source changed while waiting is left untouched.
+                    This is best-effort on CoW/SSD filesystems, not cryptographic erasure.
+                    It never runs for a skipped write. Cleanup failure exits 2.
+  easyGet put never creates a lease. Later reads use the normal approval path,
+  where any lease requires the usual phone fingerprint approval.
 
 PUT FLAGS
   --field <auto|password|note>
@@ -112,6 +115,8 @@ PUT FLAGS
   --on-conflict <fail|skip|overwrite>
                        default fail; overwrite is the only mode that can modify
                        an existing item and requires phone biometric approval
+  --expect-intake-fingerprint "000 000"
+                       verify the intake key fingerprint before first pinning/use
 
 RELEASE MODES (choose exactly one)
   --write-to <path>   Writes the value to <path> (0600 on Unix; private ACL on
@@ -207,6 +212,7 @@ EXIT CODES
   N     with --exec: the child's exit code
   1     anything else — denied, expired, broker unreachable, missing item,
         or "easyGet list" with nothing cached yet
+  2     put succeeded, but --delete-source cleanup failed and the source remains
 
 NEVER
   Do not print, log, echo or cat a released or submitted value, and do not paste it into a

@@ -282,7 +282,7 @@ const (
 )
 
 // PutReceipt 是批准端密封回请求方的入库回执（不含任何凭据明文）。
-// lease_id/lease_ttl 只在请求方申请了 revocable lease 且批准端同意时出现。
+// put 不允许顺带签发租约；lease_id/lease_ttl 仅用于识别并拒绝旧实现回执。
 type PutReceipt struct {
 	Version  int    `json:"v"`
 	Kind     string `json:"kind"`
@@ -313,20 +313,8 @@ func (r PutReceipt) Validate() error {
 	if r.VaultRev < 0 || r.VaultRev > maxPutReceiptRev || (r.Action != PutActionSkipped && r.VaultRev == 0) {
 		return errors.New("vault_rev is invalid")
 	}
-	if r.LeaseID != "" && !IsValidLeaseID(r.LeaseID) {
-		return errors.New("lease_id is invalid")
-	}
-	if r.LeaseTTL < 0 || r.LeaseTTL > MaxRevocableLeaseTTLSeconds {
-		return errors.New("lease_ttl is invalid")
-	}
-	if r.LeaseTTL > 0 && r.LeaseID == "" {
-		return errors.New("lease_ttl requires lease_id")
-	}
-	if r.LeaseID != "" && r.LeaseTTL == 0 {
-		return errors.New("lease_id requires lease_ttl")
-	}
-	if r.Action == PutActionSkipped && r.LeaseID != "" {
-		return errors.New("skipped put cannot grant a lease")
+	if r.LeaseID != "" || r.LeaseTTL != 0 {
+		return errors.New("put receipt must not grant a lease")
 	}
 	return nil
 }

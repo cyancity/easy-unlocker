@@ -84,55 +84,67 @@ func TestPutPendingDisablesDirectSigAndReturnsSealedReceipt(t *testing.T) {
 	}
 }
 
-func TestPutLeaseGrantIsIssuedWithSealedReceipt(t *testing.T) {
+func TestPutRejectsLeaseRequestAndDecisionGrants(t *testing.T) {
 	leaseFile := t.TempDir() + "/leases.json"
 	srv, ts, notifier, _ := newLeaseTestServer(t, leaseFile)
 	approver := pairTenantApprover(t, ts.URL, "phone-put-lease", "tenant-put-lease")
-	requester, deviceID := claimTenantRequester(t, ts.URL, approver, "put-lease-requester")
+	requester, _ := claimTenantRequester(t, ts.URL, approver, "put-lease-requester")
 	kp, _ := boxpayload.Generate()
 	defer kp.Clear()
 
-	req := testPutRequest(kp.PublicBase64())
-	req.LeaseMode = protocol.LeaseModeRevocable
-	req.LeaseTTL = protocol.MaxRevocableLeaseTTLSeconds
-	cancel, responses := startAsyncRequest(t, ts.URL, requester, req)
+	// 请求侧 fail-closed：put 不允许携带任何租约字段。用短超时 HTTP client，
+	// 若回归成“接受并长轮询”会立刻失败而不是挂住测试。
+	withLease := testPutRequest(kp.PublicBase64())
+	withLease.LeaseMode = protocol.LeaseModeRevocable
+	withLease.LeaseTTL = protocol.MaxRevocableLeaseTTLSeconds
+	rawBody, err := json.Marshal(withLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq, err := http.NewRequest(http.MethodPost, ts.URL+"/v1/request", strings.NewReader(string(rawBody)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+requester)
+	httpReq.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		t.Fatalf("put request with lease was not rejected promptly: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("put request with lease status=%d, want 400", resp.StatusCode)
+	}
+
+	// 批准侧 fail-closed：即便请求本身有效，也不能在 mode=put 决定里附带 lease_grants。
+	cancel, responses := startAsyncRequest(t, ts.URL, requester, testPutRequest(kp.PublicBase64()))
 	defer cancel()
 	note := waitNote(t, notifier)
-
 	leaseID := hexLeaseID(77)
 	code, raw := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+note.RequestID, approver, protocol.Decision{
 		Decision: "approve",
 		Payload:  "v2.put-receipt-with-lease",
 		LeaseGrants: []protocol.LeaseGrant{{
-			ID: leaseID, Item: req.Item, VaultItemID: "vault-item-1", Field: protocol.FieldNote, TTL: protocol.MaxRevocableLeaseTTLSeconds,
+			ID: leaseID, Item: "android-google-services", VaultItemID: "vault-item-1", Field: protocol.FieldNote, TTL: protocol.MaxRevocableLeaseTTLSeconds,
 		}},
 	})
-	if code != http.StatusOK {
-		t.Fatalf("put lease approve status=%d body=%s", code, raw)
+	if code != http.StatusBadRequest {
+		t.Fatalf("put lease grant decision status=%d body=%s, want 400", code, raw)
 	}
-	final := <-responses
-	if final.Status != protocol.StatusApproved || len(final.Leases) != 1 {
-		t.Fatalf("put lease response=%+v", final)
-	}
-	issued := final.Leases[0]
-	if issued.ID != leaseID || issued.Item != req.Item || issued.Field != protocol.FieldNote || len(issued.BrokerShare) != 43 {
-		t.Fatalf("unexpected issued put lease: %+v", issued)
-	}
-
 	code, raw = doLeaseJSON(t, http.MethodGet, ts.URL+"/v1/leases", approver, nil)
 	if code != http.StatusOK {
-		t.Fatalf("lease list status=%d", code)
-	}
-	if strings.Contains(string(raw), issued.BrokerShare) {
-		t.Fatalf("lease list leaked broker share: %s", raw)
+		t.Fatalf("lease list status=%d body=%s", code, raw)
 	}
 	var listed protocol.LeaseListResponse
-	if err := json.Unmarshal(raw, &listed); err != nil || len(listed.Leases) != 1 {
-		t.Fatalf("lease list body=%s err=%v", raw, err)
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatal(err)
 	}
-	if listed.Leases[0].DeviceID != deviceID || listed.Leases[0].ID != leaseID {
-		t.Fatalf("unexpected listed lease: %+v", listed.Leases[0])
+	if len(listed.Leases) != 0 {
+		t.Fatalf("put lease grant was issued despite rejection: %+v", listed.Leases)
 	}
+	cancel()
+	<-responses
 	srv.ClosePending()
 }
 

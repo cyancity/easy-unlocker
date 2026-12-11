@@ -28,10 +28,10 @@ func main() {
 	}
 }
 
-// exitError 只用来把 --exec 子进程的退出码原样透出去。
+// exitError 用来把已经向用户解释过的失败转换成明确的进程退出码。
 type exitError struct{ code int }
 
-func (e exitError) Error() string { return fmt.Sprintf("--exec 的子进程退出码 %d", e.code) }
+func (e exitError) Error() string { return fmt.Sprintf("exit code %d", e.code) }
 
 func run(args []string) error {
 	if len(args) == 0 {

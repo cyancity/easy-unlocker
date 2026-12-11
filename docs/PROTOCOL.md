@@ -137,7 +137,7 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
 }
 ```
 
-校验要点：`item`/`purpose` 必填；`ttl` 1 ≤ x ≤ broker `--max-ttl`（默认 1h）；`mode=sign` 强制 `public_key` + `seal_public_key` 且禁止 `lease_ttl > 0` 与 `lease_mode`；`item="#items"` 是 list 握手的保留名且禁止 `lease_ttl > 0` 与 `lease_mode`；`delivery != "ephemeral"`（落盘写入）硬禁 `lease_ttl > 0` 与 `lease_mode`（服务端返回 400）；`item="#bundle"` 是批量请求保留名（强制 `mode=write`、`delivery=ephemeral`、`seal_public_key` 与非空 `items`，且禁止通过通知栏 `sig` 直批）；`mode=put` 是写入保险库请求（禁止保留条目名、禁止 target/field/sign 字段、强制 `delivery=ephemeral`、`request_key` 至少 16 字节、`put_payload` 为 `v2.` 信封、`seal_public_key` 必填用于密封回执，且同样禁止通知栏 approve `sig` 直批）。非 put 请求禁止携带 `put_payload`。
+校验要点：`item`/`purpose` 必填；`ttl` 1 ≤ x ≤ broker `--max-ttl`（默认 1h）；`mode=sign` 强制 `public_key` + `seal_public_key` 且禁止 `lease_ttl > 0` 与 `lease_mode`；`item="#items"` 是 list 握手的保留名且禁止 `lease_ttl > 0` 与 `lease_mode`；`delivery != "ephemeral"`（落盘写入）硬禁 `lease_ttl > 0` 与 `lease_mode`（服务端返回 400）；`item="#bundle"` 是批量请求保留名（强制 `mode=write`、`delivery=ephemeral`、`seal_public_key` 与非空 `items`，且禁止通过通知栏 `sig` 直批）；`mode=put` 是写入保险库请求（禁止保留条目名、禁止 target/field/sign 字段、禁止 `lease_ttl`/`lease_mode`、强制 `delivery=ephemeral`、`request_key` 至少 16 字节、`put_payload` 为 `v2.` 信封、`seal_public_key` 必填用于密封回执，且同样禁止通知栏 approve `sig` 直批）。非 put 请求禁止携带 `put_payload`。
 
 请求体上限：普通请求仍 ≤64KiB；只有合法 `mode=put` 可以到 256KiB。`value` 的 128KiB 是明文硬上限，不等于所有 128KiB 文本都一定能装进信封：JSON 转义会膨胀，客户端必须在密封前按实际 `put_payload` 长度预检 192KiB 信封上限并给出本地错误。
 
@@ -204,13 +204,11 @@ intake_pub  = X25519(intake_priv, basepoint)
   "item": "android-google-services",
   "field": "note",
   "action": "added | updated | skipped",
-  "vault_rev": 7,
-  "lease_id": "32hex（可选）",
-  "lease_ttl": 2592000
+  "vault_rev": 7
 }
 ```
 
-`lease_id` 与 `lease_ttl` 必须同时出现；`skipped` 不得签发租约。`action` 必须服从密封 payload 里的 `on_conflict`：`fail` 只允许 `added`，`skip` 只允许 `added|skipped`，`overwrite` 只允许 `added|updated`；请求方必须拒绝违反该矩阵或条目/字段不匹配的回执。请求方申请 `--grant-lease` 时使用现有 `lease_mode="revocable"` + `lease_ttl` 请求字段，批准端仍在 `lease_grants` 中下发授权，Broker 只生成 `broker_share`；请求方本机已有原文，因此可以用与读取路径相同的 2-of-2 逻辑创建本地租约密文。
+`lease_id` 与 `lease_ttl` 不属于合法 put receipt；出现任一字段都必须拒绝。`action` 必须服从密封 payload 里的 `on_conflict`：`fail` 只允许 `added`，`skip` 只允许 `added|skipped`，`overwrite` 只允许 `added|updated`；请求方必须拒绝违反该矩阵或条目/字段不匹配的回执。`mode=put` 一律不得携带 `lease_ttl`/`lease_mode`，Broker 也不得在 put 决定里接受 `lease_grants`：存入本身绝不顺带签发租约，后续读取如需租约必须走正常读取审批与指纹确认。
 
 #### 幂等续等（request_key）
 
