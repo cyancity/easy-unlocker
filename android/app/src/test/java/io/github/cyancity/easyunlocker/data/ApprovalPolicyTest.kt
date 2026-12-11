@@ -98,7 +98,7 @@ class ApprovalPolicyTest {
             mode = "write",
             delivery = Delivery.EPHEMERAL,
             lease_ttl = 7200,
-            selectedLeaseTtl = 900,
+            selectedLeaseTtl = 0,
         )
 
         assertTrue(ApprovalPolicy.requiresBiometricConfirmation(diskReq))
@@ -134,10 +134,16 @@ class ApprovalPolicyTest {
                 is ApprovalValidation.TargetChanged,
         )
 
-        // Non-disk ephemeral request allows biometric, device_credential, password, or no-lock fallback.
+        // Non-disk ephemeral request approved "this time only" allows device_credential, password, or no-lock fallback.
         val okEph = ApprovalPolicy.validateApproval(listOf(ephemeralReq), "req-eph", "req-eph", ApprovalPolicy.VIA_DEVICE_CREDENTIAL)
         assertTrue(okEph is ApprovalValidation.Allowed)
-        assertEquals(900, (okEph as ApprovalValidation.Allowed).approvedLeaseTtl)
+        assertEquals(0, (okEph as ApprovalValidation.Allowed).approvedLeaseTtl)
+        // Picking any lease (even a legacy short one) makes it biometric-only.
+        val leased = ephemeralReq.copy(selectedLeaseTtl = 900)
+        assertTrue(
+            ApprovalPolicy.validateApproval(listOf(leased), "req-eph", "req-eph", ApprovalPolicy.VIA_DEVICE_CREDENTIAL)
+                is ApprovalValidation.Rejected,
+        )
     }
 
     @Test

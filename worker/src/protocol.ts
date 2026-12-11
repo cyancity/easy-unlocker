@@ -490,3 +490,98 @@ export function checkDecisionLeaseGrantsEligibility(p: {
 export function shouldIssueDiskWriteTicket(mode: string, delivery: string, item: string): boolean {
   return mode === "write" && delivery !== "ephemeral" && item !== RESERVED_LIST_ITEM;
 }
+
+export const VAULT_WRITE_ACTION_ADDED = "added";
+export const MAX_VAULT_WRITE_AUDIT_REV = 2 ** 53 - 1;
+
+export interface VaultWriteEventView {
+  id: string;
+  request_id: string;
+  writer_device_id?: string;
+  writer_device_name?: string;
+  requester_device_id?: string;
+  requester_device_name?: string;
+  item: string;
+  field?: string;
+  action: string;
+  vault_item_id?: string;
+  vault_rev: number;
+  written_at: string;
+  created_at: string;
+}
+
+const CONTROL_OR_FORMAT_RE = /[\p{Cc}\p{Cf}]/u;
+const RFC3339_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+const ALLOWED_VAULT_WRITE_AUDIT_KEYS = new Set([
+  "request_id",
+  "item",
+  "field",
+  "action",
+  "vault_item_id",
+  "vault_rev",
+  "requester_device_id",
+  "requester_device_name",
+  "written_at",
+]);
+
+function auditTextError(name: string, value: string, maxBytes: number, required: boolean): string {
+  if (value === "") return required ? `${name} is required` : "";
+  if (utf8Bytes(value) > maxBytes) return `${name} is too long`;
+  if (CONTROL_OR_FORMAT_RE.test(value)) return `${name} contains control or format characters`;
+  if (trimSpaceOrFormat(value) === "") return `${name} must not be whitespace-only`;
+  return "";
+}
+
+function isStrictRFC3339(s: string): boolean {
+  const m = RFC3339_RE.exec(s);
+  if (!m) return false;
+  const [year, month, day, hour, min, sec] = m.slice(1, 7).map(Number);
+  if (month < 1 || month > 12 || hour > 23 || min > 59 || sec > 59) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (day < 1 || day > daysInMonth) return false;
+  if (m[7] && (Number(m[8]) > 23 || Number(m[9]) > 59)) return false;
+  return Number.isFinite(Date.parse(s));
+}
+
+/** 对齐 Go VaultWriteAuditRequest.Validate：只接受 added 的元数据审计；审计字段不是数据传输通道。 */
+export function validateVaultWriteAudit(body: unknown): string {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) return "audit body must be an object";
+  const obj = body as Record<string, unknown>;
+  for (const key of Object.keys(obj)) if (!ALLOWED_VAULT_WRITE_AUDIT_KEYS.has(key)) return "unknown audit field";
+  const requestId = optStr(obj.request_id);
+  if (!requestId.ok) return "request_id must be a string";
+  const requestIdErr = auditTextError("request_id", requestId.value, 128, true);
+  if (requestIdErr !== "") return requestIdErr;
+  if (trimSpaceOrFormat(requestId.value) !== requestId.value) return "request_id must not have leading or trailing whitespace";
+  const item = optStr(obj.item);
+  if (!item.ok) return "item must be a string";
+  const itemErr = auditTextError("item", item.value, 200, true);
+  if (itemErr !== "") return itemErr;
+  if (trimSpaceOrFormat(item.value) !== item.value) return "item must not have leading or trailing whitespace";
+  if (item.value.startsWith("#") || isReservedItemName(item.value)) return "item cannot be a reserved name";
+  const field = optStr(obj.field);
+  if (!field.ok || (field.value !== "password" && field.value !== "note")) return "field must be password or note";
+  const action = optStr(obj.action);
+  if (!action.ok || action.value !== VAULT_WRITE_ACTION_ADDED) return "action must be added";
+  const vaultItemId = optStr(obj.vault_item_id);
+  if (!vaultItemId.ok) return "vault_item_id must be a string";
+  const vaultItemIdErr = auditTextError("vault_item_id", vaultItemId.value, 128, false);
+  if (vaultItemIdErr !== "") return vaultItemIdErr;
+  if (typeof obj.vault_rev !== "number" || !Number.isSafeInteger(obj.vault_rev) || obj.vault_rev < 1 || obj.vault_rev > MAX_VAULT_WRITE_AUDIT_REV) {
+    return "vault_rev is invalid";
+  }
+  const requesterId = optStr(obj.requester_device_id);
+  if (!requesterId.ok) return "requester_device_id must be a string";
+  const requesterIdErr = auditTextError("requester_device_id", requesterId.value, 128, false);
+  if (requesterIdErr !== "") return requesterIdErr;
+  const requesterName = optStr(obj.requester_device_name);
+  if (!requesterName.ok) return "requester_device_name must be a string";
+  const requesterNameErr = auditTextError("requester_device_name", requesterName.value, 128, false);
+  if (requesterNameErr !== "") return requesterNameErr;
+  if (requesterName.value !== "" && requesterId.value === "") return "requester_device_name requires requester_device_id";
+  const writtenAt = optStr(obj.written_at);
+  if (!writtenAt.ok) return "written_at must be a string";
+  if (writtenAt.value !== "" && !isStrictRFC3339(writtenAt.value)) return "written_at must be RFC3339";
+  return "";
+}

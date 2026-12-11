@@ -42,6 +42,8 @@ sealed interface SyncResult {
     data object Locked : SyncResult
     data object Rejected : SyncResult
     data object Busy : SyncResult
+    /** 网关回 401：这台手机在网关上已被撤销 / 过期。 */
+    data object Unauthorized : SyncResult
     data class Failed(val reason: String) : SyncResult
 
     fun label(): String = when (this) {
@@ -56,6 +58,7 @@ sealed interface SyncResult {
         Locked -> "已上锁，解锁后再同步"
         Rejected -> "网关上的库解不开，已保留本地库并暂停上传"
         Busy -> "网关上的库一直在变，稍后再同步"
+        Unauthorized -> "这台手机在网关上的授权已失效"
         is Failed -> "同步失败，已保留本地库：$reason"
     }
 }
@@ -94,6 +97,8 @@ class VaultSyncer(private val repo: VaultRepository) {
         }
         return try {
             block()
+        } catch (e: BrokerHttpException) {
+            if (e.unauthorized) SyncResult.Unauthorized else SyncResult.Failed(e.message?.take(80) ?: "网络错误")
         } catch (e: Exception) {
             SyncResult.Failed(e.message?.take(80) ?: "网络错误")
         }

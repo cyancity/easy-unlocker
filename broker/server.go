@@ -335,10 +335,16 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleLeaseAction(w, r)
 	case r.URL.Path == "/v1/audit/disk-write":
 		s.handleDiskWriteAudit(w, r)
+	case r.URL.Path == "/v1/audit/vault-write":
+		s.handleVaultWriteAudit(w, r)
 	case r.URL.Path == "/v1/device/disk-write-events":
 		s.handleDiskWriteEvents(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/device/disk-write-events/"):
 		s.handleDiskWriteEventGet(w, r)
+	case r.URL.Path == "/v1/device/vault-write-events":
+		s.handleVaultWriteEvents(w, r)
+	case strings.HasPrefix(r.URL.Path, "/v1/device/vault-write-events/"):
+		s.handleVaultWriteEventGet(w, r)
 	case r.URL.Path == "/v1/device/devices":
 		s.handleDeviceList(w, r)
 	case r.URL.Path == "/v1/device/revoke":

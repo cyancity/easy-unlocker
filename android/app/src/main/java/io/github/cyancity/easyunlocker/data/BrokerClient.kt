@@ -72,7 +72,7 @@ class BrokerClient(
         return when (code) {
             404 -> null
             in 200..299 -> parseDiskWriteEventJson(text)
-            else -> throw RuntimeException("Broker $code $text")
+            else -> throw BrokerHttpException(code, text)
         }
     }
 
@@ -218,13 +218,13 @@ class BrokerClient(
                 require(blob.isNotBlank()) { "Broker 返回的库为空" }
                 VaultPull.Fetched(blob, optStringStrict(o, "wrap"), parseRev(o))
             }
-            else -> throw RuntimeException("Broker $code")
+            else -> throw BrokerHttpException(code, text)
         }
 
         internal fun parseVaultPush(code: Int, text: String): VaultPush = when (code) {
             in 200..299 -> VaultPush.Stored(runCatching { parseRev(JSONObject(text)) }.getOrNull())
             409 -> VaultPush.Conflict(runCatching { parseRev(JSONObject(text)) }.getOrNull())
-            else -> throw RuntimeException("Broker $code")
+            else -> throw BrokerHttpException(code, text)
         }
 
         /** rev 是非负整数；老 Broker 不带这个字段，返回 null。 */
@@ -400,7 +400,7 @@ class BrokerClient(
 
     private fun request(method: String, path: String, body: String?, bearer: String): String {
         val (code, text) = exchange(method, path, body, bearer)
-        if (code !in 200..299) throw RuntimeException("Broker $code $text")
+        if (code !in 200..299) throw BrokerHttpException(code, text)
         return text
     }
 
@@ -423,5 +423,19 @@ class BrokerClient(
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
         return code to text
+    }
+}
+
+/**
+ * 网关回了非 2xx。unauthorized = 这台手机的令牌在网关上已失效（被撤销 / 过期）：
+ * 必须是 401 且响应体是 Broker 自己的 JSON `{"status":"unauthorized"}`（Go 与 CF Worker 两套都这么回）。
+ * 公共 Wi-Fi 认证页、代理回的 HTML 401 不算，免得误判成解绑把库锁了。
+ */
+class BrokerHttpException(val status: Int, body: String) : RuntimeException("Broker $status $body") {
+    val unauthorized: Boolean = status == 401 && isBrokerUnauthorized(body)
+
+    companion object {
+        internal fun isBrokerUnauthorized(body: String): Boolean =
+            runCatching { JSONObject(body).optString("status") == "unauthorized" }.getOrDefault(false)
     }
 }

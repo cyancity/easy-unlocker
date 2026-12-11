@@ -13,6 +13,7 @@
 | 批量请求与租约字段（`#bundle`、`items`、`lease_ttl`） | ✅ | ✅ | 禁用通知栏 `sig` 直批；两端校验与 `PendingView` 一致 |
 | 第三期：2-of-2 可吊销 30 天租约（`lease_mode=revocable`、`lease_grants`、`/v1/leases/*`、设备撤销级联、60/分限流） | ✅ | ✅ | `MaxLeaseTTLSeconds=28800` 保留给老内存租约，`MaxRevocableLeaseTTLSeconds=2592000` 仅用于可吊销租约；`GET /v1/leases` 永不返回 `broker_share`；Go broker 与 CF worker 已对齐 |
 | 第三期：落盘禁租约硬校验与落盘审计推送（`dw_ticket`、`/v1/audit/disk-write`、`/v1/device/disk-write-events*`、30s 未回报兜底、data-only FCM `kind=disk_write`） | ✅ | ✅ | D1=方案 I（落盘禁租约+每次指纹+审计推送），D2=方案 N2（data-only 高优 FCM，零敏感路径过 Google）；Go broker 与 CF worker 已对齐 |
+| 保险库新增写入审计推送（`/v1/audit/vault-write`、`/v1/device/vault-write-events*`、data-only FCM `kind=vault_write`） | ✅ | ✅ | 仅 Broker 传输/存储与推送通道；批准端写入后上报 `added` 元数据，无值/文件名/内容；严格 JSON/UTF-8 上限/`vault_rev` 整数词形一致；按 `request_id` 幂等且冲突 409，事件 7 天/200 条、幂等索引 7 天/1000 条；30 次/设备/分上报限流、10 次/租户/分推送上限；桌面/Android 写入侧接入待后续 PR |
 | 推送式接入（`join-link`、`pair/join`、`join-requests`、429 限流、FCM `kind=join`） | ✅ | ✅ | `join_id` 仅存 SHA-256 哈希；批准绑定 `pub`；grant 读一次即焚 |
 | sign 模式（`public_key`/`ssh_user`/`cert_ttl`） | ✅ | ✅ | 手机端签 OpenSSH 证书 |
 | 请求方指定放哪栏（`field`：`password`/`note`） | ✅ | ✅ | 请求方只给建议，批准页仍可切栏；空 = 批准端自己定（有密码放密码，没密码放备注） |
@@ -43,6 +44,7 @@
 | 第三期：30 天可吊销租约审批/管理与落盘推送告警（`disk_write_v1`） | ❌ | ❌ | Android 待 PR 3C 实现；iOS 暂未排期，老版 iOS 忽略未知字段保持单次审批兼容 |
 | 推送式接入（加入链接管理 + 6 位 SAS 审批卡） | ✅ | ❌ | 禁止通知栏直批，App 内核对 SAS 后生物识别批准；iOS 不轮询 `join-requests` |
 | 请求方指定的栏作为默认（`field`） | ✅ | ✅ | 请求方用 `--field password|note` 点名；批准页仍可切栏。值在备注里的条目不必每次手切 |
+| 自动上锁时间可选（立即/1/5/15 分钟/永不）+ 手动锁上 | ✅ | ❌ | 从最后一个界面退到后台开始计时（单调时钟，深睡用闹钟兜底，库锁着不挂闹钟；转屏也起表但多给 5 秒，转到一半断掉照样到点锁）；解锁态只在进程内存，划掉/被杀/重启必重新解锁；弹层持锁、选文件、转屏的宽限不叠加，合计最多 2 分钟；锁库统一清条目、表单、弹层、配对码、敏感剪贴板，每步互不牵连，飞行中的请求回来也不会带出锁屏或写回已清内容；远端 401 解绑（任一网关，只认 Broker 的 JSON `unauthorized`，门户页 HTML 401 不算）或换密钥立即锁一次并提示；落盘、签出任何租约（含老式最长 8 小时不可吊销租约）、覆盖已有条目每次强生物识别。iOS 未排期 |
 | 批准页就地新建条目 | ✅ | ✅ | 选择面板首行「新建条目…」+ 空库直开；名称预填请求 item；保存按 requestId 自动选中，仍需手动批准；弹层开着持库锁防切后台打断 |
 | sign 批准页（登录用户/有效期/公钥指纹/选 CA） | ✅ | ✅ | |
 | 编辑页一键生成 CA 私钥填备注 | ✅ | ✅ | |
@@ -60,7 +62,7 @@
 | 设备管理：配对码/撤销/续期 | ✅ | ✅ | |
 | 设备管理：改名 | ✅ | ✅ | /v1/device/rename |
 | 推送：FCM / APNs | ✅ | ❌ | iOS APNs 未接入：个人团队无 Push capability，轮询兜底；待付费账号验真 |
-| 密码批准兜底（无指纹时） | ✅ | ✅ | 仅限不落盘请求；落盘请求强制走生物识别确认 |
+| 密码批准兜底（无指纹时） | ✅ | ✅ | 仅限不落盘且不签租约（选「仅这次」）的请求；落盘或签租约强制走生物识别确认（iOS 目前不签租约） |
 | 批准记录（筛选 + 详情页） | ✅ | ✅ | 详情页字段 via/field/took_ms/command_line 两端一致；iOS via 细分 faceid/touchid/opticid |
 | 导出密文备份 / 导入（含 Bitwarden） | ✅ | 🚧 | Android 导出（保存到文件/分享）+ .eu1 整库导入 + Bitwarden 导入全通；iOS 有导出和 Bitwarden 导入，缺 .eu1 导入 |
 | FLAG_SECURE 截屏保护 | ✅ | ➖ | iOS 原生截屏行为不同 |

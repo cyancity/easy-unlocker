@@ -67,7 +67,7 @@ body.bare .sidebar, body.bare .tabbar { display: none; }
    1024 以下（到最小窗口 960）侧栏收成 64 宽图标栏，悬停出名字，徽标挂在图标角上 */
 @media (max-width: 1279px) { :root { --side-w: 220px; --list-w: 300px; } }
 @media (max-width: 1023px) and (min-width: 761px) {
-  :root { --side-w: 64px; }
+  :root { --side-w: 64px; --pane-pad: 24px; }
   .sidebar { padding: 10px 6px; }
   .brand { justify-content: center; padding: 2px 0 12px; }
   .brand-name, .nav-item .grow, .nav-item .count, .side-foot .grow { display: none; }
@@ -77,11 +77,11 @@ body.bare .sidebar, body.bare .tabbar { display: none; }
   .side-foot { flex-direction: column; padding: 8px 0 0; gap: 2px; }
 }
 
-/* 内容：每页是一整块实底卡，工具条是卡的顶行（52 高，下边一根细线），不再浮在内容上 */
+/* 内容：每页是一整块实底卡，工具条是卡的顶行（52 高，下边一根细线），不再浮在内容上。卡片限最大宽、水平居中 */
 .main { position: relative; min-width: 0; min-height: 0; }
 .page { display: none; position: relative; height: 100%; min-height: 0; flex-direction: column; }
 .page.active { display: flex; }
-body:not(.bare) .page.active { background: var(--card); border: 1px solid var(--hair); border-radius: var(--r-card); overflow: hidden; }
+body:not(.bare) .page.active { background: var(--card); border: 1px solid var(--hair); border-radius: var(--r-card); overflow: hidden; width: 100%; max-width: var(--page-max); margin-inline: auto; }
 .toolbar { flex: none; min-height: var(--bar-h); padding: 8px 12px 8px 20px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--hair); }
 .page > .toolbar.glass { background: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none; border-radius: 0; isolation: auto; }
 .page > .toolbar.glass::before, .page > .toolbar.glass::after { display: none; }
@@ -103,9 +103,20 @@ body:not(.bare) .page.active { background: var(--card); border: 1px solid var(--
 
 .card { background: var(--card); border: 1px solid var(--hair); border-radius: var(--r-card); }
 .pane { overflow: auto; min-height: 0; }
-.page-pane { flex: 1; }
-.pane-inner { max-width: 760px; padding: 20px 26px 32px; }
+.page-pane { flex: 0 1 auto; }
+.pane-inner { padding: 24px var(--pane-pad) 32px; }
 .pane-inner > .lead { color: var(--muted); margin-bottom: 16px; }
+
+/* 单列页（待批准、取一条凭据、设备）：卡片和内容同宽，内容少时多高就多高，内容超出窗口时卡片封顶、只在卡里滚。
+   工具条左内边距和内容一样，标题和内容左边对齐 */
+@media (min-width: 761px) {
+  body:not(.bare) :is(#page-approve, #page-request, #page-devices).active { max-width: var(--col-card); height: auto; max-height: 100%; }
+  :is(#page-approve, #page-request, #page-devices, #page-import) > .toolbar { padding-inline: var(--pane-pad) 20px; }
+}
+@media (max-width: 1023px) and (min-width: 761px) {
+  .pane-inner { padding-block: 20px 28px; }
+  :is(#page-approve, #page-request, #page-devices, #page-import) > .toolbar { padding-right: 16px; }
+}
 
 /* 手机底部标签栏（窄窗口才出现） */
 .tabbar { display: none; }

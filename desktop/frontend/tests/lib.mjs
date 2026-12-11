@@ -44,7 +44,7 @@ export async function overflowReport(page) {
   });
 }
 
-// 可见文字的最小字号。
+// 可见文字的最小字号。唯一例外：凭据库列表的列表头、分组头 13px，行里的备注小标题和分类信息 12px。
 export async function minFontReport(page) {
   return page.evaluate(() => {
     const bad = [];
@@ -57,7 +57,8 @@ export async function minFontReport(page) {
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) continue;
       const fs = parseFloat(getComputedStyle(el).fontSize);
-      if (fs < 14) bad.push(`${fs}px「${n.textContent.trim().slice(0, 16)}」`);
+      const meta = (fs === 13 && el.closest(".list-head .t, .group-head")) || (fs === 12 && el.closest("#page-library .row .t2, #page-library .row .t3"));
+      if (fs < 14 && !meta) bad.push(`${fs}px「${n.textContent.trim().slice(0, 16)}」`);
     }
     return bad;
   });
