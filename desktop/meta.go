@@ -10,6 +10,7 @@ import (
 
 	"github.com/cyancity/easy-unlocker/cli"
 	"github.com/cyancity/easy-unlocker/internal/dotenv"
+	"github.com/cyancity/easy-unlocker/internal/vaultwrite"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -52,10 +53,7 @@ type itemMeta struct {
 	RecoveryUsed  int         `json:"recovery_used,omitempty"`
 }
 
-type recoveryCodeEntry struct {
-	Code string `json:"code"`
-	Used bool   `json:"used"`
-}
+type recoveryCodeEntry = vaultwrite.RecoveryCode
 
 func isValidCategory(cat string) bool {
 	for _, g := range dotenv.Groups {
@@ -97,70 +95,18 @@ func extraInt(extra map[string]json.RawMessage, key string) int {
 }
 
 func extractRecoveryCodes(item vaultItem) []recoveryCodeEntry {
-	for _, field := range []string{"recovery_codes", "recovery"} {
-		raw, ok := item.Extra[field]
-		if !ok || len(raw) == 0 {
-			continue
-		}
-		var entries []recoveryCodeEntry
-		if json.Unmarshal(raw, &entries) == nil && len(entries) > 0 {
-			out := make([]recoveryCodeEntry, 0, len(entries))
-			for _, e := range entries {
-				code := strings.TrimSpace(e.Code)
-				if code != "" {
-					out = append(out, recoveryCodeEntry{Code: code, Used: e.Used})
-				}
-			}
-			if len(out) > 0 {
-				return out
-			}
-		}
-		var list []string
-		if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
-			out := make([]recoveryCodeEntry, 0, len(list))
-			for _, s := range list {
-				if code := strings.TrimSpace(s); code != "" {
-					out = append(out, recoveryCodeEntry{Code: code})
-				}
-			}
-			if len(out) > 0 {
-				return out
-			}
-		}
-		var text string
-		if json.Unmarshal(raw, &text) == nil {
-			if out := parseRecoveryLines(text); len(out) > 0 {
-				return out
-			}
-		}
-	}
-	return nil
+	return vaultwrite.ExtractRecoveryCodes(item.Extra)
 }
 
 func parseRecoveryLines(text string) []recoveryCodeEntry {
-	var out []recoveryCodeEntry
-	for _, line := range strings.Split(text, "\n") {
-		code := strings.TrimSpace(line)
-		if code == "" {
-			continue
-		}
-		used := false
-		for _, suffix := range []string{"（已用）", "(used)", "[used]"} {
-			if strings.HasSuffix(strings.ToLower(code), strings.ToLower(suffix)) {
-				code = strings.TrimSpace(code[:len(code)-len(suffix)])
-				used = true
-				break
-			}
-		}
-		if code != "" {
-			out = append(out, recoveryCodeEntry{Code: code, Used: used})
-		}
-	}
-	return out
+	return vaultwrite.ParseRecoveryLines(text)
 }
 
 func safeValueTail(category, secret string) string {
 	if category == string(dotenv.GroupKey) || category == string(dotenv.GroupTOTP) {
+		return ""
+	}
+	if strings.ContainsAny(secret, "\r\n") {
 		return ""
 	}
 	runes := []rune(secret)
