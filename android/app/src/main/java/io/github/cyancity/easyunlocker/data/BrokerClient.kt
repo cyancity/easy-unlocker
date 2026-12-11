@@ -432,7 +432,7 @@ class BrokerClient(
  * 公共 Wi-Fi 认证页、代理回的 HTML 401 不算，免得误判成解绑把库锁了。
  */
 class BrokerHttpException(val status: Int, body: String) : RuntimeException("Broker $status $body") {
-    val unauthorized: Boolean = status == 401 // RED: N5
+    val unauthorized: Boolean = status == 401 && isBrokerUnauthorized(body)
 
     companion object {
         internal fun isBrokerUnauthorized(body: String): Boolean =

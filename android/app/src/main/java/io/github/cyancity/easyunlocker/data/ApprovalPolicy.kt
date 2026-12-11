@@ -73,7 +73,7 @@ object ApprovalPolicy {
      * 不按新旧区分，否则请求方省掉 lease_mode 就能降级成密码批准。
      */
     fun grantsLease(req: PendingRequest): Boolean =
-        isRevocableLease(req) && resolveApprovedLeaseTtl(req, req.selectedLeaseTtl) > 0 // RED: N1
+        resolveApprovedLeaseTtl(req, req.selectedLeaseTtl) > 0
 
     /** 落盘与一切租约批准：每次都要强生物识别，不能用密码、系统 PIN 或无认证放行。只有「仅这次」才允许兜底。 */
     fun requiresBiometricConfirmation(req: PendingRequest): Boolean = isDiskWrite(req) || grantsLease(req)

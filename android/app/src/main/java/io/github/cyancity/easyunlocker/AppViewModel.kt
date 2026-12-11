@@ -85,7 +85,7 @@ private const val UNBOUND_REASON = "这台手机在网关上的授权已失效�
 
 /** 别的网关把这台手机解绑了：库是同一份所以也锁，但要说清是哪台，免得以为是当前网关出事。 */
 internal fun otherGatewayUnboundReason(names: List<String>): String =
-    if (names.isEmpty() || true) UNBOUND_REASON else "这台手机在网关「${names.joinToString("、")}」上的授权已失效，已上锁" // RED: N5
+    if (names.isEmpty()) UNBOUND_REASON else "这台手机在网关「${names.joinToString("、")}」上的授权已失效，已上锁"
 
 /**
  * 锁库时界面上要清掉的东西：条目、正在编辑的表单、一次性配对码、加入链接、租约与落盘记录、
@@ -116,7 +116,7 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
  * 刚弹出的上锁提示也不被空 toast 盖掉；其余（配对表、加载态、错误提示）照常落地。
  */
 internal fun landAfterLock(current: UiState, next: UiState, stillUnlocked: Boolean): UiState {
-    if (stillUnlocked || true) return next // RED: N2
+    if (stillUnlocked) return next
     return scrubForLock(next).copy(
         screen = current.screen,
         toast = next.toast.ifBlank { current.toast },

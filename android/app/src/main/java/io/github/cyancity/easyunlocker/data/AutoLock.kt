@@ -124,7 +124,7 @@ class AutoLockController(private val clock: () -> Long) {
      */
     fun onStop(changingConfigurations: Boolean) {
         started = (started - 1).coerceAtLeast(0)
-        if (started > 0 || changingConfigurations) return // RED: N4
+        if (started > 0) return
         // 真退后台就收掉转屏宽限；已经在走的表不因为再来一次转屏而多给。
         if (!changingConfigurations) rotating = false else if (!timer.inBackground) rotating = true
         timer.onBackground(clock())
@@ -138,7 +138,7 @@ class AutoLockController(private val clock: () -> Long) {
 
     /** 下一次该检查的时刻离现在多少毫秒；前台、永不或库已锁返回 null。 */
     fun nextCheckIn(): Long? {
-        if (!inBackground) return null // RED: N3
+        if (!inBackground || !vaultUnlocked()) return null
         return timer.remaining(clock(), deadline())
     }
 
@@ -179,7 +179,7 @@ class AutoLockController(private val clock: () -> Long) {
         val hold = if (holds > 0) HOLD_GRACE_MS else 0L
         val pick = if (picking) (PICK_GRACE_MS - base).coerceAtLeast(0L) else 0L
         val rotate = if (rotating) ROTATE_GRACE_MS else 0L
-        return hold + pick + rotate // RED: N4
+        return maxOf(hold, pick, rotate).coerceAtMost(MAX_GRACE_MS)
     }
 
     companion object {
@@ -200,7 +200,12 @@ object LockSteps {
     fun runAll(steps: List<() -> Unit>, onError: (Throwable) -> Unit = {}): Int {
         var failed = 0
         steps.forEach { step ->
-            step() // RED: N3
+            try {
+                step()
+            } catch (e: Exception) {
+                failed++
+                onError(e)
+            }
         }
         return failed
     }
