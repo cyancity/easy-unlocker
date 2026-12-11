@@ -31,14 +31,15 @@ internal object DiskWritePushHandler {
         if (data[Notifications.EXTRA_KIND]?.trim() != Notifications.KIND_DISK_WRITE) {
             return false
         }
-        val eventId = data[Notifications.EXTRA_EVENT_ID]?.trim().orEmpty()
+        val rawEventId = data[Notifications.EXTRA_EVENT_ID].orEmpty()
+        val safeEventId = if (BrokerClient.isValidEventId(rawEventId)) rawEventId else ""
         val gateway = data[Notifications.EXTRA_GATEWAY]?.trim().orEmpty()
         var fetched: DiskWriteEvent? = null
         var resolvedGateway = gateway
-        if (eventId.isNotEmpty()) {
+        if (safeEventId.isNotEmpty()) {
             val targets = resolveTargetPairings(gateway, pairings)
             for (pairing in targets) {
-                val ev = runCatching { fetchEvent(pairing, eventId) }.getOrNull()
+                val ev = runCatching { fetchEvent(pairing, safeEventId) }.getOrNull()
                 if (ev != null) {
                     fetched = ev
                     if (resolvedGateway.isBlank()) resolvedGateway = pairing.url
@@ -46,7 +47,7 @@ internal object DiskWritePushHandler {
                 }
             }
         }
-        runCatching { showNotification(eventId, resolvedGateway, fetched) }
+        runCatching { showNotification(safeEventId, resolvedGateway, fetched) }
         return true
     }
 

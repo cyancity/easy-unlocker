@@ -64,11 +64,10 @@ class BrokerClient(
         return parseDiskWriteEventsJson(raw)
     }
 
-    /** 拉取单条落盘审计事件详情；不存在返回 null。 */
+    /** 拉取单条落盘审计事件详情；非法 ID 直接拦截不发网络请求，不存在返回 null。 */
     fun diskWriteEvent(id: String): DiskWriteEvent? {
-        val clean = id.trim()
-        if (clean.isEmpty() || clean.contains('/')) return null
-        val path = "/v1/device/disk-write-events/${URLEncoder.encode(clean, "UTF-8")}"
+        if (!isValidEventId(id)) return null
+        val path = "/v1/device/disk-write-events/$id"
         val (code, text) = exchange("GET", path, null, deviceToken)
         return when (code) {
             404 -> null
@@ -205,6 +204,11 @@ class BrokerClient(
     }
 
     companion object {
+        private val EVENT_ID_RE = Regex("^[A-Za-z0-9_-]{1,128}$")
+
+        /** 严格白名单校验落盘事件 ID：仅允许 1..128 位 ASCII 字母/数字/_/-，拦截 . / .. / 斜杠 / 百分号 / 空白与控制字符。 */
+        fun isValidEventId(id: String): Boolean = EVENT_ID_RE.matches(id)
+
         internal fun parseVaultPull(code: Int, text: String): VaultPull = when (code) {
             304 -> VaultPull.NotModified
             404 -> VaultPull.Missing

@@ -205,6 +205,7 @@ class ApprovalPolicyTest {
             delivery = Delivery.EPHEMERAL,
             lease_ttl = BundleWire.MAX_REVOCABLE_LEASE_TTL_SECONDS,
             leaseMode = LeaseMode.REVOCABLE,
+            deviceId = "dev-1",
         )
         assertTrue(ApprovalPolicy.isRevocableLease(revocable30d))
         assertEquals(2592000, ApprovalPolicy.effectiveMaxLeaseTtl(revocable30d))
@@ -238,7 +239,7 @@ class ApprovalPolicyTest {
     }
 
     @Test
-    fun diskWriteFillSshAndListStrictlyForbidRevocableLease() {
+    fun diskWriteFillSshListGlobalPairingTokenAndNonWriteModeStrictlyForbidRevocableLease() {
         val base = PendingRequest(
             request_id = "r-base",
             item = "API_KEY",
@@ -246,6 +247,7 @@ class ApprovalPolicyTest {
             delivery = Delivery.EPHEMERAL,
             lease_ttl = BundleWire.MAX_REVOCABLE_LEASE_TTL_SECONDS,
             leaseMode = LeaseMode.REVOCABLE,
+            deviceId = "dev-1",
         )
         val forbidden = listOf(
             base.copy(delivery = Delivery.FILE, target = "/app/.env"),
@@ -254,6 +256,10 @@ class ApprovalPolicyTest {
             base.copy(target = "browser-fill:https://example.com"),
             base.copy(target = "fill:https://example.com"),
             base.copy(mode = "sign", target = ""),
+            base.copy(mode = "", target = ""),
+            base.copy(mode = "read", target = ""),
+            base.copy(deviceId = "", target = ""),
+            base.copy(deviceId = "   ", target = ""),
             base.copy(item = ReservedItem.LIST, target = ""),
         )
         forbidden.forEach { req ->

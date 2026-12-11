@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -77,7 +78,7 @@ class LeaseWireTest {
     }
 
     @Test
-    fun prepareLeaseBundleNeverIssuesGrantsForDiskWriteOrOneShotOrFill() {
+    fun prepareLeaseBundleNeverIssuesGrantsForDiskWriteOneShotFillBlankDeviceOrNonWriteMode() {
         val item = VaultItem(id = "vid-1", name = "Secret", secret = "s")
         val entry = listOf(BundleGrantInput("SECRET", "secret", "", item, VaultField.PASSWORD, "s"))
 
@@ -88,6 +89,7 @@ class LeaseWireTest {
             target = "/app/.env",
             lease_ttl = 2592000,
             leaseMode = LeaseMode.REVOCABLE,
+            deviceId = "dev-1",
         )
         val diskPrepared = BundleWire.prepareLeaseBundle(diskReq, entry, 2592000)
         assertEquals(0, diskPrepared.leaseTtl)
@@ -104,6 +106,45 @@ class LeaseWireTest {
         val fillPrepared = BundleWire.prepareLeaseBundle(fillReq, entry, 2592000)
         assertEquals(0, fillPrepared.leaseTtl)
         assertTrue(fillPrepared.grants.isEmpty())
+
+        val globalPairingReq = oneShotReq.copy(deviceId = "")
+        val globalPrepared = BundleWire.prepareLeaseBundle(globalPairingReq, entry, 2592000)
+        assertEquals(0, globalPrepared.leaseTtl)
+        assertTrue(globalPrepared.grants.isEmpty())
+        assertFalse(JSONObject(String(globalPrepared.payloadBytes, Charsets.UTF_8)).getJSONArray("items").getJSONObject(0).has("lease_id"))
+
+        val nonWriteReq = oneShotReq.copy(mode = "")
+        val nonWritePrepared = BundleWire.prepareLeaseBundle(nonWriteReq, entry, 2592000)
+        assertEquals(0, nonWritePrepared.leaseTtl)
+        assertTrue(nonWritePrepared.grants.isEmpty())
+        assertFalse(JSONObject(String(nonWritePrepared.payloadBytes, Charsets.UTF_8)).getJSONArray("items").getJSONObject(0).has("lease_id"))
+    }
+
+    @Test
+    fun eventIdWhitelistRejectsTraversalAndSpecialCharsWithoutNetworkCall() {
+        assertTrue(BrokerClient.isValidEventId("0123456789abcdef0123456789abcdef"))
+        assertTrue(BrokerClient.isValidEventId("ev_123-ABC"))
+        assertTrue(BrokerClient.isValidEventId("a".repeat(128)))
+
+        val badIds = listOf(
+            "",
+            ".",
+            "..",
+            "../other",
+            "a/b",
+            "a\\b",
+            "ev?x=1",
+            "ev#frag",
+            "%2e%2e",
+            " ev1",
+            "ev1\n",
+            "a".repeat(129),
+        )
+        val offlineClient = BrokerClient("http://127.0.0.1:1", "tok", connectTimeoutMs = 50, readTimeoutMs = 50)
+        badIds.forEach { bad ->
+            assertFalse("Expected invalid event_id: $bad", BrokerClient.isValidEventId(bad))
+            assertNull("Must reject without network call for $bad", offlineClient.diskWriteEvent(bad))
+        }
     }
 
     @Test

@@ -1,7 +1,10 @@
 package io.github.cyancity.easyunlocker
 
+import android.app.Notification
+import androidx.core.app.NotificationCompat
 import io.github.cyancity.easyunlocker.data.DiskWriteEvent
 import io.github.cyancity.easyunlocker.data.Pairing
+import io.github.cyancity.easyunlocker.data.VaultAuthFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -68,7 +71,7 @@ class DiskWriteNotificationTest {
             deviceId = "dev-1",
             deviceName = "arm-free",
             item = "API_KEY",
-            path = "/home/ubuntu/.env",
+            path = "/srv/app/.env",
             status = "confirmed",
             approvedAt = "2026-12-11T08:00:00Z",
             writtenAt = "2026-12-11T08:00:01Z",
@@ -154,5 +157,68 @@ class DiskWriteNotificationTest {
         assertTrue(handledUnknown)
         assertTrue(leaked.isEmpty())
         assertTrue(unknownGatewayFallback)
+    }
+
+    @Test
+    fun pushHandlerRejectsTraversalOrInvalidEventIdAndDowngradesToGenericReminder() {
+        val p1 = Pairing("id-1", "Main", "https://gw1.example.com", "tok-1")
+        val badIds = listOf("..", ".", "../admin", "a/b", "ev?foo=1", "%2e%2e", "a".repeat(129))
+        badIds.forEach { badId ->
+            var fetchCalled = false
+            var shownEventId = "sentinel"
+            var shownEvent: DiskWriteEvent? = DiskWriteEvent("x", "r", item = "k", path = "/tmp/x")
+            val handled = DiskWritePushHandler.handleDataMessage(
+                data = mapOf(
+                    Notifications.EXTRA_KIND to Notifications.KIND_DISK_WRITE,
+                    Notifications.EXTRA_EVENT_ID to badId,
+                    Notifications.EXTRA_GATEWAY to "https://gw1.example.com",
+                ),
+                pairings = listOf(p1),
+                fetchEvent = { _, _ ->
+                    fetchCalled = true
+                    null
+                },
+                showNotification = { eventId, _, event ->
+                    shownEventId = eventId
+                    shownEvent = event
+                },
+            )
+            assertTrue(handled)
+            assertFalse("Must never fetch for invalid event_id=$badId", fetchCalled)
+            assertEquals("Must strip invalid event_id from notification intent", "", shownEventId)
+            assertNull("Must downgrade to fallback notification for $badId", shownEvent)
+        }
+    }
+
+    @Test
+    fun diskWriteNotificationUsesPrivateVisibilityAndSanitizedLockscreenPublicVersion() {
+        assertEquals(Notification.VISIBILITY_PRIVATE, Notifications.DISK_WRITE_CHANNEL_VISIBILITY)
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, Notifications.DISK_WRITE_NOTIFICATION_VISIBILITY)
+        val pub = Notifications.publicDiskWriteNotificationContent()
+        assertEquals("凭据已写入磁盘", pub.title)
+        assertEquals("解锁手机查看详情", pub.shortText)
+        assertFalse(pub.shortText.contains("/"))
+        assertFalse(pub.bigText.contains(".env"))
+    }
+
+    @Test
+    fun revokePromptRetentionAndLockGenGuardProtectRetryAndLockedState() {
+        val prompt = ItemLeasePrompt(
+            vaultItemId = "vid-1",
+            itemName = "OPENAI_API_KEY",
+            actionLabel = "已修改",
+            activeCount = 2,
+        )
+        // Failure must keep prompt open so user can retry immediately.
+        assertEquals(prompt, nextItemLeasePromptAfterRevoke(prompt, clearPrompt = true, succeeded = false))
+        // Success with clearPrompt dismisses the prompt.
+        assertNull(nextItemLeasePromptAfterRevoke(prompt, clearPrompt = true, succeeded = true))
+        // Unrelated revocations do not dismiss the prompt.
+        assertEquals(prompt, nextItemLeasePromptAfterRevoke(prompt, clearPrompt = false, succeeded = true))
+
+        // In-flight disk-write detail callback must be dropped when vault is locked or lockGen advanced.
+        assertTrue(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = true, startGen = 3, currentGen = 3))
+        assertFalse(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = false, startGen = 3, currentGen = 3))
+        assertFalse(VaultAuthFlow.shouldApplyUnlockedUiUpdate(isUnlocked = true, startGen = 3, currentGen = 4))
     }
 }

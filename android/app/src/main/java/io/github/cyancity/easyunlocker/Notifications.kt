@@ -13,6 +13,7 @@ import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.DiskWriteEvent
 import java.time.Instant
 import java.time.ZoneId
@@ -44,6 +45,10 @@ object Notifications {
 
     const val FALLBACK_DISK_WRITE_TITLE = "凭据已写入磁盘"
     const val FALLBACK_DISK_WRITE_BODY = "有设备写入磁盘凭据，点开查看详情"
+    const val PUBLIC_DISK_WRITE_TITLE = "凭据已写入磁盘"
+    const val PUBLIC_DISK_WRITE_BODY = "解锁手机查看详情"
+    const val DISK_WRITE_CHANNEL_VISIBILITY = Notification.VISIBILITY_PRIVATE
+    const val DISK_WRITE_NOTIFICATION_VISIBILITY = NotificationCompat.VISIBILITY_PRIVATE
 
     private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.CHINA)
 
@@ -104,7 +109,7 @@ object Notifications {
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
                 description = "设备将凭据写入磁盘时的实时审计与未确认兜底告警"
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                lockscreenVisibility = DISK_WRITE_CHANNEL_VISIBILITY
                 setShowBadge(true)
                 enableLights(true)
                 enableVibration(true)
@@ -153,8 +158,16 @@ object Notifications {
         }
     }
 
+    /** 锁屏脱敏版本：绝不暴露设备名、条目名或文件路径。 */
+    internal fun publicDiskWriteNotificationContent(): DiskWriteNotificationContent =
+        DiskWriteNotificationContent(
+            title = PUBLIC_DISK_WRITE_TITLE,
+            shortText = PUBLIC_DISK_WRITE_BODY,
+            bigText = PUBLIC_DISK_WRITE_BODY,
+        )
+
     internal fun notificationIdForEvent(eventId: String): Int {
-        val clean = eventId.trim()
+        val clean = if (BrokerClient.isValidEventId(eventId)) eventId else ""
         return if (clean.isEmpty()) {
             0x44570000 or ((System.currentTimeMillis() and 0xFFFFL).toInt())
         } else {
@@ -175,13 +188,15 @@ object Notifications {
         }
         ensureChannel(context)
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        val safeEventId = if (BrokerClient.isValidEventId(eventId)) eventId else ""
         val content = formatDiskWriteNotification(event)
-        val notifId = notificationIdForEvent(eventId)
+        val publicContent = publicDiskWriteNotificationContent()
+        val notifId = notificationIdForEvent(safeEventId)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             action = ACTION_OPEN_DISK_WRITE
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(EXTRA_KIND, KIND_DISK_WRITE)
-            putExtra(EXTRA_EVENT_ID, eventId)
+            if (safeEventId.isNotEmpty()) putExtra(EXTRA_EVENT_ID, safeEventId)
             if (gateway.isNotBlank()) putExtra(EXTRA_GATEWAY, gateway)
         }
         val pi = PendingIntent.getActivity(
@@ -190,6 +205,14 @@ object Notifications {
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val publicVersion = NotificationCompat.Builder(context, DISK_WRITE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_unlocker)
+            .setContentTitle(publicContent.title)
+            .setContentText(publicContent.shortText)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
         val notification = NotificationCompat.Builder(context, DISK_WRITE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_unlocker)
             .setContentTitle(content.title)
@@ -197,6 +220,8 @@ object Notifications {
             .setStyle(NotificationCompat.BigTextStyle().bigText(content.bigText))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(DISK_WRITE_NOTIFICATION_VISIBILITY)
+            .setPublicVersion(publicVersion)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()

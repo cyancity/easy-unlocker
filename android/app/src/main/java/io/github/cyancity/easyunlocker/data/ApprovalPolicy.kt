@@ -31,16 +31,20 @@ object ApprovalPolicy {
         return target.startsWith("browser-fill:") || target.startsWith("fill:")
     }
 
-    /** 仅当 lease_mode=="revocable"、不落盘、且非 fill/ssh/#items 时允许签发可吊销租约（最高 30 天）。 */
+    /** 仅当 mode=="write"、已配对设备(deviceId 非空)、lease_mode=="revocable"、不落盘且非 fill/#items 时允许签发可吊销租约（最高 30 天）。 */
     fun isRevocableLease(req: PendingRequest): Boolean =
-        BundleWire.isRevocableMode(req.leaseMode) &&
+        req.mode == "write" &&
+            req.deviceId.isNotBlank() &&
+            BundleWire.isRevocableMode(req.leaseMode) &&
             !isDiskWrite(req) &&
-            req.mode != "sign" &&
             !ReservedItem.isListRequest(req.item) &&
             !isFillRequest(req)
 
     fun effectiveMaxLeaseTtl(req: PendingRequest): Int {
-        if (isDiskWrite(req) || req.mode == "sign" || ReservedItem.isListRequest(req.item) || isFillRequest(req)) {
+        if (req.mode != "write" || isDiskWrite(req) || ReservedItem.isListRequest(req.item) || isFillRequest(req)) {
+            return 0
+        }
+        if (BundleWire.isRevocableMode(req.leaseMode) && req.deviceId.isBlank()) {
             return 0
         }
         return BundleWire.clampLeaseTtl(req.lease_ttl, req.leaseMode)

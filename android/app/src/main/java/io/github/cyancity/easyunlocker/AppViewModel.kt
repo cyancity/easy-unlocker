@@ -68,6 +68,13 @@ data class ItemLeasePrompt(
     val activeCount: Int,
 )
 
+/** 吊销失败时保留关联租约提示弹窗以便重试，仅在成功且要求关闭时清空。 */
+internal fun nextItemLeasePromptAfterRevoke(
+    current: ItemLeasePrompt?,
+    clearPrompt: Boolean,
+    succeeded: Boolean,
+): ItemLeasePrompt? = if (clearPrompt && succeeded) null else current
+
 /** 别的网关上有几条待批准。只报数量——批准必须在收到请求的那台网关上做，所以按钮是「切过去」。 */
 data class OtherPending(val pairingId: String, val count: Int)
 
@@ -389,7 +396,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             prefs.activePairingId = target.id
         }
         val isDiskWrite = kind == Notifications.KIND_DISK_WRITE
-        val cleanEventId = diskWriteEventId?.trim().orEmpty()
+        val cleanEventId = diskWriteEventId?.takeIf { BrokerClient.isValidEventId(it) }.orEmpty()
         _state.value = _state.value.copy(
             fromNotification = true,
             activePairingId = target?.id ?: _state.value.activePairingId,
@@ -1980,7 +1987,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val payloadBytes = prepared?.payloadBytes ?: value.toByteArray(Charsets.UTF_8)
                 val leaseGrants = prepared?.grants.orEmpty()
-                val envelope = BoxPayload.seal(pending.seal_public_key, pending.request_id, payloadBytes)
+                val envelope = try {
+                    BoxPayload.seal(pending.seal_public_key, pending.request_id, payloadBytes)
+                } finally {
+                    payloadBytes.fill(0)
+                }
                 broker.decide(pending.request_id, "approve", envelope, leaseGrants)
                 if (_state.value.rememberAlias && pending.item.isNotBlank() &&
                     pending.item.lowercase() != item.name.lowercase() &&
@@ -2072,7 +2083,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 require(pending.seal_public_key.isNotBlank()) { "这次批量请求缺少传输公钥" }
                 val prepared = BundleWire.prepareLeaseBundle(pending, grantInputs, approvedLease)
-                val envelope = BoxPayload.seal(pending.seal_public_key, pending.request_id, prepared.payloadBytes)
+                val envelope = try {
+                    BoxPayload.seal(pending.seal_public_key, pending.request_id, prepared.payloadBytes)
+                } finally {
+                    prepared.payloadBytes.fill(0)
+                }
                 broker.decide(pending.request_id, "approve", envelope, prepared.grants)
                 val summary = prepared.items.joinToString(", ") { it.env }
                 val leaseLabel = if (approvedLease > 0) " · 租约 ${BundleWire.formatLeaseDuration(approvedLease)}" else ""
@@ -2330,13 +2345,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     (!deviceId.isNullOrBlank() && lease.deviceId == deviceId) ||
                                     (!vaultItemId.isNullOrBlank() && lease.vaultItemId == vaultItemId)
                             },
-                            itemLeasePrompt = if (clearPrompt) null else _state.value.itemLeasePrompt,
+                            itemLeasePrompt = nextItemLeasePromptAfterRevoke(_state.value.itemLeasePrompt, clearPrompt, succeeded = true),
                             toast = successText(count),
                         )
                     },
                     onFailure = { e ->
                         _state.value = _state.value.copy(
-                            itemLeasePrompt = if (clearPrompt) null else _state.value.itemLeasePrompt,
+                            itemLeasePrompt = nextItemLeasePromptAfterRevoke(_state.value.itemLeasePrompt, clearPrompt, succeeded = false),
                             toast = e.message ?: "吊销租约失败",
                         )
                     },
@@ -2386,10 +2401,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val pairingId = pairing.id
+        val gen = lockGen.get()
         if (!silent) _state.value = _state.value.copy(diskWritesLoading = true, diskWritesError = "")
         Thread {
             val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).diskWriteEvents() }
             main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 if (_state.value.activePairingId != pairingId) return@post
                 result.fold(
                     onSuccess = { list ->
@@ -2411,33 +2428,38 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openDiskWriteDetail(eventId: String) {
-        val clean = eventId.trim()
-        if (clean.isEmpty()) {
+        if (!BrokerClient.isValidEventId(eventId)) {
             openDiskWrites()
             return
         }
-        val cached = _state.value.diskWriteEvents.firstOrNull { it.id == clean }
+        val cached = _state.value.diskWriteEvents.firstOrNull { it.id == eventId }
         _state.value = _state.value.copy(
             screen = Screen.DiskWriteDetail,
-            openDiskWriteEventId = clean,
+            openDiskWriteEventId = eventId,
             openDiskWriteEvent = cached,
             diskWritesError = "",
         )
-        loadDiskWriteDetail(clean)
+        loadDiskWriteDetail(eventId)
         loadLeases(silent = true)
     }
 
     private fun loadDiskWriteDetail(eventId: String) {
+        if (!BrokerClient.isValidEventId(eventId)) {
+            _state.value = _state.value.copy(diskWritesLoading = false, diskWritesError = "无效的落盘事件标识")
+            return
+        }
         val pairing = _state.value.activePairing
         if (pairing == null || pairing.deviceToken.isBlank()) {
             _state.value = _state.value.copy(diskWritesLoading = false, diskWritesError = "当前未配对网关")
             return
         }
         val pairingId = pairing.id
+        val gen = lockGen.get()
         _state.value = _state.value.copy(diskWritesLoading = true, diskWritesError = "")
         Thread {
             val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).diskWriteEvent(eventId) }
             main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 if (_state.value.activePairingId != pairingId) return@post
                 result.fold(
                     onSuccess = { ev ->
