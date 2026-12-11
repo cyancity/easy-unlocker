@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -417,5 +418,219 @@ func TestAndroidFormatRoundTripAndMergeSemantics(t *testing.T) {
 	}
 	if ab.Items[0].Name != "GitHub (冲突 aaaaaa)" || len(ab.Items[0].Aliases) != 1 || ab.Items[0].Aliases[0] != "code" {
 		t.Fatalf("conflict rename/alias drop mismatch: %+v", ab.Items[0])
+	}
+}
+
+// Regression F2: remote clearing password.wrap ("") must not be resurrected by stale local wrap.
+func TestRegressionF2_RemoteClearedWrapNotResurrected(t *testing.T) {
+	blob1 := sealAndroidFixture(t, testKey, `{"items":[],"vault_id":"v-wrap","deleted":{}}`)
+	blob2 := sealAndroidFixture(t, testKey, `{"items":[{"id":"p1","name":"PHONE","aliases":[],"secret":"s","note":"","updated_at":100}],"vault_id":"v-wrap","deleted":{}}`)
+
+	rem := &fakeRemote{
+		blob: blob1, wrap: "old-password-wrap", rev: 1,
+		conflictsLeft: 1,
+		onConflict: func(r *fakeRemote) {
+			r.blob, r.wrap, r.rev = blob2, "", 2
+		},
+	}
+	res, err := Commit(context.Background(), rem, Session{Key: testKey, Blob: blob1, Wrap: "old-password-wrap", Rev: 1}, func(p *Plaintext) error {
+		_, e := AddItem(p, ItemInput{Name: "DESK", Category: "api", Fields: map[string]string{"secret": "s"}}, 200)
+		return e
+	})
+	if err != nil {
+		t.Fatalf("Commit 409 failed: %v", err)
+	}
+	if res.Wrap != "" || rem.wrap != "" {
+		t.Fatalf("F2: 409 conflict resurrected cleared wrap: res.Wrap=%q rem.wrap=%q", res.Wrap, rem.wrap)
+	}
+
+	rem2 := &fakeRemote{blob: blob2, wrap: "", rev: 2}
+	res2, err := Commit(context.Background(), rem2, Session{Key: testKey, Blob: blob1, Wrap: "old-password-wrap", Rev: 0}, func(p *Plaintext) error {
+		_, e := AddItem(p, ItemInput{Name: "DESK2", Category: "api", Fields: map[string]string{"secret": "s"}}, 200)
+		return e
+	})
+	if err != nil {
+		t.Fatalf("Commit rev=0 failed: %v", err)
+	}
+	if res2.Wrap != "" || rem2.wrap != "" {
+		t.Fatalf("F2: rev=0 fetch resurrected cleared wrap: res2.Wrap=%q rem2.wrap=%q", res2.Wrap, rem2.wrap)
+	}
+}
+
+// Regression F3: 409 conflict must replay mutation on latest remote (preserve secret rotation,
+// refuse updating deleted item without resurrecting tombstone, reject duplicate add, replay delete).
+func TestRegressionF3_ConflictReplaysMutationOnLatestRemote(t *testing.T) {
+	// 1) Partial UpdateItem (purpose only) must not roll back Phone's newly rotated secret.
+	v1 := `{"vault_id":"v-rot","items":[{"id":"2","name":"OPENAI_API_KEY","aliases":["openai"],"secret":"sk-OLD-REVOKED","note":"","updated_at":100,"category":"api","purpose":"old"}]}`
+	v2 := `{"vault_id":"v-rot","items":[{"id":"2","name":"OPENAI_API_KEY","aliases":["openai"],"secret":"sk-NEW-ROTATED-ON-PHONE","note":"","updated_at":150,"category":"api","purpose":"old"}]}`
+	blob1, blob2 := sealAndroidFixture(t, testKey, v1), sealAndroidFixture(t, testKey, v2)
+	rem := &fakeRemote{
+		blob: blob1, wrap: "w", rev: 1, conflictsLeft: 1,
+		onConflict: func(r *fakeRemote) { r.blob, r.rev = blob2, 2 },
+	}
+	res, err := Commit(context.Background(), rem, Session{Key: testKey, Blob: blob1, Wrap: "w", Rev: 1}, func(p *Plaintext) error {
+		_, e := UpdateItem(p, "OPENAI_API_KEY", ItemInput{Purpose: strPtr("生产推理")}, 200)
+		return e
+	})
+	if err != nil {
+		t.Fatalf("partial UpdateItem conflict failed: %v", err)
+	}
+	if got := res.Plaintext.Items[0].Secret; got != "sk-NEW-ROTATED-ON-PHONE" {
+		t.Fatalf("F3: partial UpdateItem rolled back rotated secret to %q", got)
+	}
+	if string(res.Plaintext.Items[0].Extra["purpose"]) != `"生产推理"` {
+		t.Fatalf("F3: purpose not applied on replay: %v", res.Plaintext.Items[0].Extra)
+	}
+
+	// 2) UpdateItem on stale rev when Phone deleted item must return ErrItemNotFound and keep tombstone.
+	vDeleted := `{"vault_id":"v-rot","items":[],"deleted":{"2":150}}`
+	blobDel := sealAndroidFixture(t, testKey, vDeleted)
+	remDel := &fakeRemote{
+		blob: blob1, wrap: "w", rev: 1, conflictsLeft: 1,
+		onConflict: func(r *fakeRemote) { r.blob, r.rev = blobDel, 2 },
+	}
+	_, err = Commit(context.Background(), remDel, Session{Key: testKey, Blob: blob1, Wrap: "w", Rev: 1}, func(p *Plaintext) error {
+		_, e := UpdateItem(p, "OPENAI_API_KEY", ItemInput{Purpose: strPtr("改已删条目")}, 200)
+		return e
+	})
+	if !errors.Is(err, ErrItemNotFound) {
+		t.Fatalf("F3: updating remote-deleted item err=%v, want ErrItemNotFound", err)
+	}
+	if len(remDel.puts) != 1 || remDel.blob != blobDel {
+		t.Fatalf("F3: updating deleted item pushed overwrite or resurrected tombstone: puts=%v", remDel.puts)
+	}
+
+	// 3) AddItem when Phone already added same name must return ErrDuplicateName on replay (no conflict-rename).
+	blobEmpty := sealAndroidFixture(t, testKey, `{"vault_id":"v-rot","items":[],"deleted":{}}`)
+	remDup := &fakeRemote{
+		blob: blobEmpty, wrap: "w", rev: 1, conflictsLeft: 1,
+		onConflict: func(r *fakeRemote) { r.blob, r.rev = blob2, 2 },
+	}
+	_, err = Commit(context.Background(), remDup, Session{Key: testKey, Blob: blobEmpty, Wrap: "w", Rev: 1}, func(p *Plaintext) error {
+		_, e := AddItem(p, ItemInput{Name: "OPENAI_API_KEY", Category: "api", Fields: map[string]string{"secret": "sk-desk"}}, 200)
+		return e
+	})
+	if !errors.Is(err, ErrDuplicateName) || len(remDup.puts) != 1 {
+		t.Fatalf("F3: duplicate AddItem on conflict err=%v puts=%v, want ErrDuplicateName & 1 put", err, remDup.puts)
+	}
+
+	// 4) DeleteItem on conflict replays delete on latest remote while keeping Phone's newly added item.
+	vBoth := `{"vault_id":"v-rot","items":[{"id":"2","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-NEW","note":"","updated_at":150},{"id":"3","name":"PHONE_NEW","aliases":[],"secret":"p","note":"","updated_at":160}]}`
+	blobBoth := sealAndroidFixture(t, testKey, vBoth)
+	remDrop := &fakeRemote{
+		blob: blob1, wrap: "w", rev: 1, conflictsLeft: 1,
+		onConflict: func(r *fakeRemote) { r.blob, r.rev = blobBoth, 2 },
+	}
+	resDrop, err := Commit(context.Background(), remDrop, Session{Key: testKey, Blob: blob1, Wrap: "w", Rev: 1}, func(p *Plaintext) error {
+		return DeleteItem(p, "OPENAI_API_KEY", 200)
+	})
+	if err != nil {
+		t.Fatalf("F3: DeleteItem conflict replay failed: %v", err)
+	}
+	if len(resDrop.Plaintext.Items) != 1 || resDrop.Plaintext.Items[0].Name != "PHONE_NEW" || resDrop.Plaintext.Deleted["2"] != 200 {
+		t.Fatalf("F3: DeleteItem conflict replay state=%+v", resDrop.Plaintext)
+	}
+}
+
+// Regression F5: DecodePlaintext(strict=true) must match Android VaultCodec (allow non-reserved '#'-prefixed names).
+func TestRegressionF5_StrictDecodeAllowsAndroidHashPrefixedItems(t *testing.T) {
+	androidPlain := `{"items":[{"id":"a1","name":"#staging-key","aliases":[],"secret":"s1","note":"","updated_at":100}],"vault_id":"v-hash","deleted":{}}`
+	blob1 := sealAndroidFixture(t, testKey, `{"items":[],"vault_id":"v-hash","deleted":{}}`)
+	blob2 := sealAndroidFixture(t, testKey, androidPlain)
+
+	rem := &fakeRemote{
+		blob: blob1, wrap: "w", rev: 1, conflictsLeft: 1,
+		onConflict: func(r *fakeRemote) { r.blob, r.rev = blob2, 2 },
+	}
+	res, err := Commit(context.Background(), rem, Session{Key: testKey, Blob: blob1, Wrap: "w", Rev: 1}, func(p *Plaintext) error {
+		_, e := AddItem(p, ItemInput{Name: "DESK_KEY", Category: "api", Fields: map[string]string{"secret": "sk-1"}}, 200)
+		return e
+	})
+	if err != nil {
+		t.Fatalf("F5: Commit against Android vault containing #staging-key failed: %v", err)
+	}
+	if len(res.Plaintext.Items) != 2 || res.Plaintext.Items[0].Name != "#staging-key" {
+		t.Fatalf("F5: unexpected items: %+v", res.Plaintext.Items)
+	}
+	// Truly reserved Android names (#items, #bundle) must still be rejected.
+	for _, reserved := range []string{"#items", "#ITEMS", "#bundle", "#BUNDLE"} {
+		bad := fmt.Sprintf(`{"items":[{"id":"a1","name":%q,"aliases":[],"secret":"s","note":""}],"vault_id":"v"}`, reserved)
+		if _, err := DecodePlaintext([]byte(bad), true); err == nil {
+			t.Fatalf("F5: strict decode must still reject reserved %q", reserved)
+		}
+	}
+}
+
+// Regression F6: recovery amplification cap, alias count cap, zero-width name rejection, and 2 MiB sealed blob cap.
+func TestRegressionF6_RecoveryAliasesZeroWidthAndBlobSizeLimits(t *testing.T) {
+	p := Plaintext{VaultID: "v-lim"}
+	// 1) 512 KiB recovery amplification (> MaxRecoveryCodes) must be rejected.
+	bigRecovery := strings.Repeat("a\n", 256*1024)
+	if _, err := AddItem(&p, ItemInput{Name: "BIG_RC", Category: "totp", Fields: map[string]string{"recovery": bigRecovery}}, 100); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("F6: excessive recovery codes err=%v, want ErrInvalidInput", err)
+	}
+	// 2) Excessive aliases (> MaxAliases) must be rejected.
+	aliases := make([]string, 2000)
+	for i := range aliases {
+		aliases[i] = fmt.Sprintf("alias-%04d", i)
+	}
+	if _, err := AddItem(&p, ItemInput{Name: "MANY_ALIASES", Category: "api", Aliases: aliases, Fields: map[string]string{"secret": "s"}}, 100); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("F6: 2000 aliases err=%v, want ErrInvalidInput", err)
+	}
+	// 3) Zero-width / format character item name must be rejected.
+	for _, badName := range []string{"\u200b", "ok\u200bname", "a\u202eb"} {
+		if _, err := AddItem(&p, ItemInput{Name: badName, Category: "api", Fields: map[string]string{"secret": "s"}}, 100); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("F6: invisible/format name %q err=%v, want ErrInvalidInput", badName, err)
+		}
+	}
+	// 4) Sealed vault exceeding 2 MiB broker cap must fail locally with clear error before upload.
+	blobBase := sealAndroidFixture(t, testKey, `{"vault_id":"v-lim","items":[]}`)
+	huge := Plaintext{VaultID: "v-lim"}
+	chunk := strings.Repeat("A", 400*1024)
+	for i := 0; i < 5; i++ {
+		huge.Items = append(huge.Items, Item{ID: fmt.Sprintf("id-%d", i), Name: fmt.Sprintf("BIG_%d", i), Aliases: []string{}, Secret: chunk})
+	}
+	if _, err := sealBlob(blobBase, testKey, huge); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("F6: >2MiB sealed blob err=%v, want ErrInvalidInput", err)
+	}
+}
+
+// Regression F7: legacy Extra["recovery"] & string-array recovery_codes satisfy itemHasContent on UpdateItem.
+func TestRegressionF7_LegacyRecoveryFormatPreservedOnUpdate(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra map[string]json.RawMessage
+	}{
+		{"legacy_string", map[string]json.RawMessage{"category": json.RawMessage(`"totp"`), "recovery": json.RawMessage(`"CODE-1\nCODE-2"`)}},
+		{"string_array", map[string]json.RawMessage{"category": json.RawMessage(`"totp"`), "recovery_codes": json.RawMessage(`["RC-A","RC-B"]`)}},
+	}
+	for _, tc := range cases {
+		p := Plaintext{
+			VaultID: "v-1",
+			Items:   []Item{{ID: "id-rc", Name: "LEGACY_TOTP", Aliases: []string{}, Extra: tc.extra, UpdatedAt: 10}},
+		}
+		updated, err := UpdateItem(&p, "LEGACY_TOTP", ItemInput{Purpose: strPtr("改用途")}, 20)
+		if err != nil {
+			t.Fatalf("F7 (%s): UpdateItem rejected legacy recovery item: %v", tc.name, err)
+		}
+		if string(updated.Extra["purpose"]) != `"改用途"` {
+			t.Fatalf("F7 (%s): purpose not saved: %v", tc.name, updated.Extra)
+		}
+	}
+}
+
+// Regression F8: nil *Plaintext must return ErrInvalidInput without panicking.
+func TestRegressionF8_NilPlaintextNoPanic(t *testing.T) {
+	if _, err := AddItem(nil, ItemInput{Name: "X", Category: "api", Fields: map[string]string{"secret": "s"}}, 1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("F8: AddItem(nil) err=%v, want ErrInvalidInput", err)
+	}
+	if _, err := UpdateItem(nil, "X", ItemInput{Fields: map[string]string{"secret": "s"}}, 1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("F8: UpdateItem(nil) err=%v, want ErrInvalidInput", err)
+	}
+	if _, err := UpsertItem(nil, "X", nil, "s", "", 1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("F8: UpsertItem(nil) err=%v, want ErrInvalidInput", err)
+	}
+	if err := DeleteItem(nil, "X", 1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("F8: DeleteItem(nil) err=%v, want ErrInvalidInput", err)
 	}
 }
