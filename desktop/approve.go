@@ -59,7 +59,7 @@ func resolveLeaseTTL(card approvalCard, chosen int) (int, bool, error) {
 		}
 		return chosen, chosen > 0, nil
 	case chosen > 0 && card.LeaseTTL == 0:
-		return 0, false, errors.New("这条请求不能授予租约（落盘写入每次都要批准）")
+		return 0, false, errors.New("这条请求不能授予租约（落盘、SSH、清单、批量或缺发起设备的请求都只能放这一次）")
 	case chosen >= 0:
 		return min(chosen, card.LeaseTTL), false, nil
 	}

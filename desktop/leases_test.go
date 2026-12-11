@@ -27,8 +27,12 @@ func optionTTLs(opts []leaseOption) []int {
 
 func TestClassifyRevocableLeaseOptions(t *testing.T) {
 	eph := func(item string, ttl int, mode string) pendingView {
-		return pendingView{Item: item, Mode: protocol.ModeWrite, Delivery: protocol.DeliveryEphemeral, LeaseTTL: ttl, LeaseMode: mode}
+		return pendingView{Item: item, Mode: protocol.ModeWrite, Delivery: protocol.DeliveryEphemeral, LeaseTTL: ttl, LeaseMode: mode, DeviceID: "dev-r"}
 	}
+	noDevice := eph("OPENAI_API_KEY", thirtyDays, "revocable")
+	noDevice.DeviceID = " \t "
+	emptyMode := eph("OPENAI_API_KEY", thirtyDays, "revocable")
+	emptyMode.Mode = ""
 	cases := []struct {
 		name      string
 		in        pendingView
@@ -48,7 +52,9 @@ func TestClassifyRevocableLeaseOptions(t *testing.T) {
 		{"缺 delivery 视为落盘，不给租约", pendingView{Item: "OPENAI_API_KEY", Mode: protocol.ModeWrite, LeaseTTL: thirtyDays, LeaseMode: "revocable"}, false, 0, nil, nil},
 		{"SSH 签名不给租约", pendingView{Item: "my-ca", Mode: protocol.ModeSign, Delivery: protocol.DeliveryEphemeral, LeaseTTL: thirtyDays, LeaseMode: "revocable"}, false, 0, nil, nil},
 		{"#items 不给租约", eph(protocol.ReservedListItem, thirtyDays, "revocable"), false, 0, nil, nil},
-		{"批量请求在桌面被拦，不给选择", eph(protocol.ReservedBundleItem, thirtyDays, "revocable"), false, thirtyDays, nil, nil},
+		{"批量请求带可吊销字段：不给选择，也不降级成老式租约", eph(protocol.ReservedBundleItem, thirtyDays, "revocable"), false, 0, nil, nil},
+		{"缺 device_id 的可吊销请求不给选择，也不降级成老式 8 小时", noDevice, false, 0, nil, nil},
+		{"空 mode 的可吊销请求不给选择，也不降级成老式 8 小时", emptyMode, false, 0, nil, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -408,5 +414,88 @@ func TestLeaseIDAndGrantHelpers(t *testing.T) {
 	}
 	if err := protocol.ValidateLeaseGrants([]protocol.LeaseGrant{g}); err != nil {
 		t.Fatalf("grant fails protocol validation: %v", err)
+	}
+}
+
+// P1-1：缺 device_id 或空 mode 的可吊销请求，卡片不给档位，ApproveWithLease 带正数时长直接拒绝且零发包。
+func TestApproveWithLeaseRejectsRevocableWithoutDeviceOrMode(t *testing.T) {
+	key, pending := revocablePending(t)
+	noDevice := pending[0]
+	noDevice.RequestID, noDevice.DeviceID = "rv-nodev", ""
+	emptyMode := pending[0]
+	emptyMode.RequestID, emptyMode.Mode = "rv-nomode", ""
+	b := newLeaseBroker(t, []pendingView{noDevice, emptyMode})
+	app := approverApp(b.srv.URL)
+	for _, rid := range []string{"rv-nodev", "rv-nomode"} {
+		for _, ttl := range []int{thirtyDays, 28800, 7200} {
+			err := app.ApproveWithLease(rid, "", "", ttl)
+			if err == nil || !strings.Contains(err.Error(), "不能授予租约") {
+				t.Fatalf("ApproveWithLease(%s, %d) = %v, want rejection", rid, ttl, err)
+			}
+			if body := b.decisionBody(rid); body != nil {
+				t.Fatalf("decision sent for %s/%d: %v", rid, ttl, body)
+			}
+		}
+	}
+	// 仅这次仍可批，且不带任何租约。
+	if err := app.ApproveWithLease("rv-nodev", "", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	body := b.decisionBody("rv-nodev")
+	if body["lease_grants"] != nil {
+		t.Fatalf("lease_grants sent without device_id: %v", body)
+	}
+	var envelope string
+	_ = json.Unmarshal(body["payload"], &envelope)
+	plain, err := boxpayload.Open(key, "rv-nodev", envelope)
+	if err != nil || string(plain) != "sk-fixture-secret" {
+		t.Fatalf("only-this-time payload = %q, %v", plain, err)
+	}
+}
+
+// P1-2：锁库后租约管理的四个入口全部 fail-closed，不碰网关。
+func TestLeaseManagementFailsClosedWhenLocked(t *testing.T) {
+	b := newLeaseBroker(t, nil)
+	app := &App{cfg: config{BrokerURL: b.srv.URL, Token: "approver-tok", Role: "approver"}}
+	calls := map[string]func() error{
+		"Leases":             func() error { _, err := app.Leases(); return err },
+		"RevokeLease":        func() error { _, err := app.RevokeLease("0123456789abcdef0123456789abcdef"); return err },
+		"RevokeDeviceLeases": func() error { _, err := app.RevokeDeviceLeases("dev-r"); return err },
+		"DiskWriteEvents":    func() error { _, err := app.DiskWriteEvents(); return err },
+	}
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, errVaultLocked) {
+			t.Fatalf("%s on locked vault = %v, want errVaultLocked", name, err)
+		}
+	}
+	if n := b.callCount(); n != 0 {
+		t.Fatalf("locked vault still hit the gateway %d times", n)
+	}
+}
+
+// P2-2：决定接口拒绝空的或带路径分隔符的 requestID，其余一律 PathEscape。
+func TestDecideRejectsBadRequestIDAndEscapesPath(t *testing.T) {
+	b := newLeaseBroker(t, nil)
+	c := newBrokerClient(b.srv.URL, "approver-tok")
+	grant := []protocol.LeaseGrant{{ID: "0123456789abcdef0123456789abcdef", Item: "openai", TTL: 7200}}
+	for _, bad := range []string{"", "   ", "../v1/leases/revoke", "a/b", `a\b`} {
+		if err := c.decide(bad, "approve", "v2.x"); err == nil {
+			t.Fatalf("decide(%q) accepted", bad)
+		}
+		if err := c.decideWithLeases(bad, "v2.x", grant); err == nil {
+			t.Fatalf("decideWithLeases(%q) accepted", bad)
+		}
+	}
+	if n := b.callCount(); n != 0 {
+		t.Fatalf("bad request ids hit the gateway %d times", n)
+	}
+	if err := c.decide("req 1?x#y", "deny", ""); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	got := b.calls[len(b.calls)-1]
+	b.mu.Unlock()
+	if got != "POST /v1/decision/req%201%3Fx%23y" {
+		t.Fatalf("decide path = %q", got)
 	}
 }

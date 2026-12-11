@@ -96,15 +96,22 @@ func classifyPending(p pendingView) approvalCard {
 			card.Delivery = deliveryMemory
 		}
 	}
-	// 可吊销租约只给不落盘、非 SSH、非 #items 的请求；落盘请求无论带什么字段都不给租约。
-	revocable := card.Delivery == deliveryMemory && card.Kind != kindItemList &&
-		strings.ToLower(protocol.TrimSpaceOrFormat(p.LeaseMode)) == protocol.LeaseModeRevocable
+	// 可吊销租约只给：显式 write、不落盘、单条、带发起设备的请求。
+	// 请求方要了可吊销租约但前提不满足时，不降级成老式租约：LeaseTTL 保持 0，只能放这一次。
+	mode := strings.ToLower(protocol.TrimSpaceOrFormat(p.Mode))
+	hasDevice := protocol.TrimSpaceOrFormat(p.DeviceID) != ""
+	wantsRevocable := strings.ToLower(protocol.TrimSpaceOrFormat(p.LeaseMode)) == protocol.LeaseModeRevocable
+	revocable := wantsRevocable && card.Kind == kindSingle && mode == protocol.ModeWrite &&
+		card.Delivery == deliveryMemory && hasDevice
 	if card.Delivery == deliveryMemory && card.Kind != kindItemList && p.LeaseTTL > 0 {
-		maxTTL := protocol.MaxLeaseTTLSeconds
-		if revocable {
-			maxTTL = protocol.MaxRevocableLeaseTTLSeconds
+		switch {
+		case revocable:
+			card.LeaseTTL = min(p.LeaseTTL, protocol.MaxRevocableLeaseTTLSeconds)
+		case wantsRevocable:
+			card.Highlights = append(card.Highlights, "请求的可吊销租约缺少发起设备或请求模式，只能放这一次")
+		default:
+			card.LeaseTTL = min(p.LeaseTTL, protocol.MaxLeaseTTLSeconds)
 		}
-		card.LeaseTTL = min(p.LeaseTTL, maxTTL)
 	}
 	switch card.Kind {
 	case kindSign:
@@ -140,7 +147,7 @@ func classifyPending(p pendingView) approvalCard {
 		card.BlockReason = diskBlockReason
 	}
 	card.Approvable = card.BlockReason == ""
-	if revocable && card.Approvable && card.Kind == kindSingle && card.LeaseTTL > 0 {
+	if revocable && card.Approvable && card.LeaseTTL > 0 {
 		card.Revocable = true
 		card.LeaseOptions = leaseOptionsFor(card.LeaseTTL)
 	}

@@ -127,22 +127,38 @@ func (c *brokerClient) pending() ([]pendingView, error) {
 	return list, err
 }
 
+// decisionPath 拒绝空的或带路径分隔符的 requestID，其余一律转义，防止拼出别的网关路径。
+func decisionPath(requestID string) (string, error) {
+	if strings.TrimSpace(requestID) == "" || strings.ContainsAny(requestID, "/\\") {
+		return "", errors.New("请求编号不合法")
+	}
+	return "/v1/decision/" + url.PathEscape(requestID), nil
+}
+
 func (c *brokerClient) decide(requestID, decision, payload string) error {
+	path, err := decisionPath(requestID)
+	if err != nil {
+		return err
+	}
 	body := map[string]string{"decision": decision}
 	if payload != "" {
 		body["payload"] = payload
 	}
-	_, err := c.call(http.MethodPost, "/v1/decision/"+requestID, body, nil)
+	_, err = c.call(http.MethodPost, path, body, nil)
 	return err
 }
 
 // decideWithLeases 批准并随决定下发 lease_grants（仅 approver 令牌、仅不落盘请求，网关会再校验一遍）。
 func (c *brokerClient) decideWithLeases(requestID, payload string, grants []protocol.LeaseGrant) error {
+	path, err := decisionPath(requestID)
+	if err != nil {
+		return err
+	}
 	if err := protocol.ValidateLeaseGrants(grants); err != nil {
 		return errors.New("租约授权不合法")
 	}
 	body := protocol.Decision{Decision: "approve", Payload: payload, LeaseGrants: grants}
-	_, err := c.call(http.MethodPost, "/v1/decision/"+url.PathEscape(requestID), body, nil)
+	_, err = c.call(http.MethodPost, path, body, nil)
 	return err
 }
 

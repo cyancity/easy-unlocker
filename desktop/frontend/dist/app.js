@@ -90,7 +90,8 @@ async function doSync() {
 function wipeVaultUi() {
   releaseHolds();
   lib.detail = null; lib.sel = ""; lib.editNote = false; lib.fresh = null;
-  ["lib-detail", "lib-list"].forEach((id) => { const el = $(id); if (el) el.innerHTML = ""; });
+  ["lib-detail", "lib-list", "device-list"].forEach((id) => { const el = $(id); if (el) el.innerHTML = ""; });
+  wipeLeasePanels();
   return B.flushClipClear();
 }
 
@@ -208,6 +209,7 @@ async function refreshDevices() {
   $("self-name").textContent = s.device_name || "本机";
   let devices = [];
   try { devices = await call("Devices"); } catch (e) { return; }
+  if (gated()) return;
   const isApprover = s.role === "approver";
   $("device-list").innerHTML = devices.map((d) => `<div class="dev-row"><span class="cat-tile" aria-hidden="true">${ic(d.role === "approver" ? "phone" : "laptop")}</span>
     <div class="grow"><div class="t1">${esc(d.name)}${d.current ? "（本机）" : ""}</div><div class="t2">${esc(ROLE_NAMES[d.role] || d.role || "未知角色")}，${esc(relTime(d.last_used_at))}</div></div>

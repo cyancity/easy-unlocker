@@ -59,10 +59,14 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:cut]
 }
 
-// leaseClient 是租约管理入口的共同前置：只有批准端令牌能列出和吊销。
+// leaseClient 是租约管理入口的共同前置：只有批准端、且库已解锁时才能列出和吊销。
 func (a *App) leaseClient() (*brokerClient, error) {
 	if err := a.requireApprover(); err != nil {
 		return nil, err
+	}
+	// 锁库后不再拿 approver 令牌去读租约、落盘路径或吊销。
+	if !a.isVaultUnlocked() {
+		return nil, errVaultLocked
 	}
 	return a.requireClient()
 }

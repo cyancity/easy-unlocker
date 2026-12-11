@@ -48,10 +48,11 @@ async function revokeLeases({ title, who, what, run }) {
   try {
     const n = Number(await run()) || 0;
     toast(n > 0 ? `已吊销 ${fmtNum(n)} 条租约` : "租约已不在（可能已过期或被吊销）");
+    refreshLeasePanels();
   } catch (e) {
+    // 失败时保留现有列表和按钮，直接再点一次就能重试。
     toast(errText(e), true);
   }
-  refreshLeasePanels();
 }
 
 function leaseRow(l, deviceLabel) {
@@ -142,22 +143,31 @@ function renderDiskWrites(list, events) {
   list.replaceChildren(ul);
 }
 
-// 设备页打开、吊销或撤销设备后调用。只有批准端令牌能看；旧网关或旧后端就藏起两块。
+// 锁库时调用：作废在途请求，藏起两块并清空里面的设备名、条目名和落盘路径。
+function wipeLeasePanels() {
+  leaseSeq++;
+  ["lease-sec", "dw-sec"].forEach((id) => { const el = $(id); if (el) el.hidden = true; });
+  ["lease-list", "dw-list"].forEach((id) => { const el = $(id); if (el) el.replaceChildren(); });
+}
+
+// 设备页打开、吊销或撤销设备后调用。只有已解锁的批准端能看；旧网关或旧后端就藏起两块。
 async function refreshLeasePanels() {
-  const approver = state.status?.role === "approver";
+  const allowed = state.status?.role === "approver" && !gated();
+  if (!allowed) { wipeLeasePanels(); return; }
   const leaseSec = $("lease-sec");
   const dwSec = $("dw-sec");
-  leaseSec.hidden = !(approver && B.has("leases"));
-  dwSec.hidden = !(approver && B.has("diskWrites"));
+  leaseSec.hidden = !B.has("leases");
+  dwSec.hidden = !B.has("diskWrites");
   const seq = ++leaseSeq;
   const load = async (sec, list, fetch, render) => {
     if (sec.hidden) return;
-    try {
-      const rows = await fetch();
-      if (seq === leaseSeq) render(list, rows);
-    } catch (e) {
-      if (seq === leaseSeq) leaseNote(list, errText(e));
-    }
+    let rows = null;
+    let err = null;
+    try { rows = await fetch(); } catch (e) { err = e; }
+    // 锁库或有更新的刷新时，迟到的结果一律丢掉，不回写页面。
+    if (seq !== leaseSeq || gated()) return;
+    if (err) leaseNote(list, errText(err));
+    else render(list, rows);
   };
   await Promise.all([
     load(leaseSec, $("lease-list"), () => B.leases(), renderLeases),
