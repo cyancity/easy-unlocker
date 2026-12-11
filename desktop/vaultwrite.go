@@ -1,26 +1,22 @@
 package main
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"encoding/base64"
+	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
-	"time"
-	"unicode"
 
 	"github.com/cyancity/easy-unlocker/cli"
-	"github.com/cyancity/easy-unlocker/internal/protocol"
+	"github.com/cyancity/easy-unlocker/internal/vaultfile"
+	"github.com/cyancity/easy-unlocker/internal/vaultwrite"
 )
 
-const maxVaultPushAttempts = 3
+var errNoVaultChanges = vaultwrite.ErrNoChanges
 
-var errNoVaultChanges = errors.New("no vault changes")
+// ManualItemInput 是 AddItem / UpdateItem 的入参，复用 internal/vaultwrite.ItemInput。
+type ManualItemInput = vaultwrite.ItemInput
 
-// itemInput 是 SaveItem 的入参。Aliases 为 nil 表示保留原别名，空数组表示清空。
+// itemInput 是旧 SaveItem 的入参。Aliases 为 nil 表示保留原别名，空数组表示清空。
 type itemInput struct {
 	Name    string   `json:"name"`
 	Aliases []string `json:"aliases"`
@@ -28,207 +24,173 @@ type itemInput struct {
 	Note    string   `json:"note"`
 }
 
-// encryptVaultBlob 用同一把 vault key 重新加密：沿用 prevBlob 的 salt/ops/memKiB（key 由它们派生），
-// 每次换新 nonce。格式对齐 Android VaultRepository.persist。
+type brokerRemote struct{ client *brokerClient }
+
+func (r brokerRemote) Fetch(_ context.Context, sinceRev int64) (vaultwrite.RemoteVault, vaultwrite.FetchState, error) {
+	p, st, err := r.client.vaultFetch(sinceRev)
+	switch st {
+	case vaultUnchanged:
+		return vaultwrite.RemoteVault{}, vaultwrite.FetchUnchanged, err
+	case vaultFetched:
+		return vaultwrite.RemoteVault{Blob: p.Blob, Wrap: p.Wrap, UpdatedAt: p.UpdatedAt, Rev: p.Rev}, vaultwrite.FetchOK, err
+	default:
+		return vaultwrite.RemoteVault{}, vaultwrite.FetchMissing, err
+	}
+}
+
+func (r brokerRemote) Put(_ context.Context, blob, wrap string, expectedRev int64) (vaultwrite.PutResult, error) {
+	stored, err := r.client.vaultPut(blob, wrap, expectedRev)
+	if errors.Is(err, errVaultConflict) {
+		return vaultwrite.PutResult{}, vaultwrite.ErrConflict
+	}
+	if err != nil {
+		return vaultwrite.PutResult{}, errors.New("上传失败，改动没有保存：" + err.Error())
+	}
+	return vaultwrite.PutResult{UpdatedAt: stored.UpdatedAt, Rev: stored.Rev}, nil
+}
+
+// encryptVaultBlob 用同一把 vault key 重新加密：沿用 prevBlob 的 KDF 头并换新 nonce。
 func encryptVaultBlob(prevBlob string, key []byte, plain vaultPlaintext) (string, error) {
-	var prev vaultFileJSON
-	if err := json.Unmarshal([]byte(prevBlob), &prev); err != nil || prev.Salt == "" {
+	var header struct {
+		Salt string `json:"salt"`
+	}
+	if err := json.Unmarshal([]byte(prevBlob), &header); err != nil || strings.TrimSpace(header.Salt) == "" {
 		return "", errors.New("vault 密文格式不对")
 	}
-	raw, err := json.Marshal(plain)
+	sealed, err := vaultfile.ParseSealed(prevBlob)
+	if err != nil {
+		return "", err
+	}
+	raw, err := vaultwrite.EncodePlaintext(plain)
 	if err != nil {
 		return "", errors.New("无法编码 vault")
 	}
 	defer cli.ClearBytes(raw)
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", errors.New("无法初始化加密器")
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", errors.New("无法初始化认证器")
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return "", errors.New("无法生成随机数")
-	}
-	next := vaultFileJSON{
-		V:          1,
-		KDF:        "argon2id",
-		Salt:       prev.Salt,
-		Nonce:      base64.StdEncoding.EncodeToString(nonce),
-		Ciphertext: base64.StdEncoding.EncodeToString(gcm.Seal(nil, nonce, raw, vaultAAD)),
-		Ops:        prev.Ops,
-		MemKiB:     prev.MemKiB,
-	}
-	if next.Ops <= 0 {
-		next.Ops = 3
-	}
-	if next.MemKiB <= 0 {
-		next.MemKiB = 64 * 1024
-	}
-	out, err := json.Marshal(next)
-	if err != nil {
-		return "", errors.New("无法编码 vault")
-	}
-	return string(out), nil
+	return sealed.Seal(key, raw)
 }
 
-func newItemID() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", errors.New("无法生成条目 id")
-	}
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
-}
+func nameIndex(items []vaultItem, name string) int { return vaultwrite.NameIndex(items, name) }
 
-func cleanItemName(name string) (string, error) {
-	name = strings.TrimSpace(name)
-	switch {
-	case name == "":
-		return "", errors.New("条目名不能为空")
-	case len(name) > 200:
-		return "", errors.New("条目名太长")
-	case strings.HasPrefix(name, "#") || protocol.IsReservedItemName(name):
-		return "", errors.New("以 # 开头的名字是保留名")
-	case strings.IndexFunc(name, unicode.IsControl) >= 0:
-		return "", errors.New("条目名不能含控制字符")
+// AddItem 手动新增一条凭据，加密后带 expected_rev 推中继，成功后更新本地缓存并返回列表元数据。
+// 锁库时硬拒绝；名字或别名重复明确报错；字段值绝不进日志。
+func (a *App) AddItem(in ManualItemInput) (itemMeta, error) {
+	if !a.isVaultUnlocked() {
+		return itemMeta{}, errVaultLocked
 	}
-	return name, nil
-}
-
-func cleanItemInput(in itemInput) (itemInput, error) {
-	name, err := cleanItemName(in.Name)
+	if err := vaultwrite.ValidateItemInput(in, true); err != nil {
+		return itemMeta{}, err
+	}
+	var savedID string
+	res, err := a.commitVaultEditResult(func(p *vaultPlaintext) error {
+		item, err := vaultwrite.AddItem(p, in, 0)
+		savedID = item.ID
+		return err
+	})
 	if err != nil {
-		return itemInput{}, err
+		return itemMeta{}, err
 	}
-	out := itemInput{Name: name, Secret: in.Secret, Note: in.Note}
-	if in.Aliases != nil {
-		out.Aliases = []string{}
-		seen := map[string]bool{strings.ToLower(name): true}
-		for _, alias := range in.Aliases {
-			if strings.TrimSpace(alias) == "" {
-				continue
-			}
-			clean, err := cleanItemName(alias)
-			if err != nil {
-				return itemInput{}, errors.New("别名「" + strings.TrimSpace(alias) + "」不可用：" + err.Error())
-			}
-			if seen[strings.ToLower(clean)] {
-				continue
-			}
-			seen[strings.ToLower(clean)] = true
-			out.Aliases = append(out.Aliases, clean)
+	defer vaultwrite.ClearPlaintext(&res.Plaintext)
+	return committedItemMeta(res.Plaintext.Items, savedID)
+}
+
+// UpdateItem 按原主名更新一条已有凭据（支持改名、改类别、改字段、改用途）。
+// 未传入的字段保留原值，传入空字符串清空；锁库时硬拒绝；改名/别名冲突明确报错；字段值绝不进日志。
+func (a *App) UpdateItem(targetName string, in ManualItemInput) (itemMeta, error) {
+	if !a.isVaultUnlocked() {
+		return itemMeta{}, errVaultLocked
+	}
+	if strings.TrimSpace(targetName) == "" {
+		return itemMeta{}, vaultwrite.ErrItemNotFound
+	}
+	if err := vaultwrite.ValidateItemInput(in, false); err != nil {
+		return itemMeta{}, err
+	}
+	var savedID string
+	res, err := a.commitVaultEditResult(func(p *vaultPlaintext) error {
+		item, err := vaultwrite.UpdateItem(p, targetName, in, 0)
+		savedID = item.ID
+		return err
+	})
+	if err != nil {
+		return itemMeta{}, err
+	}
+	defer vaultwrite.ClearPlaintext(&res.Plaintext)
+	return committedItemMeta(res.Plaintext.Items, savedID)
+}
+
+func committedItemMeta(items []vaultItem, id string) (itemMeta, error) {
+	for _, it := range items {
+		if it.ID == id {
+			return buildItemMeta(it), nil
 		}
 	}
-	return out, nil
-}
-
-// nameIndex 只按主名（不看别名）大小写不敏感找条目。
-func nameIndex(items []vaultItem, name string) int {
-	for i := range items {
-		if strings.EqualFold(items[i].Name, name) {
-			return i
-		}
-	}
-	return -1
-}
-
-func upsertItem(p *vaultPlaintext, in itemInput) (vaultItem, error) {
-	idx := nameIndex(p.Items, in.Name)
-	aliases := in.Aliases
-	if aliases == nil && idx >= 0 {
-		aliases = p.Items[idx].Aliases
-	}
-	for j, other := range p.Items {
-		if j == idx {
-			continue
-		}
-		for _, label := range append([]string{other.Name}, other.Aliases...) {
-			for _, mine := range append([]string{in.Name}, aliases...) {
-				if strings.EqualFold(label, mine) {
-					return vaultItem{}, errors.New("名字或别名和「" + other.Name + "」重复")
-				}
-			}
-		}
-	}
-	now := time.Now().UnixMilli()
-	if idx >= 0 {
-		item := &p.Items[idx]
-		item.Aliases, item.Secret, item.Note = aliases, in.Secret, in.Note
-		item.UpdatedAt = max(now, item.UpdatedAt+1)
-		delete(p.Deleted, item.ID)
-		return *item, nil
-	}
-	id, err := newItemID()
-	if err != nil {
-		return vaultItem{}, err
-	}
-	item := vaultItem{ID: id, Name: in.Name, Aliases: aliases, Secret: in.Secret, Note: in.Note, UpdatedAt: now}
-	p.Items = append(p.Items, item)
-	return item, nil
+	return itemMeta{}, errors.New("该凭据已在其他设备上被删除")
 }
 
 // SaveItem 新建或改写一条凭据（按主名匹配），加密后上传网关，成功后才改本地。
 func (a *App) SaveItem(in itemInput) (itemMeta, error) {
-	clean, err := cleanItemInput(in)
+	cleanName, err := vaultwrite.CleanItemName(in.Name)
 	if err != nil {
 		return itemMeta{}, err
 	}
-	var saved vaultItem
-	err = a.commitVaultEdit(func(p *vaultPlaintext) error {
-		item, err := upsertItem(p, clean)
-		saved = item
+	var cleanAliases []string
+	if in.Aliases != nil {
+		cleanAliases, err = vaultwrite.CleanAliases(cleanName, in.Aliases)
+		if err != nil {
+			return itemMeta{}, err
+		}
+	}
+	var savedID string
+	res, err := a.commitVaultEditResult(func(p *vaultPlaintext) error {
+		item, err := vaultwrite.UpsertItem(p, cleanName, cleanAliases, in.Secret, in.Note, 0)
+		savedID = item.ID
 		return err
 	})
 	if err != nil {
 		return itemMeta{}, err
 	}
-	return buildItemMeta(saved), nil
+	defer vaultwrite.ClearPlaintext(&res.Plaintext)
+	return committedItemMeta(res.Plaintext.Items, savedID)
 }
 
 // DeleteItem 按主名删除一条凭据并留下墓碑，再上传。
 func (a *App) DeleteItem(name string) error {
-	name = strings.TrimSpace(name)
 	return a.commitVaultEdit(func(p *vaultPlaintext) error {
-		idx := nameIndex(p.Items, name)
-		if idx < 0 {
-			return errors.New("库里找不到这条凭据")
-		}
-		gone := p.Items[idx]
-		if p.Deleted == nil {
-			p.Deleted = map[string]int64{}
-		}
-		p.Deleted[gone.ID] = max(time.Now().UnixMilli(), gone.UpdatedAt)
-		p.Items = append(p.Items[:idx], p.Items[idx+1:]...)
-		return nil
+		return vaultwrite.DeleteItem(p, name, 0)
 	})
 }
 
-// commitVaultEdit 把 edit 重放到网关上的最新明文上再上传：手机刚改过的条目不会被桌面旧副本盖掉。
-// 网关报过 rev 就带 expected_rev 乐观锁，冲突时重拉重放；旧网关不报 rev，只能先拉再推。
-// 上传成功才换本地缓存与明文；任何一步失败本地都不动；途中锁了库就中止，不再用密钥副本。
 func (a *App) commitVaultEdit(edit func(*vaultPlaintext) error) error {
+	res, err := a.commitVaultEditResult(edit)
+	if err == nil {
+		vaultwrite.ClearPlaintext(&res.Plaintext)
+	}
+	return err
+}
+
+// commitVaultEditResult 委托 internal/vaultwrite.Commit 完成加锁、重加密、expected_rev 乐观锁推送与
+// 409 冲突拉取合并重试一次；只有上传成功才更新本地缓存并广播 vault:changed。
+func (a *App) commitVaultEditResult(edit func(*vaultPlaintext) error) (vaultwrite.CommitResult, error) {
 	if err := a.requireApprover(); err != nil {
-		return err
+		return vaultwrite.CommitResult{}, err
 	}
 	client, err := a.requireClient()
 	if err != nil {
-		return err
+		return vaultwrite.CommitResult{}, err
 	}
 	a.syncMu.Lock()
 	defer a.syncMu.Unlock()
+
 	var key []byte
 	var session *vault
 	if err := a.withVault(func(v *vault) error {
 		key, session = append([]byte(nil), v.key...), v
 		return nil
 	}); err != nil {
-		return err
+		return vaultwrite.CommitResult{}, err
 	}
 	defer cli.ClearBytes(key)
+
 	stillUnlocked := func() bool {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -237,44 +199,24 @@ func (a *App) commitVaultEdit(edit func(*vaultPlaintext) error) error {
 	a.mu.Lock()
 	local := a.cached
 	a.mu.Unlock()
-	for attempt := 0; attempt < maxVaultPushAttempts; attempt++ {
-		base, state, err := client.vaultFetch(0)
-		if err != nil {
-			return err
+
+	res, err := vaultwrite.Commit(context.Background(), brokerRemote{client: client}, vaultwrite.Session{
+		Key:           key,
+		Blob:          local.Blob,
+		Wrap:          local.Wrap,
+		Rev:           local.Rev,
+		StillUnlocked: stillUnlocked,
+	}, edit)
+	if err != nil {
+		if errors.Is(err, vaultwrite.ErrNoChanges) {
+			return vaultwrite.CommitResult{}, nil
 		}
-		if !stillUnlocked() {
-			return errVaultLocked
+		if errors.Is(err, vaultwrite.ErrLocked) {
+			return vaultwrite.CommitResult{}, errVaultLocked
 		}
-		if state == vaultMissing {
-			base = vaultPayload{Blob: local.Blob, Wrap: local.Wrap}
-		}
-		plain, err := decryptVault(base.Blob, key)
-		if err != nil {
-			return errors.New("网关上的库已换了密钥，请先同步再解锁")
-		}
-		if err := edit(&plain); err != nil {
-			if errors.Is(err, errNoVaultChanges) {
-				return nil
-			}
-			return err
-		}
-		blob, err := encryptVaultBlob(base.Blob, key, plain)
-		if err != nil {
-			return err
-		}
-		if !stillUnlocked() {
-			return errVaultLocked
-		}
-		stored, err := client.vaultPut(blob, base.Wrap, base.Rev)
-		if errors.Is(err, errVaultConflict) {
-			continue
-		}
-		if err != nil {
-			return errors.New("上传失败，改动没有保存：" + err.Error())
-		}
-		locked := a.adoptVaultCache(vaultCache{Blob: blob, Wrap: base.Wrap, UpdatedAt: stored.UpdatedAt, Rev: stored.Rev})
-		a.emitVaultEvents(true, locked)
-		return nil
+		return vaultwrite.CommitResult{}, err
 	}
-	return errors.New("库被其它设备同时修改，重试几次仍冲突，请稍后再试")
+	locked := a.adoptVaultCache(vaultCache{Blob: res.Blob, Wrap: res.Wrap, UpdatedAt: res.UpdatedAt, Rev: res.Rev})
+	a.emitVaultEvents(true, locked)
+	return res, nil
 }

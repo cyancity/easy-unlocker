@@ -163,6 +163,9 @@ func safeValueTail(category, secret string) string {
 	if category == string(dotenv.GroupKey) || category == string(dotenv.GroupTOTP) {
 		return ""
 	}
+	if strings.ContainsAny(secret, "\r\n") {
+		return ""
+	}
 	runes := []rune(secret)
 	if len(runes) < 8 {
 		return ""
