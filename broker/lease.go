@@ -153,10 +153,11 @@ func (l *leaseState) loadLeases() {
 	if l.file == "" {
 		return
 	}
-	raw, err := os.ReadFile(l.file)
+	raw, err := readRegularFileSafe(l.file, maxLeaseFileBytes)
 	if err != nil {
 		return
 	}
+	defer clearBytes(raw)
 	var snap leasePersistedSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return
@@ -206,6 +207,11 @@ func (l *leaseState) saveLeasesLocked() error {
 	if l.file == "" {
 		return nil
 	}
+	if fi, err := os.Lstat(l.file); err == nil && !fi.Mode().IsRegular() {
+		return errors.New("lease file is not a regular file")
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	snap := leasePersistedSnapshot{
 		Leases:  l.leases,
 		Tickets: make(map[string]diskWriteTicketRecord, len(l.tickets)),
@@ -220,6 +226,7 @@ func (l *leaseState) saveLeasesLocked() error {
 	if err != nil {
 		return err
 	}
+	defer clearBytes(raw)
 	dir := filepath.Dir(l.file)
 	if dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -251,6 +258,9 @@ func (l *leaseState) saveLeasesLocked() error {
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if fi, err := os.Lstat(l.file); err == nil && !fi.Mode().IsRegular() {
+		return errors.New("lease file is not a regular file")
 	}
 	if err := os.Rename(tmpPath, l.file); err != nil {
 		return err

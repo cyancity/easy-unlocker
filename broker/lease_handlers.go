@@ -266,8 +266,8 @@ func (l *leaseState) revokeLeaseIDs(ids []string) {
 	}
 }
 
-func pendingResultKey(tenant, reqKey string) string {
-	return tenant + "\x00" + reqKey
+func pendingResultKey(tenant, deviceID, reqKey string) string {
+	return tenant + "\x00" + deviceID + "\x00" + reqKey
 }
 
 func (l *leaseState) filterLiveIssuedLeases(issued []protocol.LeaseIssued) []protocol.LeaseIssued {
@@ -296,7 +296,7 @@ func (l *leaseState) filterLiveIssuedLeasesLocked(issued []protocol.LeaseIssued)
 	return kept
 }
 
-func (l *leaseState) stashPendingResult(tenant, reqKey string, resp protocol.Response, ttl time.Duration) {
+func (l *leaseState) stashPendingResult(tenant, deviceID, reqKey string, resp protocol.Response, ttl time.Duration) {
 	if reqKey == "" || ttl <= 0 {
 		return
 	}
@@ -306,7 +306,7 @@ func (l *leaseState) stashPendingResult(tenant, reqKey string, resp protocol.Res
 		return
 	}
 	resp.Leases = l.filterLiveIssuedLeasesLocked(resp.Leases)
-	key := pendingResultKey(tenant, reqKey)
+	key := pendingResultKey(tenant, deviceID, reqKey)
 	if old, ok := l.pendingResults[key]; ok {
 		if old.timer != nil {
 			old.timer.Stop()
@@ -326,10 +326,10 @@ func (l *leaseState) stashPendingResult(tenant, reqKey string, resp protocol.Res
 	l.pendingResults[key] = rec
 }
 
-func (l *leaseState) popPendingResult(tenant, reqKey string) (protocol.Response, bool) {
+func (l *leaseState) popPendingResult(tenant, deviceID, reqKey string) (protocol.Response, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	key := pendingResultKey(tenant, reqKey)
+	key := pendingResultKey(tenant, deviceID, reqKey)
 	rec, ok := l.pendingResults[key]
 	if !ok {
 		return protocol.Response{}, false

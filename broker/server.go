@@ -390,15 +390,16 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	// 同租户找回原 pending 继续等，手机上不会出现第二条。
 	key := strings.TrimSpace(request.RequestKey)
 	if key != "" {
+		pk := pendingResultKey(tenant, device.ID, key)
 		s.mu.Lock()
-		if prev, ok := s.pendingByKey[key]; ok && prev.tenant == tenant && prev.state == pendingStateWaiting {
+		if prev, ok := s.pendingByKey[pk]; ok && prev.tenant == tenant && prev.deviceID == device.ID && prev.state == pendingStateWaiting {
 			prev.detached = false
 			s.mu.Unlock()
 			_ = s.auditRequest(prev, "request_reattached", "", "client reconnected")
 			s.waitResult(w, r, prev)
 			return
 		}
-		if stashed, ok := s.leases.popPendingResult(tenant, key); ok {
+		if stashed, ok := s.leases.popPendingResult(tenant, device.ID, key); ok {
 			s.mu.Unlock()
 			writeJSON(w, responseHTTPStatus(stashed.Status), stashed)
 			return
@@ -439,7 +440,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	s.pending[id] = pending
 	if key != "" {
-		s.pendingByKey[key] = pending
+		s.pendingByKey[pendingResultKey(tenant, device.ID, key)] = pending
 	}
 	s.mu.Unlock()
 
@@ -1127,7 +1128,7 @@ func (s *Server) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.saveDevicesLocked()
 	var leaseErr error
-	if removed == 1 && err == nil {
+	if removed == 1 {
 		s.leases.mu.Lock()
 		_, leaseErr = s.leases.revokeDeviceLeasesLocked(caller.tenant(), targetID)
 		s.leases.mu.Unlock()
@@ -1368,11 +1369,13 @@ func (s *Server) finish(pending *pendingRequest, response protocol.Response, eve
 	wasDetached := false
 	reqKey := ""
 	tenant := ""
+	deviceID := ""
 	var expires time.Time
 	if ok && current == pending {
 		wasDetached = pending.detached
 		reqKey = pending.key
 		tenant = pending.tenant
+		deviceID = pending.deviceID
 		expires = pending.expires
 		s.dropPendingLocked(pending)
 	}
@@ -1408,7 +1411,7 @@ func (s *Server) finish(pending *pendingRequest, response protocol.Response, eve
 		if rem := time.Until(expires); rem > 0 && rem < ttl {
 			ttl = rem
 		}
-		s.leases.stashPendingResult(tenant, reqKey, response, ttl)
+		s.leases.stashPendingResult(tenant, deviceID, reqKey, response, ttl)
 		return
 	}
 	response.Payload = ""
@@ -1425,7 +1428,10 @@ func (s *Server) sendResult(pending *pendingRequest, response protocol.Response,
 func (s *Server) dropPendingLocked(pending *pendingRequest) {
 	delete(s.pending, pending.id)
 	if pending.key != "" {
-		delete(s.pendingByKey, pending.key)
+		pk := pendingResultKey(pending.tenant, pending.deviceID, pending.key)
+		if s.pendingByKey[pk] == pending {
+			delete(s.pendingByKey, pk)
+		}
 	}
 	close(pending.stop)
 }

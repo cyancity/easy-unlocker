@@ -630,7 +630,7 @@ func TestBrokerShareBurnOnOfflineDeliveryRevokeOverwriteAndDeviceRevoke(t *testi
 		t.Fatalf("unexpected picked leases: %+v", picked.Leases)
 	}
 	srv.leases.mu.Lock()
-	_, stillStashed := srv.leases.pendingResults[pendingResultKey("t1", "rk-deliver")]
+	_, stillStashed := srv.leases.pendingResults[pendingResultKey("t1", devID, "rk-deliver")]
 	srv.leases.mu.Unlock()
 	if stillStashed {
 		t.Fatal("pendingResult must be burned immediately on offline pickup")
@@ -680,7 +680,7 @@ func TestBrokerShareBurnOnOfflineDeliveryRevokeOverwriteAndDeviceRevoke(t *testi
 		t.Fatalf("device revoke failed: %d", c)
 	}
 	srv.leases.mu.Lock()
-	stashedRaw, _ := json.Marshal(srv.leases.pendingResults[pendingResultKey("t1", "rk-devrev")].response)
+	stashedRaw, _ := json.Marshal(srv.leases.pendingResults[pendingResultKey("t1", devID, "rk-devrev")].response)
 	srv.leases.mu.Unlock()
 	if strings.Contains(string(stashedRaw), shareD) {
 		t.Fatalf("device revoke failed to scrub shareD from pendingResults: %s", string(stashedRaw))
@@ -911,4 +911,180 @@ func TestLeaseConcurrentRaceSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestRegressionP1_1CrossDeviceRequestKeyIsolation(t *testing.T) {
+	srv, ts, notifier, _ := newLeaseTestServer(t, filepath.Join(t.TempDir(), "leases.json"))
+	approver := pairTenantApprover(t, ts.URL, "phone", "t-iso")
+	reqA, devAID := claimTenantRequester(t, ts.URL, approver, "dev-A")
+	reqB, devBID := claimTenantRequester(t, ts.URL, approver, "dev-B")
+	if devAID == devBID {
+		t.Fatal("expected distinct device IDs")
+	}
+	kp, _ := boxpayload.Generate()
+	defer kp.Clear()
+	pub, _ := boxpayload.ParsePublic(kp.PublicBase64())
+
+	// Subcase 1: dev-B with same request_key MUST NOT steal dev-A's stashed pendingResult.
+	cancelA1, _ := startAsyncRequest(t, ts.URL, reqA, protocol.Request{
+		Item: "secret-a", Mode: protocol.ModeWrite, Purpose: "p", TTL: 30,
+		Delivery: protocol.DeliveryEphemeral, SealPublicKey: kp.PublicBase64(),
+		LeaseMode: protocol.LeaseModeRevocable, LeaseTTL: 3600, RequestKey: "shared-rk-stashed",
+	})
+	noteA1 := waitNote(t, notifier)
+	cancelA1()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		det := srv.pending[noteA1.RequestID] != nil && srv.pending[noteA1.RequestID].detached
+		srv.mu.Unlock()
+		if det {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	envA1, _ := boxpayload.Seal(pub, noteA1.RequestID, []byte("secret-a-val"))
+	lidA1 := hexLeaseID(3001)
+	if c, b := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+noteA1.RequestID, approver, protocol.Decision{
+		Decision: "approve", Payload: envA1,
+		LeaseGrants: []protocol.LeaseGrant{{ID: lidA1, Item: "secret-a", TTL: 3600}},
+	}); c != http.StatusOK {
+		t.Fatalf("approve A1 failed: %d %s", c, string(b))
+	}
+	srv.leases.mu.Lock()
+	shareA1 := srv.leases.leases[lidA1].BrokerShare
+	srv.leases.mu.Unlock()
+
+	// dev-B attempts to steal dev-A's stashed result using the same request_key.
+	ctxB, cancelB := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelB()
+	bBody, _ := json.Marshal(protocol.Request{
+		Item: "secret-a", Mode: protocol.ModeWrite, Purpose: "hijack", TTL: 30,
+		Delivery: protocol.DeliveryEphemeral, SealPublicKey: kp.PublicBase64(),
+		LeaseMode: protocol.LeaseModeRevocable, LeaseTTL: 3600, RequestKey: "shared-rk-stashed",
+	})
+	bReq, _ := http.NewRequestWithContext(ctxB, http.MethodPost, ts.URL+"/v1/request", bytes.NewReader(bBody))
+	bReq.Header.Set("Authorization", "Bearer "+reqB)
+	bReq.Header.Set("Content-Type", "application/json")
+	if bResp, err := http.DefaultClient.Do(bReq); err == nil {
+		raw, _ := io.ReadAll(bResp.Body)
+		bResp.Body.Close()
+		t.Fatalf("dev-B hijacked dev-A stashed result: status=%d body=%s", bResp.StatusCode, string(raw))
+	}
+	// Drain dev-B's newly created pending notification.
+	_ = waitNote(t, notifier)
+
+	// dev-A must still be able to pick up its own stashed result intact.
+	c, rawA := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/request", reqA, protocol.Request{
+		Item: "secret-a", Mode: protocol.ModeWrite, Purpose: "p", TTL: 30,
+		Delivery: protocol.DeliveryEphemeral, SealPublicKey: kp.PublicBase64(),
+		LeaseMode: protocol.LeaseModeRevocable, LeaseTTL: 3600, RequestKey: "shared-rk-stashed",
+	})
+	if c != http.StatusOK || !strings.Contains(string(rawA), shareA1) || !strings.Contains(string(rawA), envA1) {
+		t.Fatalf("dev-A failed to retrieve its own stashed result: %d %s", c, string(rawA))
+	}
+
+	// Subcase 2: dev-B with same request_key MUST NOT hijack dev-A's in-flight pendingByKey.
+	cancelA2, _ := startAsyncRequest(t, ts.URL, reqA, protocol.Request{
+		Item: "secret-a2", Mode: protocol.ModeWrite, Purpose: "p2", TTL: 30,
+		Delivery: protocol.DeliveryEphemeral, SealPublicKey: kp.PublicBase64(),
+		LeaseMode: protocol.LeaseModeRevocable, LeaseTTL: 3600, RequestKey: "shared-rk-inflight",
+	})
+	noteA2 := waitNote(t, notifier)
+	cancelA2()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		det := srv.pending[noteA2.RequestID] != nil && srv.pending[noteA2.RequestID].detached
+		srv.mu.Unlock()
+		if det {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancelB2, chB2 := startAsyncRequest(t, ts.URL, reqB, protocol.Request{
+		Item: "secret-a2", Mode: protocol.ModeWrite, Purpose: "hijack-inflight", TTL: 30,
+		Delivery: protocol.DeliveryEphemeral, SealPublicKey: kp.PublicBase64(),
+		LeaseMode: protocol.LeaseModeRevocable, LeaseTTL: 3600, RequestKey: "shared-rk-inflight",
+	})
+	defer cancelB2()
+	// If dev-B did NOT hijack dev-A's pending, a new notification for dev-B's own request must arrive.
+	select {
+	case noteB2 := <-notifier.ch:
+		if noteB2.RequestID == noteA2.RequestID {
+			t.Fatalf("dev-B reused dev-A request_id %s", noteA2.RequestID)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("dev-B hijacked dev-A's in-flight pendingByKey instead of creating its own pending request")
+	}
+
+	// Approve dev-A's request: dev-B must NOT receive dev-A's response.
+	envA2, _ := boxpayload.Seal(pub, noteA2.RequestID, []byte("secret-a2-val"))
+	lidA2 := hexLeaseID(3002)
+	if c, b := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+noteA2.RequestID, approver, protocol.Decision{
+		Decision: "approve", Payload: envA2,
+		LeaseGrants: []protocol.LeaseGrant{{ID: lidA2, Item: "secret-a2", TTL: 3600}},
+	}); c != http.StatusOK {
+		t.Fatalf("approve A2 failed: %d %s", c, string(b))
+	}
+	select {
+	case leaked := <-chB2:
+		t.Fatalf("dev-B received dev-A's approved response: %+v", leaked)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestRegressionP2DeviceRevokeCascadesEvenWhenDeviceSaveFails(t *testing.T) {
+	dir := t.TempDir()
+	devFile := filepath.Join(dir, "devices.json")
+	leaseFile := filepath.Join(dir, "leases.json")
+	srv, err := NewServer(ServerConfig{
+		PairingToken: "pairing-test-token",
+		Store:        NewMapStore(map[string][]byte{}),
+		MaxTTL:       time.Minute,
+		DeviceFile:   devFile,
+		LeaseFile:    leaseFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		srv.ClosePending()
+		ts.Close()
+	}()
+
+	approver := pairTenantApprover(t, ts.URL, "phone", "t-err")
+	_, devID := claimTenantRequester(t, ts.URL, approver, "box-err")
+	lid := hexLeaseID(4001)
+	srv.leases.mu.Lock()
+	issued, code, _ := srv.leases.issueGrantsLocked("t-err", devID, "box-err", []protocol.LeaseGrant{
+		{ID: lid, Item: "openai", TTL: 3600},
+	})
+	srv.leases.mu.Unlock()
+	if code != http.StatusOK || len(issued) != 1 {
+		t.Fatalf("seed lease failed: %d", code)
+	}
+
+	// Make saveDevicesLocked fail by pointing deviceFile under an existing regular file.
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	srv.deviceFile = filepath.Join(blocker, "devices.json")
+	srv.mu.Unlock()
+
+	c, _ := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/device/revoke", approver, map[string]string{"id": devID})
+	if c != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when device persist fails, got %d", c)
+	}
+	if got := len(srv.leases.listLeases("t-err", devID)); got != 0 {
+		t.Fatalf("device leases must still be cascade-revoked on saveDevicesLocked error, remaining=%d", got)
+	}
+	rawDisk, _ := os.ReadFile(leaseFile)
+	if strings.Contains(string(rawDisk), issued[0].BrokerShare) {
+		t.Fatal("leases.json still contained revoked broker_share after device persist error")
+	}
 }
