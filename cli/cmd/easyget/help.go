@@ -20,10 +20,12 @@ USAGE
                                                             batch fetch via .easyget & run directly
   easyGet env <item> --write-to <path> [--write-env-key <KEY>] --for "<reason>"
                                                             release to a FILE (or update one .env KEY)
-  easyGet env <item> --exec "<command>" [--lease 30d] --for "<reason>"
+  easyGet env <item> --exec "<command>" [--mount-as <name>] [--lease 30d] --for "<reason>"
                                                             release to a PROCESS
   easyGet fill <item> --origin <url> --selector <css> --for "<reason>"
                                                             fill a trusted browser form directly
+  easyGet put <item> (--from-file <path> | --stdin | --from-env <ENV>) --for "<reason>"
+                                                            store one credential in the vault
   easyGet join <join-link> [--name <label>]                 request push-approved pairing
   easyGet lease ls | revoke <id> | revoke --all             inspect or revoke local revocable leases
   easyGet agent                                             run the legacy local AF_UNIX lease agent
@@ -61,10 +63,60 @@ MANIFEST (.easyget)
     OPENAI_API_KEY
     CLOUDFLARE_API_TOKEN = cf-token
     DEPLOY_KEY = deploy-ssh  field=note
-  Up to 16 items per command. Use --only A,B to filter or --items A=item,B to bypass .easyget.
+    GOOGLE_SERVICES_FILE = android-google-services field=note mount=google-services.json
+  mount=<filename> writes that value inside a private 0700 temporary directory and puts
+  the file path in the variable instead of the raw value; the directory is zeroed and
+  removed when the child exits. Up to 16 items per command. Use --only A,B to filter or
+  --items A=item,B to bypass .easyget.
   Use --lease 15m|2h|8h|7d|30d (or config key "lease = 30d") to keep approved ephemeral values
   as revocable 2-of-2 encrypted leases (revocable anytime from phone/desktop; fail-closed offline);
   --lease-scope here binds the lease to the manifest directory.
+
+PUT (store a credential)
+  easyGet put reads the value only in memory from exactly one source:
+    --from-file <path>   a regular file (not a symlink/FIFO/directory)
+    --stdin              standard input (interactive TTY is rejected)
+    --from-env <ENV>     an environment variable
+  There is intentionally no --value flag: never place a credential in argv.
+  For high-assurance first use, compare the intake fingerprint shown on the
+  approval device and pass --expect-intake-fingerprint "000 000"; a mismatch
+  is rejected before the key is pinned or any ciphertext is submitted.
+
+  The value is sealed on this machine to the vault write-intake public key. The
+  broker forwards only ciphertext. The approval side returns a metadata-only
+  receipt, so success prints no secret. The intake-key fingerprint is printed
+  on stderr; verify it on the approval device in high-assurance use.
+
+  New items are written without an extra approval when an online approval device
+  supports put. Overwriting an existing item must be confirmed on the phone with
+  biometrics. --on-conflict is fail by default; use skip or overwrite explicitly.
+
+  File-like credentials such as google-services.json usually belong in note.
+  The default --field auto routes multi-line values, valid JSON objects/arrays
+  and values over 256 bytes to note, and short single-line values to password.
+  For --from-file the basename is kept as metadata; override with --filename
+  and --content-type when needed. Values must be UTF-8 text.
+
+  --delete-source   only valid with --from-file; after a confirmed added/updated
+                    receipt, keep the original handle open, verify file identity and
+                    unchanged bytes, refuse hard-linked sources, then zero-overwrite,
+                    fsync and unlink. A source changed while waiting is left untouched.
+                    This is best-effort on CoW/SSD filesystems, not cryptographic erasure.
+                    It never runs for a skipped write. Cleanup failure exits 2.
+  easyGet put never creates a lease. Later reads use the normal approval path,
+  where any lease requires the usual phone fingerprint approval.
+
+PUT FLAGS
+  --field <auto|password|note>
+                       destination field; default auto routes structured/long values to note
+  --category <login|totp|api|token|db|key>
+                       vault category (default inferred from the item name)
+  --aliases <a,b>      up to 8 aliases; omission preserves existing aliases on update
+  --on-conflict <fail|skip|overwrite>
+                       default fail; overwrite is the only mode that can modify
+                       an existing item and requires phone biometric approval
+  --expect-intake-fingerprint "000 000"
+                       verify the intake key fingerprint before first pinning/use
 
 RELEASE MODES (choose exactly one)
   --write-to <path>   Writes the value to <path> (0600 on Unix; private ACL on
@@ -78,19 +130,27 @@ RELEASE MODES (choose exactly one)
   --exec "<command>"  Runs <command> with the value in environment variables and
                       a temporary carrier, removed when the child exits. Unix
                       unlinks the carrier immediately; Windows keeps a private
-                      temp file until exit. The child's exit code is preserved.
-                      PREFER THIS for API keys and private keys.
+                      file in the OS-controlled per-user temp root until exit.
+                      TMPDIR/TMP/TEMP cannot redirect credential files. The
+                      child's exit code is preserved (signals as 128+signal).
+                      PREFER THIS for API keys and private keys. Add --mount-as
+                      <filename> when a tool needs a real basename such as
+                      google-services.json: the env var then carries the mounted
+                      file path, not the raw value, and the private directory is
+                      removed when the child exits.
                       Unix commands use sh syntax. Windows commands use cmd.exe
                       syntax (%NAME%); run a .ps1 with powershell.exe -File.
 
 ENVIRONMENT GIVEN TO --exec
-  EASYGET_SECRET       the value itself (rename with --env-name MY_VAR)
+  EASYGET_SECRET       the value itself (rename with --env-name MY_VAR); with
+                       --mount-as this variable is the mounted file path instead
   EASYGET_ITEM         the item name you asked for
   EASYGET_SECRET_FD    a readable stream holding the same bytes, for tools that
-                       insist on a file path (oci key_file, ssh -i, ...).
+                       insist on a file path (oci key_file, ssh -i, ...); with
+                       --mount-as this is the same mounted file
                        unix: /dev/fd/3 — an anonymous fd, unlinked immediately.
-                       Windows: a private temp file in the per-user temp dir,
-                       deleted when the child exits.
+                       Windows: a private temp file in the OS-controlled per-user
+                       temp root, deleted when the child exits.
 
 FLAGS
   --for "<reason>"     required; shown on the phone so the user knows why
@@ -100,6 +160,9 @@ FLAGS
                        update only KEY inside the --write-to .env file (preserves other lines)
   --exec "<command>"   release to this command instead of a file
   --env-name <NAME>    env var name for the value in --exec (default EASYGET_SECRET)
+  --mount-as <name>    mount value as <name> in the OS-controlled private temp
+                       root (never redirected by TMPDIR/TMP/TEMP); the env var
+                       receives that file path and the dir is removed on exit
   --lease <duration>   ephemeral-only lease duration (e.g. 15m, 2h, 8h, 7d, 30d, or 0)
   --field <password|note>
                         which field of the item to release. "password" is the short
@@ -121,13 +184,21 @@ EXAMPLES
   # same, under the name the program expects
   easyGet env openai --env-name OPENAI_API_KEY --exec 'node job.js' --for 'nightly job'
 
-  # a PEM that a tool needs as a path
-  easyGet env oci-api-key --exec 'sh -c "oci --config-file $OCI_CONFIG compute instance list"' \
-    --for 'list instances'
+  # a JSON key that a tool needs as a real file path
+  easyGet env android-google-services --field note --env-name GOOGLE_SERVICES_FILE \
+    --mount-as google-services.json --exec './gradlew assembleDebug' --for 'build android app'
 
   # the value lives in the item's note field
   easyGet env my-service-token --field note --write-to ~/.config/myapp/.env \
     --for 'service token for local dev'
+
+  # store a downloaded JSON credential, then remove the local source
+  easyGet put android-google-services --from-file ~/Downloads/google-services.json \
+    --field note --category key --delete-source --for 'store firebase config'
+
+  # store a token supplied through stdin without putting it in argv
+  your-secret-command | easyGet put OPENAI_API_KEY --stdin --category api \
+    --for 'store openai token'
 
 PAIRING
   New machines no longer need the global pairing token copied over.
@@ -144,10 +215,11 @@ EXIT CODES
   N     with --exec: the child's exit code
   1     anything else — denied, expired, broker unreachable, missing item,
         or "easyGet list" with nothing cached yet
+  2     put succeeded, but --delete-source cleanup failed and the source remains
 
 NEVER
-  Do not print, log, echo or cat the released value, and do not paste it into a
-  chat. Read the exit status instead. Success prints only "已完成".
+  Do not print, log, echo or cat a released or submitted value, and do not paste it into a
+  chat. Read the exit status instead. Success output contains metadata only, never the value.
 
 SSH CERTIFICATES
   easyGet ssh <ca-item> --for "<reason>"

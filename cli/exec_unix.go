@@ -28,6 +28,20 @@ const (
 // 块；这里不声称"绝对不过磁盘"。另外值进了环境变量，同用户的其他进程可经 /proc/<pid>/environ
 // 读到，适合本机单人使用的场景。
 func RunWithSecret(command string, secret []byte, item string, envName string) (int, error) {
+	return runWithSecret(command, secret, item, envName, "")
+}
+
+// RunWithSecretFileMount additionally mounts the secret as a named file inside a
+// private temporary directory. The selected env var then carries the file path,
+// not the raw value; EASYGET_SECRET_FD remains available for stream-like consumers.
+func RunWithSecretFileMount(command string, secret []byte, item string, envName string, mountFilename string) (int, error) {
+	if strings.TrimSpace(mountFilename) == "" {
+		return 0, errors.New("--mount-as 不能为空")
+	}
+	return runWithSecret(command, secret, item, envName, mountFilename)
+}
+
+func runWithSecret(command string, secret []byte, item string, envName string, mountFilename string) (int, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return 0, errors.New("--exec 的命令不能为空")
@@ -38,37 +52,50 @@ func RunWithSecret(command string, secret []byte, item string, envName string) (
 	if !envNamePattern.MatchString(envName) {
 		return 0, errors.New("--env-name 只能由字母、数字、下划线组成，且不能以数字开头")
 	}
-	file, err := anonymousSecretFile(secret)
-	if err != nil {
-		return 0, err
+	secretEnvValue := string(secret)
+	if strings.TrimSpace(mountFilename) != "" {
+		mounts, err := MountSecrets([]MountedSecret{{Env: envName, Filename: mountFilename, Value: secret}})
+		if err != nil {
+			return 0, err
+		}
+		defer mounts.Cleanup()
+		secretEnvValue = mounts.Paths[envName]
 	}
-	defer file.Close()
+	fdPath := secretEnvValue
+	var file *os.File
+	if strings.TrimSpace(mountFilename) == "" {
+		var err error
+		file, err = anonymousSecretFile(secret)
+		if err != nil {
+			return 0, err
+		}
+		defer file.Close()
+		fdPath = anonymousFDPath
+	}
 
 	cmd := exec.Command("sh", "-c", command)
 	cmd.Env = append(os.Environ(),
-		envName+"="+string(secret),
+		envName+"="+secretEnvValue,
 		itemEnvName+"="+item,
-		fdEnvName+"="+anonymousFDPath,
+		fdEnvName+"="+fdPath,
 	)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.ExtraFiles = []*os.File{file}
+	if file != nil {
+		cmd.ExtraFiles = []*os.File{file}
+	}
 
-	err = cmd.Run()
-	if err == nil {
-		return 0, nil
-	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return exit.ExitCode(), nil
-	}
-	return 0, errors.New("无法执行 --exec 的命令")
+	return runManagedCommand(cmd)
 }
 
 // anonymousSecretFile 把值写成"没有名字"的临时文件：写完立刻 unlink，只留 fd。
 func anonymousSecretFile(secret []byte) (*os.File, error) {
-	file, err := os.CreateTemp(os.TempDir(), ".easyget-*")
+	root, err := privateTempRoot()
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.CreateTemp(root, ".easyget-*")
 	if err != nil {
 		return nil, errors.New("无法创建临时载体")
 	}

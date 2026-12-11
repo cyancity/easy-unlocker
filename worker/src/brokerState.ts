@@ -7,6 +7,8 @@ import { LeaseCore } from "./leaseCore";
 import type { BundleItem } from "./protocol";
 import {
   allowsDirectSigApproval,
+  DECISION_KIND_PUT_RECEIPT,
+  pendingIdempotencyMatch,
   buildPendingView,
   checkDecisionLeaseGrantsEligibility,
   shouldIssueDiskWriteTicket,
@@ -14,7 +16,7 @@ import {
 } from "./protocol";
 import { timingSafeEqual } from "./sign";
 import { sealToPublic } from "./box";
-import { vaultGet, vaultPut } from "./vault";
+import { intakeKeyGet, intakeKeyPut, vaultGet, vaultPut } from "./vault";
 
 // 单个 DO 实例（名字固定 "default"）里保存全部状态，等价于 Go 版那把 sync.Mutex 保护的两个 map，
 // 换来的是强一致：/v1/device/pending 一读就能看到刚创建的请求，不会像 KV 那样读到 60s 前的旧值。
@@ -22,6 +24,8 @@ const REQ_PREFIX = "req:";
 const DEV_PREFIX = "dev:";
 const CODE_PREFIX = "code:";
 const OFFER_PREFIX = "offer:";
+const CONSUMED_PUT_KEY_PREFIX = "consumed-put-key:";
+const PUT_REPLAY_WINDOW_MS = 15 * 60 * 1000;
 
 type PendingState = "waiting" | "approved" | "denied" | "expired" | "failed";
 
@@ -40,6 +44,8 @@ export interface PendingRecord {
   sshUser: string;
   certTTL: number;
   items?: BundleItem[];
+  /** mode=put 时密封给租户 intake_pub 的 v2 boxpayload；Worker 只中转密文。 */
+  putPayload?: string;
   leaseTTL?: number;
   leaseMode?: string;
   deviceId: string;
@@ -111,6 +117,16 @@ interface PairCodeRecord {
 interface PairOfferRecord {
   envelope: string;
   expiresAt: number;
+}
+
+interface ConsumedPutKeyRecord {
+  expiresAt: number;
+}
+
+function consumedPutKeyStorageKey(tenant: string, requestKey: string): string {
+  // 终态防重放按 (tenant, request_key)：活跃 pending 续等仍按设备隔离，但同一密封
+  // put 信封绝不能被同租户另一台设备在 ±300s 内重放成新 pending。
+  return CONSUMED_PUT_KEY_PREFIX + JSON.stringify([tenant || DEFAULT_TENANT, requestKey]);
 }
 
 function pairCode(): string {
@@ -201,6 +217,10 @@ export class BrokerState extends DurableObject<Env> {
         return json(200, await vaultGet(this.ctx.storage, body.tenant));
       case "/vault-put":
         return json(200, await vaultPut(this.ctx.storage, body.tenant, body.blob, body.wrap, body.expectedRev));
+      case "/intake-key-get":
+        return json(200, await intakeKeyGet(this.ctx.storage, body.tenant));
+      case "/intake-key-put":
+        return json(200, await intakeKeyPut(this.ctx.storage, body.tenant, body.intakePub, body.replace));
       case "/join-link-create":
         return json(200, await this.joinCore().createOrRotateLink(String(body.tenant ?? DEFAULT_TENANT), body.rotate === true));
       case "/join-link-delete":
@@ -220,16 +240,20 @@ export class BrokerState extends DurableObject<Env> {
         return json(200, await this.joinCore().pollJoin(String(body.session ?? "")));
       case "/join-list":
         return json(200, await this.joinCore().listJoinRequests(String(body.tenant ?? DEFAULT_TENANT)));
-      case "/join-decide":
+      case "/join-decide": {
+        const tenant = String(body.tenant ?? DEFAULT_TENANT);
+        const intake = await intakeKeyGet(this.ctx.storage, tenant);
         return json(
           200,
           await this.joinCore().decideJoin(
-            String(body.tenant ?? DEFAULT_TENANT),
+            tenant,
             String(body.id ?? ""),
             String(body.decision ?? ""),
             String(body.pub ?? ""),
+            intake.found ? intake.intakePub : "",
           ),
         );
+      }
       case "/forget-device":
         return json(200, await this.forgetDevice(body));
       case "/leases-list":
@@ -280,9 +304,11 @@ export class BrokerState extends DurableObject<Env> {
       if (record.expiresAt <= now) {
         record.state = "expired";
         await this.ctx.storage.put(key, record);
+        await this.consumePutKey(this.ctx.storage, record, now);
         this.wake(record);
       } else if (record.detachedAt && now - record.detachedAt > DETACH_GRACE_MS) {
         // 断线宽限期过了还没重连：真取消，手机待批准随之消失
+        await this.consumePutKey(this.ctx.storage, record, now);
         await this.ctx.storage.delete(key);
       } else {
         // 宽限期到点也要跑一趟 alarm：detach 清理截止时间可能比 expiresAt 更早
@@ -299,6 +325,9 @@ export class BrokerState extends DurableObject<Env> {
     const offers = await this.ctx.storage.list<PairOfferRecord>({ prefix: OFFER_PREFIX });
     const staleOffers = [...offers.entries()].filter(([, offer]) => offer.expiresAt <= now).map(([key]) => key);
     if (staleOffers.length > 0) await this.ctx.storage.delete(staleOffers);
+    const consumedKeys = await this.ctx.storage.list<ConsumedPutKeyRecord>({ prefix: CONSUMED_PUT_KEY_PREFIX });
+    const staleConsumed = [...consumedKeys.entries()].filter(([, consumed]) => consumed.expiresAt <= now).map(([key]) => key);
+    if (staleConsumed.length > 0) await this.ctx.storage.delete(staleConsumed);
     const joinNext = await this.joinCore().pruneExpired(now);
     if (joinNext !== null && (next === null || joinNext < next)) {
       next = joinNext;
@@ -318,6 +347,23 @@ export class BrokerState extends DurableObject<Env> {
     }
   }
 
+  private async consumePutKey(txn: any, record: PendingRecord, now: number): Promise<void> {
+    if (record.mode !== "put" || !record.requestKey) return;
+    await txn.put(consumedPutKeyStorageKey(record.tenant || DEFAULT_TENANT, record.requestKey), {
+      expiresAt: now + PUT_REPLAY_WINDOW_MS,
+    } satisfies ConsumedPutKeyRecord);
+  }
+
+  private async isConsumedPutKey(record: PendingRecord): Promise<boolean> {
+    if (record.mode !== "put" || !record.requestKey) return false;
+    const key = consumedPutKeyStorageKey(record.tenant || DEFAULT_TENANT, record.requestKey);
+    const consumed = await this.ctx.storage.get<ConsumedPutKeyRecord>(key);
+    if (!consumed) return false;
+    if (consumed.expiresAt > Date.now()) return true;
+    await this.ctx.storage.delete(key);
+    return false;
+  }
+
   /** 断线标记：连接断了不取消，记 detachedAt 进宽限期，等带同 key 的重连来清。 */
   private async detach(body: any): Promise<{ ok: boolean }> {
     const id = String(body.id ?? "");
@@ -334,19 +380,19 @@ export class BrokerState extends DurableObject<Env> {
     return { ok: true };
   }
 
-  /** 按幂等键找回活 pending：客户端重连用，同租户内匹配。 */
-  private async byKey(body: any): Promise<{ id: string; record?: PendingRecord }> {
+  /** 按幂等键找回活 pending：客户端重连用，严格限同租户同发起设备。 */
+  private async byKey(body: any): Promise<{ id: string; record?: PendingRecord; conflict?: boolean }> {
     const key = String(body.key ?? "");
     const tenant = String(body.tenant ?? DEFAULT_TENANT);
+    const deviceId = String(body.deviceId ?? "");
+    const mode = String(body.mode ?? "");
+    const item = String(body.item ?? "");
     if (key === "") return { id: "" };
     const records = await this.ctx.storage.list<PendingRecord>({ prefix: REQ_PREFIX });
     for (const record of records.values()) {
-      if (
-        record.requestKey === key &&
-        (record.tenant || DEFAULT_TENANT) === tenant &&
-        record.state === "waiting" &&
-        record.expiresAt > Date.now()
-      ) {
+      const match = pendingIdempotencyMatch(record, { key, tenant, deviceId, mode, item }, Date.now());
+      if (match === "conflict") return { id: "", conflict: true };
+      if (match === "match") {
         record.detachedAt = 0;
         await this.ctx.storage.put(REQ_PREFIX + record.id, record);
         return { id: record.id, record };
@@ -355,11 +401,19 @@ export class BrokerState extends DurableObject<Env> {
     return { id: "" };
   }
 
-  private async create(body: any): Promise<{ pushTokens: string[]; reused?: PendingRecord }> {
+  private async create(body: any): Promise<{ pushTokens: string[]; reused?: PendingRecord; conflict?: boolean; replayed?: boolean }> {
     const record = body.record as PendingRecord;
-    // DO 单线程：查重+写入是原子的。同租户同 key 的活 pending 直接复用，不重开不重推。
+    if (await this.isConsumedPutKey(record)) return { pushTokens: [], replayed: true };
+    // DO 单线程：查重+写入是原子的。同租户同设备同 key 且 mode/item 一致的活 pending 直接复用，不重开不重推。
     if (record.requestKey) {
-      const existing = await this.byKey({ key: record.requestKey, tenant: record.tenant });
+      const existing = await this.byKey({
+        key: record.requestKey,
+        tenant: record.tenant,
+        deviceId: record.deviceId,
+        mode: record.mode,
+        item: record.item,
+      });
+      if (existing.conflict) return { pushTokens: [], conflict: true };
       if (existing.record) return { pushTokens: [], reused: existing.record };
     }
     await this.ctx.storage.put(REQ_PREFIX + record.id, record);
@@ -407,6 +461,7 @@ export class BrokerState extends DurableObject<Env> {
     const id = String(body.id ?? "");
     const decision = String(body.decision ?? "");
     const payload = typeof body.payload === "string" ? body.payload : "";
+    const decisionKind = typeof body.decisionKind === "string" ? body.decisionKind : "";
     const sig = typeof body.sig === "string" ? body.sig : "";
     const deviceToken = typeof body.deviceToken === "string" ? body.deviceToken : "";
     const gateway = typeof body.gateway === "string" ? body.gateway : "";
@@ -428,12 +483,19 @@ export class BrokerState extends DurableObject<Env> {
       const tenant = record.tenant || DEFAULT_TENANT;
       const expected = decision === "deny" ? record.denySig : record.approveSig;
       const sigOK =
-        allowsDirectSigApproval(record.item, decision) &&
+        allowsDirectSigApproval(record.item, decision, record.mode) &&
         expected !== "" &&
         sig !== "" &&
         timingSafeEqual(sig, expected);
       const deviceOK = approver !== null && roleOf(approver) === "approver" && tenantOf(approver) === tenant;
       if (!sigOK && !deviceOK) return { ok: false as const, status: 403, reason: "invalid or already used decision" };
+      if (decisionKind === DECISION_KIND_PUT_RECEIPT) {
+        if (decision !== "approve" || record.mode !== "put") {
+          return { ok: false as const, status: 400, reason: "put receipt decision kind is only valid for put approvals" };
+        }
+      } else if (decision === "approve" && record.mode === "put") {
+        return { ok: false as const, status: 400, reason: "put approval requires decision_kind=put_receipt" };
+      }
       if (hasLeaseGrants) {
         const elig = checkDecisionLeaseGrantsEligibility({
           decision, deviceOK, mode: record.mode, delivery: record.delivery,
@@ -485,11 +547,17 @@ export class BrokerState extends DurableObject<Env> {
           record.state = "approved";
           record.payload = payload;
         }
+      } else if (record.mode === "put") {
+        // 防御性兜底：合法 put 必带 seal_public_key 并走上面的密封 receipt 路径，
+        // 绝不能落入服务端取值路径。
+        record.state = "failed";
+        record.message = "put receipt seal key required";
       } else {
         // Go 版这里会从 rbw / SSH CA 取值；spike 不实现服务端取值路径
         record.state = "failed";
         record.message = "spike 不实现服务端取值，请让 CLI 带上 seal_public_key";
       }
+      await this.consumePutKey(txn, record, now);
       await txn.put(REQ_PREFIX + id, record);
       return { ok: true as const, record, issuedLeases, alarmAt };
     });
@@ -509,6 +577,7 @@ export class BrokerState extends DurableObject<Env> {
     record.state = "failed";
     record.message = String(body.message ?? "failed");
     await this.ctx.storage.put(REQ_PREFIX + id, record);
+    await this.consumePutKey(this.ctx.storage, record, Date.now());
     this.wake(record);
     return { ok: true };
   }
@@ -518,6 +587,7 @@ export class BrokerState extends DurableObject<Env> {
     const id = String(body.id ?? "");
     const record = await this.ctx.storage.get<PendingRecord>(REQ_PREFIX + id);
     if (!record || record.state !== "waiting") return { ok: false };
+    await this.consumePutKey(this.ctx.storage, record, Date.now());
     await this.ctx.storage.delete(REQ_PREFIX + id);
     return { ok: true };
   }
@@ -586,7 +656,7 @@ export class BrokerState extends DurableObject<Env> {
    * 失败一律返回同一个 error，不区分「不存在 / 过期 / 已用过」，避免当探针。
    */
   private async claimPairCode(body: any): Promise<
-    { token: string; name: string; role: string; expiresAt: number } | { error: string }
+    { token: string; name: string; role: string; expiresAt: number; intakePub?: string } | { error: string }
   > {
     const code = String(body.code ?? "").trim().toUpperCase();
     if (code === "") return { error: "invalid_claim" };
@@ -603,7 +673,14 @@ export class BrokerState extends DurableObject<Env> {
     // 多端批准是显式需求（对齐 Go：独占只在 /v1/device/pair 管理路径生效）。
     device.tenant = record.tenant;
     await this.ctx.storage.put(DEV_PREFIX + token, device);
-    return { token, name, role: device.role ?? "requester", expiresAt: device.expiresAt };
+    const intake = await intakeKeyGet(this.ctx.storage, device.tenant);
+    return {
+      token,
+      name,
+      role: device.role ?? "requester",
+      expiresAt: device.expiresAt,
+      intakePub: intake.found ? intake.intakePub : "",
+    };
   }
 
   /**
@@ -633,16 +710,17 @@ export class BrokerState extends DurableObject<Env> {
     const device = this.newDevice(name, role as "approver" | "requester");
     // 信封里装的不止令牌：角色与设备名一并密封下发（对齐 Go handlePairOffer），
     // 桌面拿到即知自己是什么角色，requester 也无需拿新令牌反查设备列表。
-    const grant = new TextEncoder().encode(
-      JSON.stringify({ device_token: token, role: device.role ?? "approver", name: device.name }),
-    );
+    device.tenant = tenantOf(caller);
+    const intake = await intakeKeyGet(this.ctx.storage, device.tenant);
+    const grantFields: Record<string, string> = { device_token: token, role: device.role ?? "approver", name: device.name };
+    if (intake.found) grantFields.intake_pub = intake.intakePub;
+    const grant = new TextEncoder().encode(JSON.stringify(grantFields));
     let envelope: string;
     try {
       envelope = await sealToPublic(pub, session, grant);
     } catch {
       return { ok: false, reason: "cannot seal token" };
     }
-    device.tenant = tenantOf(caller);
     await this.ctx.storage.put(DEV_PREFIX + token, device);
     const expiresAt = Date.now() + OFFER_TTL_MS;
     await this.ctx.storage.put(OFFER_PREFIX + session, {

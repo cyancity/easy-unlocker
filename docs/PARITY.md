@@ -21,6 +21,10 @@
 | 配对码（pair-code → claim） | ✅ | ✅ | 绑租户+角色；claim 响应回 `role` |
 | vault 密文同步 `GET/POST /v1/vault` | ✅ | ✅ | 租户内 opaque blob，≤2MiB；Go 版落 `data/vaults.json`，worker 落 DO storage |
 | vault `rev` 乐观锁（`expected_rev` → 409）与 `since_rev` 增量检查（→ 304） | ✅ | ✅ | 不带参数的老客户端照旧整份覆盖；老库读出按 `rev=1`；见 PROTOCOL.md「vault 版本号」 |
+| `mode=put` 请求线格式与大小上限（`put_payload` ≤192KiB、put 请求体 ≤256KiB、普通请求 ≤64KiB） | ✅ | ✅ | 共享 `internal/protocol/testdata/put_parity.json`；put 强制 ephemeral、`request_key` 绑定与 receipt `seal_public_key`；外层 item/request_key 的空白、控制/格式字符与长度规则一致 |
+| vault 写入入口公钥 `GET/PUT/POST /v1/vault/intake-key` 与配对 grant 分发 | ✅ | ✅ | 同租户 requester 可 GET；仅 approver 可替换；strict JSON + limit+1，异键覆盖必须 `replace:true` 否则 409，登记/替换写审计；Go 落 `<vaultFile>.intake-keys.json`，worker 落 DO storage；pair offer 与 join grant 在已注册时携带 `intake_pub` |
+| `mode=put` pending 转发、密封 receipt、禁通知栏 approve sig、禁止 put 租约请求与 `lease_grants` | ✅ | ✅ | Broker 不解密，无法区分新增/覆盖，因此 approve 必须进批准端并显式携带 `decision_kind="put_receipt"`；显式空串/null/非字符串双端 400，不懂 put 的旧批准端 fail-closed；deny sig 仍可用；嵌套 `lease_grants` 键名双端严格一致；存入绝不顺带签租约 |
+| `mode=put` `request_key` 跨设备隔离与终态防重放 | ✅ | ✅ | 活跃 pending 幂等键按 `(tenant, device_id, request_key)`；跨设备同 key 互不可见，同设备换 mode/item 409；put 终态防重放按 `(tenant, request_key)` 保留 15 分钟，跨设备重放也 409，`PutPayload.created_at` 由批准端再做 ±300 秒 freshness 检查 |
 | QR 配对 `POST+GET /v1/pair/offer` | ✅ | ✅ | 密封 grant（X25519+HKDF+AES-GCM，session 作 AAD），5min TTL 取一次即焚；worker 侧走 WebCrypto |
 | 设备列表/撤销/续期 | ✅ | ✅ | 租户内；时间字段两端都是 RFC3339（worker 早先透传 epoch 毫秒，已对齐） |
 | 设备改名 `POST /v1/device/rename` | ✅ | ✅ | 租户内，approver |
@@ -71,14 +75,15 @@
 | `--write-env-key <KEY>`（`.env` 单键原子更新） | ✅ | 配合 `--write-to <path>` 使用，保留原文件其它行与注释，临时文件 + 原子替换（Windows 用 `MoveFileEx`），私有权限/ACL；`delivery=file` 每次必经手机确认且禁用 `--lease` |
 | `--field password\|note`（点名放哪栏） | ✅ | 请求方的建议，批准端可改；空 = 批准端按「有密码放密码、没密码放备注」自己定 |
 | `--ssh-user`/`--cert-ttl`/`--identity` | ✅ |
-| `pair --code`（绑租户） | ✅ | 设备名默认 `user@host`（可用 `--name` 覆盖），手机设备页显示的就是它 |
+| `pair --code`（绑租户） | ✅ | 设备名默认 `user@host`（可用 `--name` 覆盖），手机设备页显示的就是它；grant 携带 `intake_pub` 时同步写入本机 pin |
 | 显式传租户 | ➖ 设计上不需要（token 反查） |
 | `version` 子命令 + ping 报新版本 | ✅ | 版本经 release.sh `-X main.version=$TAG` 注入；`env/ssh/list` 成功后一天一次静默检查（`~/.config/easy-unlocker/.version-check`） |
-| Windows 原生配置 / 文件 / `--exec` | ✅ | NTFS 私有 ACL，保护失败则停止写入；cmd 语法，临时载体在子进程退出后删除；支持 PowerShell/.NET 文件读取。`version` / `--version` 不依赖配置 |
-| 项目清单批量运行（`.easyget` + `easyGet run`） | ✅ | 向上查找 `.easyget`，合并一次 `#bundle` 请求，直接 `exec` 注入多环境变量（不经 shell） |
+| Windows 原生配置 / 文件 / `--exec` | ✅ | NTFS 私有 ACL，保护失败则停止写入；cmd 语法，临时载体与 `--mount-as` 只进 KnownFolder 推导的系统每用户临时根（不读 TMP/TEMP），子进程树由 Job Object 回收并在退出后删除；支持 PowerShell/.NET 文件读取。`version` / `--version` 不依赖配置 |
+| 项目清单批量运行（`.easyget` + `easyGet run`） | ✅ | 向上查找 `.easyget`，合并一次 `#bundle` 请求，直接 `exec` 注入多环境变量（不经 shell）；条目可声明本地 `mount=<filename>`，在 OS 控制的私有临时根还原真实文件名、环境变量改为该路径（Linux 优先校验过的 `/run/user/<uid>`，macOS `confstr`，Windows KnownFolder；均忽略 TMPDIR/TMP/TEMP）；Unix 进程组/Windows Job Object 清理子进程树，退出后尽力零化并删目录，下次挂载清扫 dead-PID 孤儿目录（mount 是 requester-local metadata，不进 wire） |
 | 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED` 同 uid）；Windows 经 `SIO_AF_UNIX_GETPEERPID` 校验对端进程 Token SID；租约读写失败明确报错并回退正常审批；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
-| 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置 |
+| 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置；grant 携带 `intake_pub` 时同步写入本机 pin |
 | `.env` 批量导入（`easyGet import-env <file>`） | ✅ | 仅限负责人主力机：需 approver 令牌（`EASY_UNLOCKER_APPROVER_TOKEN`）和库的解锁密码。源文件只读打开、导入后原样保留；`internal/dotenv` 严格解析（引号、注释、`export`、BOM、CRLF，拒绝非法键名/控制符/超过 1MiB）；本地解密合并后重新加密，带 `expected_rev` 上传，409 只提示不覆盖；`--dry-run` 只打印去向账本（键名、6 类分组建议 login/totp/api/token/db/key，对齐 v2 设计稿分类色、新增/更新/未变/跳过），任何输出都不含值；冲突策略 `--on-conflict skip\|overwrite\|fail`，`.env` 内重复键不分大小写；overwrite 只改带 `origin:"dotenv"` 的单栏条目，不经别名、不碰手工条目，单行与多行互换时清空另一栏；写入条目带单调 `updated_at` 并清掉对应 `deleted` 墓碑；FIFO 等非普通文件直接拒绝不阻塞 |
+| `easyGet put`（agent 自助写入保险库） | ✅ | 只能从 `--from-file`/`--stdin`/`--from-env` 读值，刻意无 `--value`；本机 pin/校验 intake 公钥并显示 6 位指纹，`intake.json` 私有权限/非软链/目录锁保护，`--expect-intake-fingerprint` 可在首次 pin 和发送密文前强制核对；put payload 端到端密封、receipt 只含元数据；默认 `--on-conflict fail`，`skip` 不删源文件，`overwrite` 留给批准端手机生物识别；`--delete-source` 仅在 confirmed added/updated 后保持原句柄、校验文件身份/未变字节/非硬链接并在同一句柄零化+fsync 后删除（CoW/SSD 上为尽力删除），清理失败退出 2；put 永不签租约，后续读取走正常审批；成功后无损更新本地 items 名缓存，任何 stdout/stderr 不含值；本行只表示 CLI 客户端完成，批准端自动写入仍待 Desktop/Android PR |
 
 ## Desktop（Wails，Windows/macOS）
 

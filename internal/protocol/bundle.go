@@ -19,6 +19,10 @@ type BundleItem struct {
 	Env   string `json:"env"`
 	Item  string `json:"item"`
 	Field string `json:"field,omitempty"`
+
+	// Mount is requester-local delivery metadata, deliberately never serialized:
+	// Broker and the approval UI do not need the temporary filename to release a value.
+	Mount string `json:"-"`
 }
 
 // BundlePayloadItem is one approved entry inside the sealed bundle payload returned by the approver.

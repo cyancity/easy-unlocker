@@ -28,10 +28,10 @@ func main() {
 	}
 }
 
-// exitError 只用来把 --exec 子进程的退出码原样透出去。
+// exitError 用来把已经向用户解释过的失败转换成明确的进程退出码。
 type exitError struct{ code int }
 
-func (e exitError) Error() string { return fmt.Sprintf("--exec 的子进程退出码 %d", e.code) }
+func (e exitError) Error() string { return fmt.Sprintf("exit code %d", e.code) }
 
 func run(args []string) error {
 	if len(args) == 0 {
@@ -51,7 +51,7 @@ func run(args []string) error {
 		return nil
 	}
 	if len(args) > 1 && isHelpArg(args[1]) &&
-		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent" || args[0] == "import-env") {
+		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent" || args[0] == "import-env" || args[0] == "put") {
 		printHelp()
 		return nil
 	}
@@ -78,6 +78,12 @@ func run(args []string) error {
 	}
 	if args[0] == "join" {
 		return runJoin(settings, configPath, args[1:])
+	}
+	if args[0] == "put" {
+		if len(args) < 2 {
+			return errors.New("用法：easyGet put <item> (--from-file <path> | --stdin | --from-env <ENV>) --for \"...\"")
+		}
+		return runPut(settings, configPath, args[1:])
 	}
 	if args[0] == "env" {
 		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
@@ -268,15 +274,18 @@ func runPair(settings cli.Settings, configPath string, args []string) error {
 	if strings.TrimSpace(*name) == "" {
 		*name = settings.Requester
 	}
-	token, deviceName, expiresAt, err := cli.PairClaim(settings.BrokerURL, *code, *name)
+	claim, err := cli.PairClaimFull(settings.BrokerURL, *code, *name)
 	if err != nil {
 		return err
 	}
 	path := cli.DefaultConfigPath(configPath)
-	if err := cli.WriteConfig(path, settings.BrokerURL, token); err != nil {
+	if err := cli.PinIntakeKeyFromGrant(path, settings.BrokerURL, claim.DeviceToken, claim.IntakePub); err != nil {
+		return fmt.Errorf("配对响应里的 vault intake 公钥与本机 pin 冲突（%w）；未写入配置，请不要继续使用这台新设备", err)
+	}
+	if err := cli.WriteConfig(path, settings.BrokerURL, claim.DeviceToken); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stdout, "已配对：设备名 %s（手机「设备」页显示这个名字），令牌有效期至 %s\n配置写入 %s\n试一下：easyGet ping\n", deviceName, expiresAt, path)
+	fmt.Fprintf(os.Stdout, "已配对：设备名 %s（手机「设备」页显示这个名字），令牌有效期至 %s\n配置写入 %s\n试一下：easyGet ping\n", claim.Name, claim.ExpiresAt, path)
 	return nil
 }
 

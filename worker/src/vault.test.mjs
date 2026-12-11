@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { handleVault, vaultGet, vaultPut } from "./vault.ts";
+import { handleVault, handleVaultIntakeKey, intakeKeyGet, intakeKeyPut, vaultGet, vaultPut } from "./vault.ts";
 
 class SerializedStorage {
   map = new Map();
@@ -51,9 +51,16 @@ function deps(storage, tenantFor = { approver: "t1", approverB: "t2" }) {
       const token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
       return tenantFor[token] ?? null;
     },
+    requireDevice: async (request) => {
+      const token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+      const tenant = tenantFor[token] ?? (token === "requester" ? "t1" : undefined);
+      return tenant ? { tenant, role: token === "requester" ? "requester" : "approver" } : null;
+    },
     callDo: async (path, body) => {
       if (path === "/vault-get") return await vaultGet(storage, body.tenant);
       if (path === "/vault-put") return await vaultPut(storage, body.tenant, body.blob, body.wrap, body.expectedRev);
+      if (path === "/intake-key-get") return await intakeKeyGet(storage, body.tenant);
+      if (path === "/intake-key-put") return await intakeKeyPut(storage, body.tenant, body.intakePub, body.replace);
       throw new Error(`unexpected DO path ${path}`);
     },
     readJsonLimit: async (request, allowed, maxBytes) => {
@@ -175,4 +182,52 @@ test("expected_rev above Number.MAX_SAFE_INTEGER is rejected", async () => {
   const storage = new SerializedStorage();
   const res = await call(storage, "POST", "approver", { body: { blob: "x", expected_rev: 9007199254740992 } });
   assert.equal(res.status, 400);
+});
+
+function intakeReq(method, token, body) {
+  return new Request("https://broker.test/v1/vault/intake-key", {
+    method,
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+async function callIntake(storage, method, token, body) {
+  const response = await handleVaultIntakeKey(intakeReq(method, token, body), deps(storage));
+  const text = await response.text();
+  return { status: response.status, body: text === "" ? null : JSON.parse(text) };
+}
+
+test("intake key get/put validates shape, persists per tenant, and requires approver", async () => {
+  const storage = new SerializedStorage();
+  const pub = "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4";
+  assert.equal((await callIntake(storage, "GET", "approver")).status, 404);
+  const put = await callIntake(storage, "PUT", "approver", { intake_pub: pub });
+  assert.equal(put.status, 200);
+  assert.equal(put.body.intake_pub, pub);
+  assert.ok(!Number.isNaN(Date.parse(put.body.updated_at)));
+  const got = await callIntake(storage, "GET", "approver");
+  assert.equal(got.status, 200);
+  assert.deepEqual(got.body, put.body);
+  assert.equal((await callIntake(storage, "GET", "approverB")).status, 404);
+  assert.equal((await callIntake(storage, "GET", "requester")).status, 200);
+  assert.equal((await callIntake(storage, "PUT", "requester", { intake_pub: pub })).status, 401);
+  for (const bad of ["", "AAAA", `${pub}=`, ` ${pub}`, `${pub}x`, `${pub.slice(0, -1)}5`, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]) {
+    assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: bad })).status, 400, `bad=${bad}`);
+  }
+  assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: pub, extra: true })).status, 400);
+});
+
+test("intake key overwrite requires explicit replace and same-key rewrite stays idempotent", async () => {
+  const storage = new SerializedStorage();
+  const pub = "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4";
+  const alt = "7v4zGcDUp9WkQ9cWJY1K5PV7KjjRZh8rWjWQ7A5K2S0";
+  assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: pub })).status, 200);
+  assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: alt })).status, 409);
+  assert.equal((await callIntake(storage, "GET", "approver")).body.intake_pub, pub);
+  assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: pub })).status, 200);
+  const replaced = await callIntake(storage, "PUT", "approver", { intake_pub: alt, replace: true });
+  assert.equal(replaced.status, 200);
+  assert.equal((await callIntake(storage, "GET", "approver")).body.intake_pub, alt);
+  assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: alt, replace: "true" })).status, 400);
 });

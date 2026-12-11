@@ -24,6 +24,7 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 	writeEnvKey := flagsSetString(flags, "write-env-key", "", "atomically update only this KEY in the --write-to .env file (preserves other lines)")
 	execCmd := flagsSetString(flags, "exec", "", "run this command with the value; temporary carrier removed on exit")
 	envName := flagsSetString(flags, "env-name", "", "env var carrying the value for --exec (default EASYGET_SECRET)")
+	mountAs := flagsSetString(flags, "mount-as", "", "mount the value as this filename in a private temporary directory for --exec")
 	field := flagsSetString(flags, "field", "", "which field to release: password (short values) or note (long text)")
 	leaseFlag := flagsSetString(flags, "lease", "", "lease duration (e.g. 15m, 2h, 8h, 7d, 30d, or 0 for once)")
 	if err := flags.Parse(args); err != nil {
@@ -34,9 +35,13 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 		return false, errors.New("--for 是必需的")
 	}
 	writeEnvKeySet := false
+	mountAsSet := false
 	flags.Visit(func(f *flag.Flag) {
 		if f.Name == "write-env-key" {
 			writeEnvKeySet = true
+		}
+		if f.Name == "mount-as" {
+			mountAsSet = true
 		}
 	})
 	envKey, err := resolveWriteEnvKey(writeEnvKeySet, *writeEnvKey, *writeTo, *execCmd)
@@ -46,6 +51,17 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 	target, delivery, err := resolveReleaseTarget(*writeTo, *execCmd)
 	if err != nil {
 		return false, err
+	}
+	if mountAsSet {
+		if strings.TrimSpace(*mountAs) == "" {
+			return false, errors.New("--mount-as 不能为空")
+		}
+		if delivery != protocol.DeliveryEphemeral {
+			return false, errors.New("--mount-as 只能配合 --exec 使用；永久落盘请用 --write-to")
+		}
+		if err := cli.ValidateMountFilename(*mountAs); err != nil {
+			return false, err
+		}
 	}
 	wanted, err := resolveField(*field)
 	if err != nil {
@@ -144,7 +160,13 @@ func runEnv(settings cli.Settings, configPath, item string, args []string, name 
 	defer cli.ClearBytes(value)
 
 	if delivery == protocol.DeliveryEphemeral {
-		code, err := cli.RunWithSecret(*execCmd, value, item, *envName)
+		var code int
+		var err error
+		if strings.TrimSpace(*mountAs) == "" {
+			code, err = cli.RunWithSecret(*execCmd, value, item, *envName)
+		} else {
+			code, err = cli.RunWithSecretFileMount(*execCmd, value, item, *envName, *mountAs)
+		}
 		if err != nil {
 			return usedBroker, err
 		}

@@ -162,6 +162,12 @@ func executeRunWithAgent(
 		}
 	}
 
+	unmount, err := applySecretMounts(resolved, items)
+	if err != nil {
+		return usedBroker, err
+	}
+	defer unmount()
+
 	code, err := cli.RunCommandWithEnv(cmdArgv, resolved)
 	if err != nil {
 		return usedBroker, err
@@ -170,6 +176,40 @@ func executeRunWithAgent(
 		return usedBroker, exitError{code: code}
 	}
 	return usedBroker, nil
+}
+
+func applySecretMounts(resolved map[string]string, items []protocol.BundleItem) (func(), error) {
+	mountByEnv := make(map[string]string)
+	for _, item := range items {
+		if item.Mount != "" {
+			mountByEnv[item.Env] = item.Mount
+		}
+	}
+	if len(mountByEnv) == 0 {
+		return func() {}, nil
+	}
+	inputs := make([]cli.MountedSecret, 0, len(mountByEnv))
+	for env, filename := range mountByEnv {
+		value, ok := resolved[env]
+		if !ok {
+			continue
+		}
+		inputs = append(inputs, cli.MountedSecret{Env: env, Filename: filename, Value: []byte(value)})
+	}
+	if len(inputs) == 0 {
+		return func() {}, nil
+	}
+	mounts, err := cli.MountSecrets(inputs)
+	for i := range inputs {
+		cli.ClearBytes(inputs[i].Value)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for env, path := range mounts.Paths {
+		resolved[env] = path
+	}
+	return mounts.Cleanup, nil
 }
 
 func resolveRunItems(itemsFlag, onlyFlag, cwd string) ([]protocol.BundleItem, string, error) {

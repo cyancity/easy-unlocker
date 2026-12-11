@@ -89,3 +89,38 @@ func TestRunWithSecretWindowsProvidesEnvAndFile(t *testing.T) {
 		t.Fatalf("probe = %q，env 与文件载体应各出现一次值", content)
 	}
 }
+
+func TestRunWithSecretFileMountWindowsUsesPathAndCleansDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
+	out := filepath.Join(t.TempDir(), "probe.txt")
+	t.Setenv("PROBE_OUT", out)
+	code, err := RunWithSecretFileMount(
+		`powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; if ([IO.File]::ReadAllText($env:EASYGET_SECRET) -ne 'fixture-secret') { exit 9 }; [IO.File]::WriteAllText($env:PROBE_OUT, $env:EASYGET_SECRET); exit 0"`,
+		[]byte("fixture-secret"), "fixture", "", "google-services.json",
+	)
+	if err != nil || code != 0 {
+		t.Fatalf("RunWithSecretFileMount exit=%d err=%v", code, err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mountedPath := string(raw)
+	if filepath.Base(mountedPath) != "google-services.json" {
+		t.Fatalf("mounted basename = %q", filepath.Base(mountedPath))
+	}
+	if strings.HasPrefix(strings.ToUpper(mountedPath), strings.ToUpper(dir+string(filepath.Separator))) {
+		t.Fatalf("mounted path followed TMP/TEMP hijack %q: %q", dir, mountedPath)
+	}
+	if _, err := os.Stat(mountedPath); !os.IsNotExist(err) {
+		t.Fatalf("mounted secret file remains after child exit: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(mountedPath)); !os.IsNotExist(err) {
+		t.Fatalf("mount directory remains after child exit: err=%v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("temporary mount/carrier remains: entries=%d err=%v", len(entries), err)
+	}
+}

@@ -14,6 +14,13 @@ export const LEASE_MODE_NO_DISK = "no_disk";
 export const MAX_LEASE_GRANTS = MAX_BUNDLE_ITEMS;
 export const MAX_DISK_WRITE_PATH_BYTES = 4096;
 export const MAX_ENV_NAME_LEN = 128;
+export const MAX_PUT_PLAINTEXT_BYTES = 128 * 1024;
+export const MAX_PUT_PAYLOAD_ENVELOPE_BYTES = 192 * 1024;
+export const MAX_PUT_REQUEST_BODY_BYTES = 256 * 1024;
+export const MAX_PUT_ALIASES = 8;
+export const PUT_PAYLOAD_VERSION = 1;
+export const PUT_PAYLOAD_KIND = "put";
+export const DECISION_KIND_PUT_RECEIPT = "put_receipt";
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const LEASE_ID_RE = /^[0-9a-f]{32}$/;
@@ -35,6 +42,7 @@ export const ALLOWED_REQUEST_KEYS = [
   "seal_public_key",
   "request_key",
   "items",
+  "put_payload",
   "lease_ttl",
   "lease_mode",
 ];
@@ -69,6 +77,23 @@ export function validateEnvName(name: string): string {
   return "";
 }
 
+
+function hasControlOrFormat(value: string): boolean {
+  return /[\p{Cc}\p{Cf}]/u.test(value);
+}
+
+/** 对齐 Go validatePutName：写入条目名走 vaultwrite 的 200 字节/字符边界。 */
+function validatePutName(name: string, what: string): string {
+  if (trimSpaceOrFormat(name) !== name || name.trim() !== name) {
+    return `${what} must not have leading or trailing whitespace`;
+  }
+  if (trimSpaceOrFormat(name) === "") return `${what} is required`;
+  if (utf8Bytes(name) > 200) return `${what} is too long`;
+  if (name.startsWith("#") || isReservedItemName(name)) return `${what} cannot be a reserved name`;
+  if (hasControlOrFormat(name)) return `${what} contains control or format characters`;
+  return "";
+}
+
 function optStr(value: unknown): { ok: boolean; value: string } {
   if (value === undefined || value === null) return { ok: true, value: "" };
   if (typeof value === "string") return { ok: true, value };
@@ -100,7 +125,7 @@ export function validateRequest(body: unknown, maxTTL: number): string {
   }
 
   const modeF = optStr(obj.mode);
-  if (!modeF.ok || (modeF.value !== "sign" && modeF.value !== "write")) return "mode is invalid";
+  if (!modeF.ok || (modeF.value !== "sign" && modeF.value !== "write" && modeF.value !== "put")) return "mode is invalid";
 
   const purposeF = optStr(obj.purpose);
   if (!purposeF.ok) return "purpose must be a string";
@@ -141,6 +166,9 @@ export function validateRequest(body: unknown, maxTTL: number): string {
 
   const reqKeyF = optStr(obj.request_key);
   if (!reqKeyF.ok || utf8Bytes(reqKeyF.value) > 128) return "request_key is invalid";
+
+  const putPayloadF = optStr(obj.put_payload);
+  if (!putPayloadF.ok) return "put_payload must be a string";
 
   const certTtlF = optInt(obj.cert_ttl);
   if (!certTtlF.ok || certTtlF.value < 0 || certTtlF.value > 86400) {
@@ -209,11 +237,65 @@ export function validateRequest(body: unknown, maxTTL: number): string {
     }
   }
 
+  if (modeF.value !== "put" && putPayloadF.value !== "") return "put_payload is only allowed for put mode";
+  if (modeF.value === "put") {
+    const putNameErr = validatePutName(rawItem, "item");
+    if (putNameErr !== "") return putNameErr;
+    if (
+      utf8Bytes(reqKeyF.value) < 16 ||
+      trimSpaceOrFormat(reqKeyF.value) !== reqKeyF.value ||
+      hasControlOrFormat(reqKeyF.value)
+    ) {
+      return "put mode requires a random request_key of at least 16 bytes";
+    }
+    if (putPayloadF.value.trim() === "") return "put_payload is required for put mode";
+    if (utf8Bytes(putPayloadF.value) > MAX_PUT_PAYLOAD_ENVELOPE_BYTES) return "put_payload is too long";
+    if (!putPayloadF.value.startsWith("v2.")) return "put_payload must be a v2 boxpayload";
+    if (deliveryF.value !== "ephemeral") return "delivery must be ephemeral for put mode";
+    if (sealPubF.value.trim() === "") return "seal_public_key is required for put receipts";
+    if (targetF.value !== "" || pubKeyF.value !== "" || sshUserF.value !== "" || certTtlF.value !== 0 || fieldF.value !== "") {
+      return "put mode does not allow target, field, sign fields or cert_ttl";
+    }
+    if (leaseTtlF.value !== 0 || leaseModeF.value !== "") {
+      return "put mode does not allow leases";
+    }
+  }
+
   if (modeF.value === "sign") {
     if (pubKeyF.value.trim() === "") return "public_key is required for sign";
     if (sealPubF.value.trim() === "") return "seal_public_key is required for sign";
   }
   return "";
+}
+
+
+export interface PendingIdempotencyIdentity {
+  requestKey?: string;
+  tenant?: string;
+  deviceId?: string;
+  mode: string;
+  item: string;
+  state: string;
+  expiresAt: number;
+}
+
+/** 对齐 Go pendingResultKey 语义：request_key 只在同租户、同发起设备内幂等；
+ * 同设备同 key 但 mode/item 不同是冲突，跨设备同 key 必须完全无关。 */
+export function pendingIdempotencyMatch(
+  record: PendingIdempotencyIdentity,
+  input: { key: string; tenant: string; deviceId: string; mode: string; item: string },
+  now: number,
+): "match" | "conflict" | "none" {
+  if (
+    record.requestKey !== input.key ||
+    (record.tenant || "default") !== input.tenant ||
+    (record.deviceId || "") !== input.deviceId ||
+    record.state !== "waiting" ||
+    record.expiresAt <= now
+  ) {
+    return "none";
+  }
+  return record.mode === input.mode && record.item === input.item ? "match" : "conflict";
 }
 
 export function normalizeBundleItems(raw: unknown): BundleItem[] | undefined {
@@ -230,10 +312,10 @@ export function normalizeBundleItems(raw: unknown): BundleItem[] | undefined {
   });
 }
 
-/** 批量请求禁用通知栏直达批准（必须打开 App 看清单后生物识别）。 */
-export function allowsDirectSigApproval(item: string, decision: string): boolean {
-  if (decision === "approve" && isBundleItemName(item)) return false;
-  return true;
+/** 批量请求禁用通知栏直达批准；put 因 Broker 看不见新增/覆盖也必须进 App 生物识别。 */
+export function allowsDirectSigApproval(item: string, decision: string, mode = ""): boolean {
+  if (decision !== "approve") return true;
+  return !isBundleItemName(item) && mode !== "put";
 }
 
 export interface PendingViewInput {
@@ -253,10 +335,12 @@ export interface PendingViewInput {
   sshUser: string;
   certTTL: number;
   items?: BundleItem[];
+  putPayload?: string;
   leaseTTL?: number;
   leaseMode?: string;
   deviceId: string;
   deviceName: string;
+  requestKey?: string;
 }
 
 export function buildPendingView(record: PendingViewInput) {
@@ -278,10 +362,12 @@ export function buildPendingView(record: PendingViewInput) {
     ssh_user: record.sshUser || undefined,
     cert_ttl: record.certTTL || undefined,
     items: record.items && record.items.length > 0 ? record.items : undefined,
+    put_payload: record.putPayload || undefined,
     lease_ttl: record.leaseTTL || undefined,
     lease_mode: record.leaseMode || undefined,
     device_id: record.deviceId || undefined,
     device_name: record.deviceName || undefined,
+    request_key: record.mode === "put" ? record.requestKey || undefined : undefined,
   };
 }
 
@@ -336,6 +422,13 @@ export interface DiskWriteEventView {
 export function sanitizeDiskWritePath(raw: string): string {
   const cleaned = raw.replace(CTRL_RE, "").trim();
   return cleaned === "" || utf8Bytes(cleaned) > MAX_DISK_WRITE_PATH_BYTES ? "" : cleaned;
+}
+
+/** decision_kind 是 capability 证明：缺省表示老读取批准，显式 null/空串/非字符串都不能按缺省放行。 */
+export function validateDecisionKind(value: unknown): string {
+  if (value === undefined) return "";
+  if (typeof value !== "string" || value === "" || value !== DECISION_KIND_PUT_RECEIPT) return "invalid decision_kind";
+  return "";
 }
 
 export function validateLeaseGrants(raw: unknown): { ok: true; grants: LeaseGrantInput[] } | { ok: false; error: string } {

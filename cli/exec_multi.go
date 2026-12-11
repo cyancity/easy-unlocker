@@ -40,13 +40,5 @@ func RunCommandWithEnv(argv []string, extraEnv map[string]string) (int, error) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	err := cmd.Run()
-	if err == nil {
-		return 0, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode(), nil
-	}
-	return 0, errors.New("无法执行目标命令")
+	return runManagedCommand(cmd)
 }

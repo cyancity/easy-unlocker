@@ -1,9 +1,11 @@
 package protocol
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // maxCertTTLSeconds 是 sign 请求能要的最长证书有效期（24 小时）。请求想挂多久等
@@ -11,8 +13,11 @@ import (
 const maxCertTTLSeconds = 86400
 
 const (
+	DecisionKindPutReceipt = "put_receipt"
+
 	ModeSign  = "sign"
 	ModeWrite = "write"
+	ModePut   = "put"
 
 	// Field 指出这次要放出条目的哪一栏。空串 = 不指定，由批准端自己决定
 	// （与旧版行为一致）。
@@ -82,6 +87,10 @@ type Request struct {
 	// Items 仅在 item == "#bundle" 时非空，携带批量请求的变量与条目映射。
 	Items []BundleItem `json:"items,omitempty"`
 
+	// PutPayload 仅在 mode == "put" 时非空，是密封给租户 intake_pub 的 v2 boxpayload。
+	// Broker 只转发密文；明文形状见 PutPayload。
+	PutPayload string `json:"put_payload,omitempty"`
+
 	// LeaseTTL 请求的租约时长（秒）；0 表示仅这次。
 	// 未指定 lease_mode 时上限 28800（8 小时）；lease_mode="revocable" 时上限 2592000（30 天）。
 	LeaseTTL int `json:"lease_ttl,omitempty"`
@@ -97,8 +106,8 @@ func (r Request) Validate(maxTTL int) error {
 	if len(r.Item) > 256 {
 		return errors.New("item is too long")
 	}
-	if r.Mode != ModeSign && r.Mode != ModeWrite {
-		return fmt.Errorf("mode must be %q or %q", ModeSign, ModeWrite)
+	if r.Mode != ModeSign && r.Mode != ModeWrite && r.Mode != ModePut {
+		return fmt.Errorf("mode must be %q, %q or %q", ModeSign, ModeWrite, ModePut)
 	}
 	if strings.TrimSpace(r.Purpose) == "" {
 		return errors.New("purpose is required")
@@ -161,6 +170,38 @@ func (r Request) Validate(maxTTL int) error {
 	if err := validateBundleFields(r); err != nil {
 		return err
 	}
+	if r.Mode != ModePut && r.PutPayload != "" {
+		return errors.New("put_payload is only allowed for put mode")
+	}
+	if r.Mode == ModePut {
+		if err := validatePutName(r.Item, "item"); err != nil {
+			return err
+		}
+		if len(r.RequestKey) < 16 || TrimSpaceOrFormat(r.RequestKey) != r.RequestKey || strings.IndexFunc(r.RequestKey, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
+			return errors.New("put mode requires a random request_key of at least 16 bytes")
+		}
+		if strings.TrimSpace(r.PutPayload) == "" {
+			return errors.New("put_payload is required for put mode")
+		}
+		if len(r.PutPayload) > MaxPutPayloadEnvelopeBytes {
+			return errors.New("put_payload is too long")
+		}
+		if !strings.HasPrefix(r.PutPayload, "v2.") {
+			return errors.New("put_payload must be a v2 boxpayload")
+		}
+		if r.Delivery != DeliveryEphemeral {
+			return errors.New("delivery must be ephemeral for put mode")
+		}
+		if strings.TrimSpace(r.SealPublicKey) == "" {
+			return errors.New("seal_public_key is required for put receipts")
+		}
+		if r.Target != "" || r.PublicKey != "" || r.SSHUser != "" || r.CertTTL != 0 || r.Field != "" {
+			return errors.New("put mode does not allow target, field, sign fields or cert_ttl")
+		}
+		if r.LeaseTTL != 0 || r.LeaseMode != "" {
+			return errors.New("put mode does not allow leases")
+		}
+	}
 	// 服务端没有 CA：sign 只能由手机签发并密封回来，少了这两样请求永远批不下来。
 	if r.Mode == ModeSign {
 		if strings.TrimSpace(r.PublicKey) == "" {
@@ -185,8 +226,55 @@ type Response struct {
 }
 
 type Decision struct {
-	Decision    string       `json:"decision"`
-	Sig         string       `json:"sig,omitempty"`
-	Payload     string       `json:"payload,omitempty"`
-	LeaseGrants []LeaseGrant `json:"lease_grants,omitempty"`
+	Decision string `json:"decision"`
+	// DecisionKind is an explicit capability proof for classes of approval that
+	// legacy clients must never perform accidentally. mode=put approvals require
+	// decision_kind="put_receipt"; other decisions must omit it.
+	DecisionKind string       `json:"decision_kind,omitempty"`
+	Sig          string       `json:"sig,omitempty"`
+	Payload      string       `json:"payload,omitempty"`
+	LeaseGrants  []LeaseGrant `json:"lease_grants,omitempty"`
+}
+
+var allowedDecisionKeys = map[string]bool{
+	"decision": true, "decision_kind": true, "sig": true, "payload": true, "lease_grants": true,
+}
+
+var allowedLeaseGrantKeys = map[string]bool{
+	"id": true, "item": true, "vault_item": true, "vault_item_id": true,
+	"field": true, "requested_field": true, "ttl": true,
+}
+
+// DecodeDecisionJSON strictly decodes POST /v1/decision/{id}; top-level and nested
+// lease_grants keys are case-sensitive because approvals are security-sensitive capability proof.
+func DecodeDecisionJSON(raw []byte) (Decision, error) {
+	fields, err := ParseStrictJSONObject(raw, allowedDecisionKeys)
+	if err != nil {
+		return Decision{}, err
+	}
+	if rawKind, ok := fields["decision_kind"]; ok {
+		if isJSONNull(rawKind) {
+			return Decision{}, errors.New("decision_kind must be a non-empty string when present")
+		}
+		var kind string
+		if err := json.Unmarshal(rawKind, &kind); err != nil || kind == "" {
+			return Decision{}, errors.New("decision_kind must be a non-empty string when present")
+		}
+	}
+	if rawGrants, ok := fields["lease_grants"]; ok && !isJSONNull(rawGrants) {
+		var elems []json.RawMessage
+		if err := json.Unmarshal(rawGrants, &elems); err != nil {
+			return Decision{}, errors.New("lease_grants must be an array")
+		}
+		for _, elem := range elems {
+			if _, err := ParseStrictJSONObject(elem, allowedLeaseGrantKeys); err != nil {
+				return Decision{}, err
+			}
+		}
+	}
+	var decision Decision
+	if err := json.Unmarshal(raw, &decision); err != nil {
+		return Decision{}, err
+	}
+	return decision, nil
 }

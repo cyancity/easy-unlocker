@@ -14,7 +14,7 @@ import {
   MAX_ACTIVE_LEASES_PER_TENANT,
 } from "./leaseCore.ts";
 import { routeLeaseRequest } from "./leaseHttp.ts";
-import { checkDecisionLeaseGrantsEligibility, shouldIssueDiskWriteTicket, validateLeaseGrants } from "./protocol.ts";
+import { checkDecisionLeaseGrantsEligibility, shouldIssueDiskWriteTicket, validateDecisionKind, validateLeaseGrants } from "./protocol.ts";
 
 class MemStorage {
   map = new Map();
@@ -71,12 +71,21 @@ test("validateLeaseGrants enforces strict bounds, IDs, fields, and 30d TTL cap",
   assert.equal(validateLeaseGrants([{ id: hexId(1), item: "a", ttl: 0 }]).ok, false);
   assert.equal(validateLeaseGrants([{ id: hexId(1), item: "a", ttl: 2592001 }]).ok, false);
   assert.equal(validateLeaseGrants([{ id: hexId(1), item: "a", ttl: 60, extra: 1 }]).ok, false);
+  assert.equal(validateLeaseGrants([{ id: hexId(1), item: "a", ttl: 60, ITEM: "b" }]).ok, false);
+  assert.equal(validateLeaseGrants([{ id: hexId(1), item: "a", ttl: 60, TTL: 120 }]).ok, false);
+
+  assert.equal(validateDecisionKind(undefined), "");
+  assert.equal(validateDecisionKind("put_receipt"), "");
+  for (const bad of ["", null, 1, true, "legacy_read"]) {
+    assert.notEqual(validateDecisionKind(bad), "", `decision_kind ${String(bad)} accepted`);
+  }
 
   const base = { decision: "approve", deviceOK: true, mode: "write", delivery: "ephemeral", item: "openai", deviceId: "dev-1", sealPublicKey: "PUB", payload: "v2.box" };
   assert.equal(checkDecisionLeaseGrantsEligibility(base).ok, true);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, decision: "deny" }).status, 400);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, deviceOK: false }).status, 403);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, mode: "sign" }).status, 400);
+  assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, mode: "put" }).status, 400);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, delivery: "file" }).status, 400);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, delivery: "" }).status, 400);
   assert.equal(checkDecisionLeaseGrantsEligibility({ ...base, item: "#items" }).status, 400);

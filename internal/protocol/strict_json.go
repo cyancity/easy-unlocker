@@ -65,6 +65,31 @@ func ParseStrictJSONObject(raw []byte, allowed map[string]bool) (map[string]json
 	return fields, nil
 }
 
+// ParseStrictInt64 parses a JSON number that represents an exact integer, matching
+// JavaScript's Number.isSafeInteger semantics (including 7200.0 and 1e2).
+func ParseStrictInt64(raw json.RawMessage) (int64, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] == '"' || trimmed[0] == '{' || trimmed[0] == '[' ||
+		bytes.Equal(trimmed, []byte("true")) || bytes.Equal(trimmed, []byte("false")) || bytes.Equal(trimmed, []byte("null")) {
+		return 0, errors.New("expected integer number")
+	}
+	s := string(trimmed)
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n < -(1<<53)+1 || n > 1<<53-1 {
+			return 0, errors.New("integer out of range")
+		}
+		return n, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return 0, errors.New("expected integer number")
+	}
+	if f < -(1<<53)+1 || f > 1<<53-1 {
+		return 0, errors.New("integer out of range")
+	}
+	return int64(f), nil
+}
+
 func isJSONNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
@@ -127,6 +152,7 @@ var allowedRequestKeys = map[string]bool{
 	"seal_public_key": true,
 	"request_key":     true,
 	"items":           true,
+	"put_payload":     true,
 	"lease_ttl":       true,
 	"lease_mode":      true,
 }
@@ -160,6 +186,7 @@ func DecodeRequestJSON(raw []byte) (Request, error) {
 		{"ssh_user", &req.SSHUser},
 		{"seal_public_key", &req.SealPublicKey},
 		{"request_key", &req.RequestKey},
+		{"put_payload", &req.PutPayload},
 		{"lease_mode", &req.LeaseMode},
 	}
 	for _, b := range strBindings {
