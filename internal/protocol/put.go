@@ -2,7 +2,9 @@ package protocol
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,6 +85,23 @@ func ValidateIntakePublicKey(encoded string) error {
 		return errors.New("intake_pub must be canonical base64url")
 	}
 	return nil
+}
+
+// IntakePublicKeyFingerprint returns the six-digit human fingerprint used when
+// pinning a tenant write-intake key. It is SHA-256 over a domain separator plus
+// the raw 32-byte public key, first 32 bits modulo one million, shown as two
+// groups of three digits.
+func IntakePublicKeyFingerprint(encoded string) (string, error) {
+	if err := ValidateIntakePublicKey(encoded); err != nil {
+		return "", err
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(append([]byte("easy-unlocker/v1/intake-fingerprint/"), raw...))
+	n := binary.BigEndian.Uint32(sum[:4]) % 1000000
+	return fmt.Sprintf("%03d %03d", n/1000, n%1000), nil
 }
 
 func validConflictPolicy(value string) bool {

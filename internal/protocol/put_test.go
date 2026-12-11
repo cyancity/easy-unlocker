@@ -100,6 +100,19 @@ func TestPutPayloadValidationBoundaries(t *testing.T) {
 	}
 }
 
+func TestIntakePublicKeyFingerprintVector(t *testing.T) {
+	got, err := IntakePublicKeyFingerprint("asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "077 405" {
+		t.Fatalf("intake fingerprint=%q, want 077 405", got)
+	}
+	if _, err := IntakePublicKeyFingerprint("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"); err == nil {
+		t.Fatal("low-order intake key must not produce a fingerprint")
+	}
+}
+
 func TestValidateIntakePublicKey(t *testing.T) {
 	valid := "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
 	if err := ValidateIntakePublicKey(valid); err != nil {

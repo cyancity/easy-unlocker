@@ -934,18 +934,26 @@ func (s *Server) handlePairClaim(w http.ResponseWriter, r *http.Request) {
 	// 发码那台手机所在的租户。approver 码不触发换机独占——多端批准是显式需求。
 	device.Tenant = pc.tenant
 	s.devices[token] = device
+	intakePub := ""
+	if intake, ok := s.intakeKeys[pc.tenant]; ok {
+		intakePub = intake.IntakePub
+	}
 	err := s.saveDevicesLocked()
 	s.mu.Unlock()
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot persist device"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"device_token": string(token),
 		"name":         device.Name,
 		"role":         device.role(),
 		"expires_at":   device.ExpiresAt.Format(time.RFC3339),
-	})
+	}
+	if intakePub != "" {
+		resp["intake_pub"] = intakePub
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // pairOffer 是扫码配对的暂存单：桌面把公钥贴进 QR，手机扫码后让 broker

@@ -177,6 +177,41 @@ func TestPutRequestSizeLimits(t *testing.T) {
 	}
 }
 
+func TestPairClaimCarriesRegisteredIntakeKey(t *testing.T) {
+	srv, ts, _, _ := newLeaseTestServer(t, "")
+	approver := pairTenantApprover(t, ts.URL, "phone-pair-claim", "tenant-pair-claim")
+	pub := "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
+	srv.mu.Lock()
+	srv.intakeKeys["tenant-pair-claim"] = intakeKeyRecord{IntakePub: pub, UpdatedAt: time.Now().UTC()}
+	srv.mu.Unlock()
+
+	code, raw := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/device/pair-code", approver, map[string]string{"role": "requester"})
+	if code != http.StatusOK {
+		t.Fatalf("pair-code status=%d body=%s", code, raw)
+	}
+	var pc struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(raw, &pc); err != nil || pc.Code == "" {
+		t.Fatalf("bad pair-code body=%s err=%v", raw, err)
+	}
+	code, raw = doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/pair/claim", "", map[string]string{"code": pc.Code, "name": "claim-requester"})
+	if code != http.StatusOK {
+		t.Fatalf("claim status=%d body=%s", code, raw)
+	}
+	var grant struct {
+		DeviceToken string `json:"device_token"`
+		Role        string `json:"role"`
+		IntakePub   string `json:"intake_pub"`
+	}
+	if err := json.Unmarshal(raw, &grant); err != nil {
+		t.Fatal(err)
+	}
+	if grant.DeviceToken == "" || grant.Role != "requester" || grant.IntakePub != pub {
+		t.Fatalf("unexpected claim grant: %+v", grant)
+	}
+}
+
 func TestPairOfferGrantCarriesRegisteredIntakeKey(t *testing.T) {
 	srv, ts, _, _ := newLeaseTestServer(t, "")
 	approver := pairTenantApprover(t, ts.URL, "phone-pair-offer", "tenant-pair-offer")

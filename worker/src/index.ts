@@ -406,17 +406,19 @@ async function handleClaim(request: Request, env: Env): Promise<Response> {
     return json(400, { status: "invalid_request", message: "code required" });
   }
   const result = await callDo<
-    { token: string; name: string; role?: string; expiresAt: number } | { error: string }
+    { token: string; name: string; role?: string; expiresAt: number; intakePub?: string } | { error: string }
   >(env, "/claim", { code, name: str(body?.name) });
   if ("error" in result) {
     return json(403, { status: "invalid_claim", message: "invalid or expired code" });
   }
-  return json(200, {
+  const response: Record<string, string> = {
     device_token: result.token,
     name: result.name,
     role: result.role ?? "requester",
     expires_at: new Date(result.expiresAt).toISOString(),
-  });
+  };
+  if (result.intakePub) response.intake_pub = result.intakePub;
+  return json(200, response);
 }
 
 /** 已配对设备列表（不给令牌本体）。 */

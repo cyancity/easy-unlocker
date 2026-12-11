@@ -598,7 +598,7 @@ export class BrokerState extends DurableObject<Env> {
    * 失败一律返回同一个 error，不区分「不存在 / 过期 / 已用过」，避免当探针。
    */
   private async claimPairCode(body: any): Promise<
-    { token: string; name: string; role: string; expiresAt: number } | { error: string }
+    { token: string; name: string; role: string; expiresAt: number; intakePub?: string } | { error: string }
   > {
     const code = String(body.code ?? "").trim().toUpperCase();
     if (code === "") return { error: "invalid_claim" };
@@ -615,7 +615,14 @@ export class BrokerState extends DurableObject<Env> {
     // 多端批准是显式需求（对齐 Go：独占只在 /v1/device/pair 管理路径生效）。
     device.tenant = record.tenant;
     await this.ctx.storage.put(DEV_PREFIX + token, device);
-    return { token, name, role: device.role ?? "requester", expiresAt: device.expiresAt };
+    const intake = await intakeKeyGet(this.ctx.storage, device.tenant);
+    return {
+      token,
+      name,
+      role: device.role ?? "requester",
+      expiresAt: device.expiresAt,
+      intakePub: intake.found ? intake.intakePub : "",
+    };
   }
 
   /**
