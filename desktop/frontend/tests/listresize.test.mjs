@@ -31,7 +31,7 @@ async function drag(page, dx) {
   await page.mouse.up();
 }
 
-test("列表字小一号：名字 14、备注和分类信息 13，列表头、分组头 13；次要字用次要色", async () => {
+test("列表字号：名字 14、名字下面的灰字 12，列表头、分组头 13；灰字用次要色", async () => {
   const { page, errors, context } = await openApp(browser, { width: 1424, height: 860 });
   await nav(page, "library");
   const f = await page.evaluate(() => {
@@ -42,7 +42,7 @@ test("列表字小一号：名字 14、备注和分类信息 13，列表头、�
       c2: cs("#lib-list .row .t2").color, c3: cs("#lib-list .row .t3").color, c1: cs("#lib-list .row .t1").color,
     };
   });
-  assert.deepEqual([f.t1, f.t2, f.t3, f.head, f.group], ["14px", "13px", "13px", "13px", "13px"]);
+  assert.deepEqual([f.t1, f.t2, f.t3, f.head, f.group], ["14px", "12px", "12px", "13px", "13px"]);
   assert.equal(f.c3, f.c2, "备注和分类信息同一个次要色");
   assert.notEqual(f.c3, f.c1, "备注不该和名字同色");
   assert.deepEqual(errors, []);
@@ -68,11 +68,11 @@ test("备注小标题：在名字下面、单行省略、没有备注就少一�
   assert.match(r.text, /^管 easy-unlocker/);
   assert.equal(r.ws, "nowrap");
   assert.equal(r.to, "ellipsis");
-  assert.equal(r.lh, 18, "备注只占一行");
+  assert.equal(r.lh, 16, "备注只占一行，12px 字配 16 行高");
   assert.ok(r.cut, "长备注在 1104 宽下应被省略");
   assert.equal(r.routerT3, false, "没备注的不出空行");
   assert.equal(r.hWithout, 56, "两行的行高不变");
-  assert.equal(r.hWith, 72, "多一行备注，行高多 16（18 行高减掉原来留的空）");
+  assert.equal(r.hWith, 68, "多一行备注：20 + 16 + 16 + 上下内边距 16");
 
   await page.fill("#lib-q", "起草回信");
   await page.waitForTimeout(60);

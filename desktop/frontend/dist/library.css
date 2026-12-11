@@ -32,8 +32,8 @@ body.col-resizing { cursor: col-resize; user-select: none; }
 .row[aria-selected="true"] { background: var(--fg-soft-h); }
 .row .txt { flex: 1; min-width: 0; }
 .row .t1 { font-size: var(--fs-body); font-weight: var(--fw-mid); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* 名字下面依次是备注小标题（.t3）和分类信息（.t2），都比名字小一号、用次要色，单行省略；没有备注就少一行 */
-.row :is(.t2, .t3) { font-size: var(--fs-meta); color: var(--muted); line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 名字下面依次是备注小标题（.t3）和分类信息（.t2），12px 次要色，比 14px 的名字小两号，一眼分得出主次；单行省略，没有备注就少一行 */
+.row :is(.t2, .t3) { font-size: var(--fs-row-sub); color: var(--muted); line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row .t2.mono { font-family: var(--mono); }
 .row .side { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .group-head { display: flex; align-items: center; gap: 8px; padding: 12px 10px 4px; color: var(--muted); font-size: var(--fs-meta); }
