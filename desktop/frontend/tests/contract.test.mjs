@@ -48,7 +48,7 @@ test("颜色只在 tokens.css 里出现，其他文件只用 CSS 变量", () => 
   }
 });
 
-test("圆角和字号走令牌，除凭据库列表的次要字（13px）外任何字号都不小于 14px", () => {
+test("圆角和字号走令牌，除凭据库列表的次要字（13px、12px）外任何字号都不小于 14px", () => {
   for (const f of cssFiles) {
     if (f === "tokens.css") continue;
     read(f).split("\n").forEach((line, i) => {
@@ -62,9 +62,9 @@ test("圆角和字号走令牌，除凭据库列表的次要字（13px）外任�
     });
   }
   const tokens = read("tokens.css");
-  for (const m of tokens.matchAll(/--fs-([a-z-]+):\s*(\d+)px/g)) assert.ok(+m[2] >= (m[1] === "meta" ? 13 : 14), `字号令牌 ${m[0]} 太小`);
-  // --fs-meta 只给凭据库列表用（备注小标题、分类信息、列表头、分组头），别处不许用
-  for (const f of cssFiles) if (f !== "tokens.css" && f !== "library.css") assert.doesNotMatch(read(f), /--fs-meta/, `${f} 用了列表专用的 13px 字`);
+  for (const m of tokens.matchAll(/--fs-([a-z-]+):\s*(\d+)px/g)) assert.ok(+m[2] >= ({ meta: 13, "row-sub": 12 }[m[1]] || 14), `字号令牌 ${m[0]} 太小`);
+  // --fs-meta（列表头、分组头 13）和 --fs-row-sub（行里的灰字 12）只给凭据库列表用，别处不许用
+  for (const f of cssFiles) if (f !== "tokens.css" && f !== "library.css") assert.doesNotMatch(read(f), /--fs-(meta|row-sub)\b/, `${f} 用了列表专用的小字`);
   for (const f of jsFiles) {
     for (const m of read(f).matchAll(/font(?:-size)?:\s*(\d+)px/g)) assert.ok(+m[1] >= 14, `${f} 里有 ${m[1]}px 的字`);
   }
