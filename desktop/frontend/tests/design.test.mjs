@@ -240,7 +240,8 @@ test("核对页展开：后端提供 ImportEnvMore 时按需拉回其余行", as
 test("建议项：核对页展开数是总数减已显示，原 .env 保留一周，导入后列表有刚导入", async () => {
   const { page, errors, context } = await openApp(browser, {});
   await nav(page, "import");
-  await page.waitForSelector("[data-act=payload-example]");
+  await page.waitForSelector("[data-act=ledger]");
+  await page.click("[data-act=ledger]");
   await page.click("[data-act=payload-example]");
   await page.waitForSelector(".payload .m");
   assert.match(await page.locator(".sheet").innerText(), /这是示例，不是你的代码/);

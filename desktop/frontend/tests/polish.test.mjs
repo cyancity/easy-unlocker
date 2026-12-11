@@ -1,4 +1,4 @@
-// 2026-12-11 打磨回归：自绘标题栏、默认窗口和最小窗口不横向滚动、侧栏分类是凭据库子项。
+// 2026-12-11 打磨回归：自绘标题栏、默认窗口和最小窗口不横向滚动、侧栏分类是凭据库子项、导入账本收进抽屉。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { launch, openApp, nav } from "./lib.mjs";
@@ -72,5 +72,25 @@ test("侧栏：6 类是凭据库的子项，不写分组标题；选了分类时
   assert.match(await page.locator('.nav-item[data-nav="library"]').getAttribute("class"), /parent-on/);
   assert.equal(await page.locator('.nav-item[data-nav="cat:api"]').getAttribute("aria-current"), "page");
   assert.match(await page.locator(".list-head").innerText(), /API 密钥 6 条 · 给程序和脚本用/);
+  await context.close();
+});
+
+test("智能导入：单栏向导，账本默认收起成一行，点开是抽屉；步骤条在默认窗口不折行", async () => {
+  const { page, errors, context } = await openApp(browser, { width: 1104, height: 720 });
+  await nav(page, "import");
+  await page.waitForSelector("[data-act=scan]");
+  assert.equal(await page.locator("#page-import .ledger").count(), 0);
+  const steps = await page.locator(".steps").boundingBox();
+  assert.ok(steps.height <= 32, `步骤条高 ${steps.height}，折行了`);
+  await page.click("[data-act=ledger]");
+  await page.waitForSelector(".ledger-sheet");
+  assert.match(await page.locator(".ledger-sheet").innerText(), /原 \.env 文件只读，不改不删/);
+  await page.keyboard.press("Escape");
+  await page.click("[data-act=scan]");
+  await page.waitForSelector("#imp-seg");
+  const wraps = await page.evaluate(() => [...document.querySelectorAll(".q-row .seg button")].filter((b) => b.scrollHeight > b.clientHeight + 1 || b.getBoundingClientRect().height > 40).length);
+  assert.equal(wraps, 0, "分段按钮折行了");
+  assert.deepEqual(await hScroll(page), []);
+  assert.deepEqual(errors, []);
   await context.close();
 });
