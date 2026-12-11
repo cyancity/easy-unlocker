@@ -129,8 +129,7 @@ func acquireIntakePin(ctx context.Context, client Client, pinPath, scope, expect
 }
 
 // SubmitPut seals one credential to the tenant intake key, submits mode=put with
-// the existing idempotent long-poll machinery, opens the metadata-only receipt,
-// and optionally stores the just-written value as a local 2-of-2 lease.
+// the existing idempotent long-poll machinery, and opens the metadata-only receipt.
 func SubmitPut(ctx context.Context, settings Settings, configPath string, input PutInput) (PutResult, error) {
 	if strings.TrimSpace(settings.BrokerURL) == "" || strings.TrimSpace(settings.PairingToken) == "" {
 		return PutResult{}, errors.New("Broker 地址和设备令牌都是必需的")
