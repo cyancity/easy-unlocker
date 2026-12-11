@@ -40,7 +40,27 @@ object SortLetters {
     /** 列表方块里显示的字：第一个字形，英文转大写。 */
     fun tileGlyph(display: String): String = firstGlyph(display).uppercase(Locale.ROOT).ifEmpty { "?" }
 
+    /**
+     * 开头是这些词时按词的读音排：ICU 逐字转拼音，多音字只取最常见的读音（重 = zhong、长 = zhang、厦 = sha），
+     * 地名会排错组。只收开头常见的几个，其余靠用户手改排序首字母。
+     */
+    private val LEADING_READINGS = listOf(
+        "重庆" to "chong qing",
+        "长沙" to "chang sha",
+        "长春" to "chang chun",
+        "长城" to "chang cheng",
+        "长安" to "chang an",
+        "长江" to "chang jiang",
+        "厦门" to "xia men",
+        "朝阳" to "chao yang",
+    )
+
+    /** 开头命中 [LEADING_READINGS] 时：(词的读音, 剩下的文字)。 */
+    private fun leadingReading(text: String): Pair<String, String>? =
+        LEADING_READINGS.firstOrNull { text.startsWith(it.first) }?.let { (word, reading) -> reading to text.substring(word.length) }
+
     fun autoLetter(display: String, romanizer: Romanizer): Char {
+        leadingReading(display.trim())?.let { return it.first.first().uppercaseChar() }
         val glyph = firstGlyph(display)
         if (glyph.isEmpty()) return OTHER
         val cp = glyph.codePointAt(0)
@@ -58,8 +78,12 @@ object SortLetters {
     fun letterFor(display: String, manual: Char?, romanizer: Romanizer): Char = manual ?: autoLetter(display, romanizer)
 
     /** 组内排序用的键：完整拼音，小写，只留字母数字和空格。 */
-    fun sortKey(display: String, romanizer: Romanizer): String =
-        romanizer.latin(display.trim()).lowercase(Locale.ROOT)
+    fun sortKey(display: String, romanizer: Romanizer): String {
+        val t = display.trim()
+        val lead = leadingReading(t)
+        val latin = if (lead != null) lead.first + " " + romanizer.latin(lead.second) else romanizer.latin(t)
+        return latin.lowercase(Locale.ROOT)
+    }
 }
 
 /** 一条要放进分组列表的条目。 */
