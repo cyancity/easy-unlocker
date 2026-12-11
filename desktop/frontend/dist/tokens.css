@@ -127,10 +127,19 @@
   --h-tab: 64px;
   --side-w: 240px;
   --list-w: 340px;
-  --gap: 8px;
+  /* 窗口四周和侧栏与内容卡之间的距离，随窗口宽在 12 到 20 之间 */
+  --gap: clamp(12px, 1.5vw, 20px);
   --bar-h: 52px;
   --bar-clear: 80px;
   --title-h: 36px;
+  /* 主内容区限宽：凭据库工作区、单列页内容列、导入向导内容列、空库小卡；卡片 = 内容列 + 左右各 --pane-pad */
+  --page-max: 1280px;
+  --col-w: 760px;
+  --wiz-w: 680px;
+  --empty-card: 560px;
+  --pane-pad: 32px;
+  --col-card: calc(var(--col-w) + 2 * var(--pane-pad));
+  --wiz-card: calc(var(--wiz-w) + 2 * var(--pane-pad));
 }
 
 [data-theme="dark"] {
