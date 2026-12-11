@@ -90,6 +90,15 @@ PUT (store a credential)
   For --from-file the basename is kept as metadata; override with --filename
   and --content-type when needed. Values must be UTF-8 text.
 
+  --delete-source   only valid with --from-file; after a confirmed added/updated
+                    receipt, re-read and compare it, then zero-overwrite, fsync and unlink.
+                    A source changed while waiting is left untouched. This is
+                    best-effort on CoW/SSD filesystems, not cryptographic erasure.
+                    It never runs for a skipped write.
+  --grant-lease 2h  also create a revocable no-disk lease for this machine, so
+                    later reads in the current directory can use the normal lease
+                    path. The value still never touches the project directory.
+
 PUT FLAGS
   --field <auto|password|note>
                        destination field; default auto routes structured/long values to note
@@ -163,9 +172,9 @@ EXAMPLES
   easyGet env my-service-token --field note --write-to ~/.config/myapp/.env \
     --for 'service token for local dev'
 
-  # store a downloaded JSON credential without printing it
+  # store a downloaded JSON credential, then remove the local source
   easyGet put android-google-services --from-file ~/Downloads/google-services.json \
-    --field note --category key --for 'store firebase config'
+    --field note --category key --delete-source --for 'store firebase config'
 
   # store a token supplied through stdin without putting it in argv
   your-secret-command | easyGet put OPENAI_API_KEY --stdin --category api \

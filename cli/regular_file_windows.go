@@ -7,13 +7,13 @@ import (
 	"os"
 )
 
-func openRegularFileFlag(path string) (*os.File, os.FileInfo, error) {
+func openRegularFileFlag(path string, flags int) (*os.File, os.FileInfo, error) {
 	if reparse, err := isWindowsReparsePoint(path); err != nil {
 		return nil, nil, err
 	} else if reparse {
 		return nil, nil, errors.New("path must not be a reparse point")
 	}
-	file, err := os.OpenFile(path, os.O_RDONLY, 0)
+	file, err := os.OpenFile(path, flags, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -32,5 +32,9 @@ func openRegularFileFlag(path string) (*os.File, os.FileInfo, error) {
 // OpenRegularFile opens a credential source read-only after rejecting Windows
 // reparse points, then verifies the opened handle is a regular file.
 func OpenRegularFile(path string) (*os.File, os.FileInfo, error) {
-	return openRegularFileFlag(path)
+	return openRegularFileFlag(path, os.O_RDONLY)
+}
+
+func openRegularWriteFile(path string) (*os.File, os.FileInfo, error) {
+	return openRegularFileFlag(path, os.O_WRONLY)
 }

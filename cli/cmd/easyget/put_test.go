@@ -100,6 +100,14 @@ func waitPutCmdPending(t *testing.T, baseURL string, done <-chan error) (request
 	return "", "", "", "", ""
 }
 
+func denyPutCmd(t *testing.T, baseURL, approver, requestID string) {
+	t.Helper()
+	code, raw := postPutCmdJSON(t, http.MethodPost, baseURL+"/v1/decision/"+requestID, approver, protocol.Decision{Decision: "deny"})
+	if code != http.StatusOK {
+		t.Fatalf("deny decision status=%d body=%s", code, raw)
+	}
+}
+
 func approvePutCmd(t *testing.T, baseURL, approver string, intake boxpayload.KeyPair, requestID, requestKey, sealKey, putPayload, item string, action string, leaseTTL int) protocol.PutPayload {
 	t.Helper()
 	raw, err := boxpayload.Open(intake, protocol.PutBinding(requestKey), putPayload)
@@ -144,7 +152,7 @@ func approvePutCmd(t *testing.T, baseURL, approver string, intake boxpayload.Key
 	return payload
 }
 
-func TestRunPutEndToEndUpdatesCacheAndHidesValue(t *testing.T) {
+func TestRunPutEndToEndDeletesSourceUpdatesCacheAndHidesValue(t *testing.T) {
 	httpServer, notifications := listBroker(t)
 	approver := pairApprover(t, httpServer.URL)
 	intake, err := boxpayload.Generate()
@@ -176,7 +184,7 @@ func TestRunPutEndToEndUpdatesCacheAndHidesValue(t *testing.T) {
 	settings := cli.Settings{BrokerURL: httpServer.URL, PairingToken: requester, Requester: "put-command-test", NoProxy: true}
 	args := []string{
 		"GOOGLE_SERVICES", "--from-file", source, "--category", "key",
-		"--aliases", "firebase, google-services", "--for", "command put test", "--ttl", "30",
+		"--aliases", "firebase, google-services", "--for", "command put test", "--grant-lease", "2h", "--delete-source", "--ttl", "30",
 	}
 	stdout := captureStdout(t)
 	stderr := captureStderr(t)
@@ -184,7 +192,7 @@ func TestRunPutEndToEndUpdatesCacheAndHidesValue(t *testing.T) {
 	go func() { done <- runPut(settings, configPath, args) }()
 
 	requestID, requestKey, sealKey, putPayload, item := waitPutCmdPending(t, httpServer.URL, done)
-	payload := approvePutCmd(t, httpServer.URL, approver, intake, requestID, requestKey, sealKey, putPayload, item, protocol.PutActionAdded, 0)
+	payload := approvePutCmd(t, httpServer.URL, approver, intake, requestID, requestKey, sealKey, putPayload, item, protocol.PutActionAdded, 7200)
 	if payload.Value != secret {
 		t.Fatal("approval-side value mismatch")
 	}
@@ -201,7 +209,7 @@ func TestRunPutEndToEndUpdatesCacheAndHidesValue(t *testing.T) {
 	if strings.Contains(stderr(), "dummy-not-real") || strings.Contains(stderr(), secret) {
 		t.Fatalf("plaintext leaked to stderr: %q", stderr())
 	}
-	if !strings.Contains(printed, "已新增入库") {
+	if !strings.Contains(printed, "已新增入库") || !strings.Contains(printed, "本机不落盘租约已签发") {
 		t.Fatalf("missing safe success output: %q", printed)
 	}
 	select {
@@ -209,8 +217,8 @@ func TestRunPutEndToEndUpdatesCacheAndHidesValue(t *testing.T) {
 	default:
 		t.Fatal("first put did not reach the broker notifier")
 	}
-	if raw, err := os.ReadFile(source); err != nil || string(raw) != secret {
-		t.Fatalf("core put must not alter the source file: %q err=%v", raw, err)
+	if _, err := os.Lstat(source); !os.IsNotExist(err) {
+		t.Fatalf("source file was not deleted: %v", err)
 	}
 	items, err := cli.LoadItems(cli.ItemsCachePath(configPath))
 	if err != nil {
@@ -228,12 +236,72 @@ func TestRunPutEndToEndUpdatesCacheAndHidesValue(t *testing.T) {
 	if !found {
 		t.Fatalf("new item missing from cache: %+v", items.Items)
 	}
+	scope := cli.LeaseScopeID(settings.BrokerURL, settings.PairingToken)
+	cwd, _ := os.Getwd()
+	rec, leaseFound, err := cli.NewLeaseStore(configPath).Find(scope, protocol.DeliveryEphemeral, "GOOGLE_SERVICES", protocol.FieldNote, cwd)
+	if err != nil || !leaseFound || rec.ID != strings.Repeat("cd", 16) {
+		t.Fatalf("lease missing: %+v found=%v err=%v", rec, leaseFound, err)
+	}
+
+	// skip 回执不是“已入库”：来源文件必须保留，本地缓存也不得当作新写入处理。
+	source2 := filepath.Join(configDir, "second-secret.txt")
+	secret2 := "dummy-second-not-real"
+	if err := os.WriteFile(source2, []byte(secret2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args2 := []string{
+		"GOOGLE_SERVICES", "--from-file", source2, "--field", "note", "--category", "key",
+		"--for", "command skip test", "--on-conflict", "skip", "--delete-source", "--ttl", "30",
+	}
+	done2 := make(chan error, 1)
+	go func() { done2 <- runPut(settings, configPath, args2) }()
+	requestID, requestKey, sealKey, putPayload, item = waitPutCmdPending(t, httpServer.URL, done2)
+	approvePutCmd(t, httpServer.URL, approver, intake, requestID, requestKey, sealKey, putPayload, item, protocol.PutActionSkipped, 0)
+	if err := <-done2; err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(source2); err != nil || string(raw) != secret2 {
+		t.Fatalf("skip wrongly changed or deleted source: %q err=%v", raw, err)
+	}
+	if strings.Contains(stdout(), secret2) || strings.Contains(stderr(), secret2) {
+		t.Fatal("skip plaintext leaked to output")
+	}
+	select {
+	case <-notifications:
+	default:
+		t.Fatal("skip put did not reach the broker notifier")
+	}
+
+	// 拒绝/失败不是入库确认；即使显式 --delete-source，也必须保留源文件。
+	source3 := filepath.Join(configDir, "denied-secret.txt")
+	secret3 := "dummy-denied-not-real"
+	if err := os.WriteFile(source3, []byte(secret3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args3 := []string{"DENIED_ITEM", "--from-file", source3, "--for", "command deny test", "--delete-source", "--ttl", "30"}
+	done3 := make(chan error, 1)
+	go func() { done3 <- runPut(settings, configPath, args3) }()
+	requestID, _, _, _, _ = waitPutCmdPending(t, httpServer.URL, done3)
+	denyPutCmd(t, httpServer.URL, approver, requestID)
+	if err := <-done3; err == nil {
+		t.Fatal("denied put unexpectedly succeeded")
+	}
+	if raw, err := os.ReadFile(source3); err != nil || string(raw) != secret3 {
+		t.Fatalf("denied put wrongly changed or deleted source: %q err=%v", raw, err)
+	}
 }
 
-func TestRunPutValidationRejectsMissingSourceAndExtraArgs(t *testing.T) {
+func TestRunPutValidationRejectsMissingSourceDeleteWithoutFileAndExtraArgs(t *testing.T) {
 	settings := cli.Settings{BrokerURL: "http://127.0.0.1:1", PairingToken: "token"}
 	if err := runPut(settings, filepath.Join(t.TempDir(), "config"), []string{"OPENAI_API_KEY", "--for", "test"}); err == nil {
 		t.Fatal("missing source accepted")
+	}
+	source := filepath.Join(t.TempDir(), "x")
+	if err := os.WriteFile(source, []byte("dummy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runPut(settings, filepath.Join(t.TempDir(), "config"), []string{"OPENAI_API_KEY", "--stdin", "--delete-source", "--for", "test"}); err == nil {
+		t.Fatal("--delete-source without --from-file accepted")
 	}
 	secret := "dummy-positional-secret"
 	err := runPut(settings, filepath.Join(t.TempDir(), "config"), []string{"OPENAI_API_KEY", "--stdin", "--for", "test", secret})
@@ -365,5 +433,32 @@ func TestReadPutEnvAndParseAliases(t *testing.T) {
 	}
 	if _, err := parsePutAliases("one,,two"); err == nil {
 		t.Fatal("empty alias accepted")
+	}
+}
+
+func TestDeletePutSourceIfUnchangedRefusesChangedFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "source.txt")
+	original := []byte("dummy-original")
+	if err := os.WriteFile(path, []byte("dummy-changed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := deletePutSourceIfUnchanged(path, original); err == nil {
+		t.Fatal("changed source accepted for deletion")
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != "dummy-changed" {
+		t.Fatalf("changed source was altered: %q err=%v", raw, err)
+	}
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := deletePutSourceIfUnchanged(path, original); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("unchanged source was not deleted: %v", err)
+	}
+	for i := range original {
+		original[i] = 0
 	}
 }

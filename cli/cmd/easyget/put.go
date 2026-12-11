@@ -34,6 +34,8 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	filename := flagsSetString(flags, "filename", "", "file basename metadata for file credentials")
 	contentType := flagsSetString(flags, "content-type", "", "content type metadata for file credentials")
 	onConflict := flagsSetString(flags, "on-conflict", protocol.PutConflictFail, "conflict policy: fail, skip or overwrite")
+	deleteSource := flags.Bool("delete-source", false, "best-effort erase and remove --from-file after the vault write is confirmed")
+	grantLease := flagsSetString(flags, "grant-lease", "", "also request a revocable no-disk lease for this machine (for example 2h, 8h or 30d)")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -58,6 +60,10 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	if sourceCount != 1 {
 		return errors.New("必须且只能选择一个来源：--from-file、--stdin 或 --from-env；严禁用命令行参数直接传值")
 	}
+	if *deleteSource && strings.TrimSpace(*fromFile) == "" {
+		return errors.New("--delete-source 只能配合 --from-file")
+	}
+
 	if strings.TrimSpace(*fromEnv) != "" {
 		if err := protocol.ValidateEnvName(strings.TrimSpace(*fromEnv)); err != nil {
 			return errors.New("--from-env 的变量名不合法")
@@ -87,6 +93,16 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 		return errors.New("写入内容必须是合法 UTF-8（二进制文件型凭据当前不支持）")
 	}
 
+	leaseTTL := 0
+	if strings.TrimSpace(*grantLease) != "" {
+		leaseTTL, err = cli.ParseLeaseDurationWithMode(*grantLease, protocol.LeaseModeRevocable)
+		if err != nil {
+			return err
+		}
+		if leaseTTL == 0 {
+			return errors.New("--grant-lease 必须大于 0；不申请租约请省略该参数")
+		}
+	}
 	aliases, err := parsePutAliases(*aliasesRaw)
 	if err != nil {
 		return err
@@ -101,19 +117,27 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	if fieldValue == "" || fieldValue == "auto" {
 		fieldValue = autoPutField(value)
 	}
+	cwd, cwdErr := os.Getwd()
+	if cwdErr != nil && leaseTTL > 0 {
+		return errors.New("无法确定当前目录，不能安全签发目录范围租约")
+	}
 	ctx, cancel := cli.RequestContext(flags.ttl)
 	defer cancel()
 	result, err := cli.SubmitPut(ctx, settings, configPath, cli.PutInput{
 		Item: item, Aliases: aliases, Category: strings.ToLower(strings.TrimSpace(*category)),
 		Field: fieldValue, Value: string(value), Filename: strings.TrimSpace(*filename),
 		ContentType: strings.TrimSpace(*contentType), OnConflict: strings.ToLower(strings.TrimSpace(*onConflict)),
-		Purpose: flags.purpose, Requester: flags.requester, TTL: flags.ttl,
+		Purpose: flags.purpose, Requester: flags.requester, TTL: flags.ttl, LeaseTTL: leaseTTL, LeaseScopeDir: cwd,
 	})
 	if err != nil {
 		return err
 	}
 	if result.Action == protocol.PutActionSkipped {
-		fmt.Fprintf(os.Stdout, "已跳过：条目 %s 已存在且 on_conflict=skip\n", item)
+		deleteNote := ""
+		if *deleteSource {
+			deleteNote = "，未删除来源文件"
+		}
+		fmt.Fprintf(os.Stdout, "已跳过：条目 %s 已存在且 on_conflict=skip%s\n", item, deleteNote)
 		return nil
 	}
 	if result.Action != protocol.PutActionAdded && result.Action != protocol.PutActionUpdated {
@@ -123,11 +147,21 @@ func runPut(settings cli.Settings, configPath string, args []string) error {
 	if err := updateItemsCacheAfterPut(configPath, item, aliases); err != nil {
 		fmt.Fprintf(os.Stderr, "easyGet: 更新本机条目名缓存失败（%v）；不影响已完成的入库\n", err)
 	}
+	if *deleteSource {
+		if err := deletePutSourceIfUnchanged(sourcePath, value); err != nil {
+			fmt.Fprintf(os.Stderr, "easyGet: 入库已完成，但源文件安全删除失败（%v）；请手动处理\n", err)
+		}
+	}
 	actionText := "新增"
 	if result.Action == protocol.PutActionUpdated {
 		actionText = "更新"
 	}
 	fmt.Fprintf(os.Stdout, "已%s入库：条目 %s，字段 %s，库 rev %d\n", actionText, item, fieldValue, result.VaultRev)
+	if result.LeaseWarning != "" {
+		fmt.Fprintf(os.Stderr, "easyGet: %s；入库本身已完成，之后取用会走正常审批\n", result.LeaseWarning)
+	} else if result.LeaseSaved {
+		fmt.Fprintf(os.Stdout, "本机不落盘租约已签发：%s\n", result.LeaseID)
+	}
 	return nil
 }
 
@@ -142,6 +176,19 @@ func autoPutField(value []byte) string {
 		return protocol.FieldNote
 	}
 	return protocol.FieldPassword
+}
+
+func deletePutSourceIfUnchanged(path string, original []byte) error {
+	current, err := readPutFile(path)
+	if err != nil {
+		return errors.New("删除前复核源文件失败")
+	}
+	same := bytes.Equal(current, original)
+	cli.ClearBytes(current)
+	if !same {
+		return errors.New("源文件在等待审批期间已变化，未删除")
+	}
+	return cli.SecureDeleteFile(path)
 }
 
 func readPutStream(r io.Reader, name string) ([]byte, error) {
