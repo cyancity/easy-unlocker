@@ -51,7 +51,7 @@ func run(args []string) error {
 		return nil
 	}
 	if len(args) > 1 && isHelpArg(args[1]) &&
-		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent" || args[0] == "import-env" || args[0] == "put") {
+		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent" || args[0] == "import-env" || args[0] == "put" || args[0] == "mcp") {
 		printHelp()
 		return nil
 	}
@@ -119,6 +119,9 @@ func run(args []string) error {
 		}
 		return err
 	}
+	if args[0] == "mcp" {
+		return runMCP(settings, configPath, args[1:])
+	}
 	if args[0] == "pair" {
 		return runPair(settings, configPath, args[1:])
 	}
@@ -184,10 +187,10 @@ func releaseWithResponse(settings cli.Settings, request protocol.Request) ([]byt
 		}
 		return cli.NormalizeSecret(value), response, nil
 	case protocol.StatusDenied:
-		fmt.Fprintln(os.Stdout, "已拒绝：手机端拒绝了本次请求")
+		fmt.Fprintln(os.Stderr, "已拒绝：手机端拒绝了本次请求")
 		return nil, protocol.Response{}, errors.New("request denied")
 	case protocol.StatusExpired:
-		fmt.Fprintln(os.Stdout, "已过期：批准超时")
+		fmt.Fprintln(os.Stderr, "已过期：批准超时")
 		return nil, protocol.Response{}, errors.New("request expired")
 	default:
 		return nil, protocol.Response{}, errors.New("凭据发放失败")

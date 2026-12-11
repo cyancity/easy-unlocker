@@ -72,6 +72,7 @@
 | 能力 | 状态 |
 |---|---|
 | env / list / sign 请求 | ✅ |
+| `easyGet mcp` 本地 stdio MCP 服务 | 🚧 | 首个切片仅暴露 metadata-only `credentials_list`（条目名/别名、缓存新旧、本机活跃租约元数据），stdio stdout 只承载 newline-delimited JSON-RPC，诊断走 stderr；不提供任何明文读取工具。`credentials_request/exec/write_file/put/fill` 后续小切片接入 |
 | `--write-env-key <KEY>`（`.env` 单键原子更新） | ✅ | 配合 `--write-to <path>` 使用，保留原文件其它行与注释，临时文件 + 原子替换（Windows 用 `MoveFileEx`），私有权限/ACL；`delivery=file` 每次必经手机确认且禁用 `--lease` |
 | `--field password\|note`（点名放哪栏） | ✅ | 请求方的建议，批准端可改；空 = 批准端按「有密码放密码、没密码放备注」自己定 |
 | `--ssh-user`/`--cert-ttl`/`--identity` | ✅ |
