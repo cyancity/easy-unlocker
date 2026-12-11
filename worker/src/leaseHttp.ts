@@ -1,16 +1,21 @@
 const MAX_BODY = 64 * 1024;
 
-export interface RequesterAuth {
+export interface DeviceAuth {
   id: string;
   name: string;
   tenant: string;
 }
 
+export type RequesterAuth = DeviceAuth;
+
 export interface LeaseHttpDeps {
   requireApproverTenant: (request: Request) => Promise<string | null>;
+  requireApproverDevice: (request: Request) => Promise<DeviceAuth | null>;
   requireRequesterDevice: (request: Request) => Promise<RequesterAuth | null>;
   callDo: <T>(path: string, body: unknown) => Promise<T>;
   sendDiskWritePush: (pushToken: string, gateway: string, eventId: string) => Promise<void>;
+  sendVaultWritePush: (pushToken: string, gateway: string, eventId: string) => Promise<void>;
+  validateVaultWriteAudit: (body: unknown) => string;
   audit?: (event: string, fields: Record<string, unknown>) => void;
 }
 
@@ -169,6 +174,64 @@ export async function routeLeaseRequest(request: Request, path: string, deps: Le
       }
     }
     return jsonResp(res.status, res.body);
+  }
+
+  if (path === "/v1/audit/vault-write") {
+    if (request.method !== "POST") return methodNotAllowed();
+    const writer = await deps.requireApproverDevice(request);
+    if (writer === null) return jsonResp(401, { status: "unauthorized", message: "approver device required" });
+    const body = await readStrictJson(request, [
+      "request_id", "item", "field", "action", "vault_item_id", "vault_rev",
+      "requester_device_id", "requester_device_name", "written_at",
+    ]);
+    if (body === null) return jsonResp(400, { status: "invalid_request", message: "invalid vault-write audit body" });
+    if (deps.validateVaultWriteAudit(body) !== "") {
+      return jsonResp(400, { status: "invalid_request", message: "invalid vault-write audit body" });
+    }
+    const gateway = new URL(request.url).origin;
+    const res = await deps.callDo<{ status: number; body: unknown; eventId?: string; pushTokens?: string[]; gateway?: string }>(
+      "/vault-write-audit",
+      {
+        tenant: writer.tenant,
+        writerDeviceId: writer.id,
+        writerDeviceName: writer.name,
+        requestId: String(body.request_id ?? ""),
+        item: String(body.item ?? ""),
+        field: String(body.field ?? ""),
+        action: String(body.action ?? ""),
+        vaultItemId: String(body.vault_item_id ?? ""),
+        vaultRev: body.vault_rev,
+        requesterDeviceId: String(body.requester_device_id ?? ""),
+        requesterDeviceName: String(body.requester_device_name ?? ""),
+        writtenAt: String(body.written_at ?? ""),
+        gateway,
+      },
+    );
+    if (res.status === 200 && res.eventId) {
+      emitAudit("vault_write_recorded", { tenant: writer.tenant, device_id: writer.id, event_id: res.eventId });
+      for (const pushToken of res.pushTokens ?? []) {
+        await deps.sendVaultWritePush(pushToken, res.gateway || gateway, res.eventId).catch(() => {});
+      }
+    }
+    return jsonResp(res.status, res.body);
+  }
+
+  if (path === "/v1/device/vault-write-events") {
+    if (request.method !== "GET") return methodNotAllowed();
+    const tenant = await deps.requireApproverTenant(request);
+    if (tenant === null) return jsonResp(401, { status: "unauthorized", message: "approver device required" });
+    return jsonResp(200, await deps.callDo("/vault-write-events-list", { tenant }));
+  }
+
+  if (path.startsWith("/v1/device/vault-write-events/")) {
+    if (request.method !== "GET") return methodNotAllowed();
+    const id = path.slice("/v1/device/vault-write-events/".length);
+    if (id === "" || id.includes("/")) return jsonResp(404, { status: "failed", message: "vault-write event not found" });
+    const tenant = await deps.requireApproverTenant(request);
+    if (tenant === null) return jsonResp(401, { status: "unauthorized", message: "approver device required" });
+    const res = await deps.callDo<{ found: boolean; event?: unknown }>("/vault-write-event-get", { tenant, id });
+    if (!res.found) return jsonResp(404, { status: "failed", message: "vault-write event not found" });
+    return jsonResp(200, res.event);
   }
 
   if (path === "/v1/device/disk-write-events") {

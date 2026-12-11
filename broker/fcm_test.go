@@ -107,3 +107,32 @@ func TestFCMPayloadDiskWriteDataOnly(t *testing.T) {
 		t.Fatalf("empty gateway must be omitted: %s", string(rawNoGW))
 	}
 }
+
+func TestFCMPayloadVaultWriteDataOnly(t *testing.T) {
+	raw, err := json.Marshal(fcmPayloadForNotification("fcm-tok-1", Notification{
+		Kind:    "vault_write",
+		EventID: "ev-vault-1",
+	}, "https://broker.example.com/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	msg := payload["message"].(map[string]any)
+	if _, hasNotif := msg["notification"]; hasNotif {
+		t.Fatalf("vault_write FCM must be data-only: %s", string(raw))
+	}
+	data := msg["data"].(map[string]any)
+	if data["kind"] != "vault_write" || data["event_id"] != "ev-vault-1" || data["gateway"] != "https://broker.example.com" || len(data) != 3 {
+		t.Fatalf("unexpected vault_write data: %#v", data)
+	}
+	android := msg["android"].(map[string]any)
+	if android["priority"] != "HIGH" {
+		t.Fatalf("vault_write FCM must be high priority: %#v", android)
+	}
+	if _, hasNotif := android["notification"]; hasNotif {
+		t.Fatalf("vault_write Android payload must be data-only: %#v", android)
+	}
+}

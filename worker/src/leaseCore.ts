@@ -1,7 +1,7 @@
 import type { KVStorage, KVStoreOps } from "./joinCore";
-import type { DiskWriteEventView, LeaseGrantInput, LeaseIssued, LeaseView } from "./protocol";
+import type { DiskWriteEventView, LeaseGrantInput, LeaseIssued, LeaseView, VaultWriteEventView } from "./protocol";
 
-export type { DiskWriteEventView, LeaseGrantInput, LeaseIssued, LeaseView };
+export type { DiskWriteEventView, LeaseGrantInput, LeaseIssued, LeaseView, VaultWriteEventView };
 
 export const MAX_LEASE_GRANTS = 16;
 export const MAX_DISK_WRITE_PATH_BYTES = 4096;
@@ -14,6 +14,8 @@ export const DISK_WRITE_UNCONFIRMED_MS = 30_000;
 export const DISK_WRITE_EVENT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 export const DISK_WRITE_MAX_EVENTS_PER_TENANT = 50;
 export const DISK_WRITE_PUSH_MAX_PER_MIN = 10;
+export const VAULT_WRITE_EVENT_RETENTION_MS = DISK_WRITE_EVENT_RETENTION_MS;
+export const VAULT_WRITE_MAX_EVENTS_PER_TENANT = DISK_WRITE_MAX_EVENTS_PER_TENANT;
 
 const LEASE_MODE_NO_DISK = "no_disk" as const;
 const LEASE_ID_RE = /^[0-9a-f]{32}$/;
@@ -21,11 +23,13 @@ const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RFC3339_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 const CTRL_RE = /\p{Cc}+/gu;
 const EDGE_RE = /^[\s\p{Cf}\p{Cc}\u0085\uFEFF]+|[\s\p{Cf}\p{Cc}\u0085\uFEFF]+$/gu;
+const CONTROL_OR_FORMAT_RE = /[\p{Cc}\p{Cf}]/u;
 const REQ_PREFIX = "req:";
 const LEASE_PREFIX = "lease:";
 const LRATE_PREFIX = "lrate:";
 const DWT_PREFIX = "dwticket:";
 const DWE_PREFIX = "dwe:";
+const VWE_PREFIX = "vwe:";
 const DWPUSH_PREFIX = "dwpush:";
 const utf8Encoder = new TextEncoder();
 
@@ -41,13 +45,15 @@ export function sanitizeDiskWritePath(raw: string): string {
   return cleaned === "" || utf8Bytes(cleaned) > MAX_DISK_WRITE_PATH_BYTES ? "" : cleaned;
 }
 
-/** 严格校验 RFC3339 / RFC3339Nano（与 Go time.Parse(time.RFC3339) 100% 对齐，拒绝非标日期与溢出日历日）。 */
+/** 严格校验 RFC3339 / RFC3339Nano（与 Go ParseStrictRFC3339 对齐，拒绝非标日期、溢出日历日与非法 UTC offset）。 */
 export function parseStrictRFC3339(s: string): number | null {
   const m = RFC3339_RE.exec(s);
   if (!m) return null;
   const [year, month, day, hour, min, sec] = m.slice(1, 7).map(Number);
   if (month < 1 || month > 12 || hour > 23 || min > 59 || sec > 59) return null;
-  if (day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (day < 1 || day > daysInMonth) return null;
   if (m[7] && (Number(m[8]) > 23 || Number(m[9]) > 59)) return null;
   const ms = Date.parse(s);
   return Number.isFinite(ms) ? ms : null;
@@ -66,6 +72,13 @@ export interface DiskWriteEventRecord {
   id: string; tenant: string; requestId: string; deviceId: string; deviceName: string; item: string;
   path: string; envKey: string; status: "confirmed" | "unconfirmed"; approvedAt: number;
   writtenAt?: number; createdAt: number; expiresAt: number;
+}
+export interface VaultWriteEventRecord {
+  id: string; tenant: string; requestId: string;
+  writerDeviceId: string; writerDeviceName: string;
+  requesterDeviceId: string; requesterDeviceName: string;
+  item: string; field: string; action: "added"; vaultItemId: string; vaultRev: number;
+  writtenAt: number; createdAt: number; expiresAt: number;
 }
 export interface LeaseCoreHooks {
   now?: () => number;
@@ -105,6 +118,17 @@ function toDiskWriteEventView(r: DiskWriteEventRecord): DiskWriteEventView {
   };
 }
 
+function toVaultWriteEventView(r: VaultWriteEventRecord): VaultWriteEventView {
+  return {
+    id: r.id, request_id: r.requestId,
+    writer_device_id: r.writerDeviceId || undefined, writer_device_name: r.writerDeviceName || undefined,
+    requester_device_id: r.requesterDeviceId || undefined, requester_device_name: r.requesterDeviceName || undefined,
+    item: r.item, field: r.field || undefined, action: r.action, vault_item_id: r.vaultItemId || undefined,
+    vault_rev: r.vaultRev,
+    written_at: new Date(r.writtenAt).toISOString(), created_at: new Date(r.createdAt).toISOString(),
+  };
+}
+
 /** 吊销/覆写即焚：同步扫除所有 req:* 中已吊销 lease_id 的 broker_share 副本，杜绝延迟残留。 */
 async function scrubPendingLeasesInTxn(txn: KVStoreOps, revokedIds: Set<string>, clearAll = false): Promise<void> {
   if (!clearAll && revokedIds.size === 0) return;
@@ -136,6 +160,20 @@ async function capTenantDiskWriteEvents(txn: KVStoreOps, tenant: string, now: nu
   if (live.length > DISK_WRITE_MAX_EVENTS_PER_TENANT) {
     live.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
     for (const drop of live.slice(DISK_WRITE_MAX_EVENTS_PER_TENANT)) stale.push(DWE_PREFIX + drop.id);
+  }
+  if (stale.length > 0) await txn.delete(stale);
+}
+
+async function capTenantVaultWriteEvents(txn: KVStoreOps, tenant: string, now: number): Promise<void> {
+  const live: VaultWriteEventRecord[] = [];
+  const stale: string[] = [];
+  for (const [key, ev] of await txn.list<VaultWriteEventRecord>({ prefix: VWE_PREFIX })) {
+    if (ev.expiresAt <= now) stale.push(key);
+    else if (ev.tenant === tenant) live.push(ev);
+  }
+  if (live.length > VAULT_WRITE_MAX_EVENTS_PER_TENANT) {
+    live.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+    for (const drop of live.slice(VAULT_WRITE_MAX_EVENTS_PER_TENANT)) stale.push(VWE_PREFIX + drop.id);
   }
   if (stale.length > 0) await txn.delete(stale);
 }
@@ -181,6 +219,22 @@ export class LeaseCore {
         return await this.listDiskWriteEvents(tenant);
       case "/disk-write-event-get": {
         const event = await this.getDiskWriteEvent(tenant, String(body.id ?? ""));
+        return event ? { found: true, event } : { found: false };
+      }
+      case "/vault-write-audit":
+        return await this.recordVaultWriteAudit({
+          tenant,
+          writerDeviceId: String(body.writerDeviceId ?? ""), writerDeviceName: String(body.writerDeviceName ?? ""),
+          requestId: String(body.requestId ?? ""), item: String(body.item ?? ""), field: String(body.field ?? ""),
+          action: String(body.action ?? ""), vaultItemId: String(body.vaultItemId ?? ""),
+          vaultRev: typeof body.vaultRev === "number" ? body.vaultRev : 0,
+          requesterDeviceId: String(body.requesterDeviceId ?? ""), requesterDeviceName: String(body.requesterDeviceName ?? ""),
+          writtenAt: String(body.writtenAt ?? ""), gateway: String(body.gateway ?? ""),
+        });
+      case "/vault-write-events-list":
+        return await this.listVaultWriteEvents(tenant);
+      case "/vault-write-event-get": {
+        const event = await this.getVaultWriteEvent(tenant, String(body.id ?? ""));
         return event ? { found: true, event } : { found: false };
       }
       default:
@@ -437,6 +491,76 @@ export class LeaseCore {
     return !ev || ev.tenant !== tenant || ev.expiresAt <= this.now() ? null : toDiskWriteEventView(ev);
   }
 
+  /** 记录批准端「新增条目已入库」的元数据审计。无票据：批准端本身就是写入者；request_id 幂等防重试重复推送。 */
+  async recordVaultWriteAudit(input: {
+    tenant: string; writerDeviceId: string; writerDeviceName: string;
+    requestId: string; item: string; field: string; action: string; vaultItemId: string; vaultRev: number;
+    requesterDeviceId: string; requesterDeviceName: string; writtenAt: string; gateway: string;
+  }): Promise<{ status: number; body: unknown; eventId?: string; pushTokens?: string[]; gateway?: string }> {
+    const textOK = (value: string, maxBytes: number, required: boolean) => {
+      if (trimSpaceOrFormat(value) === "") return !required;
+      return utf8Bytes(value) <= maxBytes && !CONTROL_OR_FORMAT_RE.test(value);
+    };
+    const invalid = { status: 400, body: { status: "invalid_request", message: "invalid vault-write audit body" } };
+    if (
+      !textOK(input.requestId, 128, true) || !textOK(input.item, 200, true) || trimSpaceOrFormat(input.item) !== input.item ||
+      input.item.startsWith("#") || isReservedItemName(input.item) ||
+      !textOK(input.vaultItemId, 128, false) || !textOK(input.requesterDeviceId, 128, false) ||
+      !textOK(input.requesterDeviceName, 128, false) ||
+      (input.field !== "password" && input.field !== "note") || input.action !== "added" ||
+      !Number.isSafeInteger(input.vaultRev) || input.vaultRev < 1 || input.vaultRev > 2 ** 53 - 1
+    ) return invalid;
+    const now = this.now();
+    let writtenAtMs = now;
+    if (input.writtenAt !== "") {
+      const parsed = parseStrictRFC3339(input.writtenAt);
+      if (parsed === null) return invalid;
+      writtenAtMs = parsed;
+    }
+    const txRes = await this.storage.transaction(async (txn) => {
+      const stale: string[] = [];
+      for (const [key, ev] of await txn.list<VaultWriteEventRecord>({ prefix: VWE_PREFIX })) {
+        if (ev.expiresAt <= now) {
+          stale.push(key);
+          continue;
+        }
+        if (ev.tenant === input.tenant && ev.requestId === input.requestId) {
+          if (stale.length > 0) await txn.delete(stale);
+          return { status: 200 as const, eventId: ev.id, isNew: false, body: { status: "ok", event_id: ev.id } };
+        }
+      }
+      if (stale.length > 0) await txn.delete(stale);
+      const eventId = randomHexId();
+      await txn.put(VWE_PREFIX + eventId, {
+        id: eventId, tenant: input.tenant, requestId: input.requestId,
+        writerDeviceId: input.writerDeviceId, writerDeviceName: input.writerDeviceName,
+        requesterDeviceId: input.requesterDeviceId, requesterDeviceName: input.requesterDeviceName,
+        item: input.item, field: input.field, action: "added", vaultItemId: input.vaultItemId, vaultRev: input.vaultRev,
+        writtenAt: writtenAtMs, createdAt: now, expiresAt: now + VAULT_WRITE_EVENT_RETENTION_MS,
+      } satisfies VaultWriteEventRecord);
+      await capTenantVaultWriteEvents(txn, input.tenant, now);
+      return { status: 200 as const, eventId, isNew: true, body: { status: "ok", event_id: eventId } };
+    });
+    if (txRes.status !== 200) return txRes;
+    if (txRes.isNew && this.hooks.scheduleAlarm) await this.hooks.scheduleAlarm(now + VAULT_WRITE_EVENT_RETENTION_MS);
+    const pushTokens = txRes.isNew ? await this.hooks.approverPushTokens(input.tenant) : [];
+    return { status: 200, body: txRes.body, eventId: txRes.eventId, pushTokens, gateway: input.gateway };
+  }
+
+  async listVaultWriteEvents(tenant: string): Promise<{ events: VaultWriteEventView[] }> {
+    const now = this.now();
+    const live = [...(await this.storage.list<VaultWriteEventRecord>({ prefix: VWE_PREFIX })).values()]
+      .filter((ev) => ev.tenant === tenant && ev.expiresAt > now)
+      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+    return { events: live.slice(0, VAULT_WRITE_MAX_EVENTS_PER_TENANT).map(toVaultWriteEventView) };
+  }
+
+  async getVaultWriteEvent(tenant: string, id: string): Promise<VaultWriteEventView | null> {
+    if (id === "" || id.includes("/")) return null;
+    const ev = await this.storage.get<VaultWriteEventRecord>(VWE_PREFIX + id);
+    return !ev || ev.tenant !== tenant || ev.expiresAt <= this.now() ? null : toVaultWriteEventView(ev);
+  }
+
   async pruneExpired(now = this.now()): Promise<{
     nextDeadline: number | null;
     alerts: Array<{ tenant: string; eventId: string; gateway: string; pushTokens: string[] }>;
@@ -458,6 +582,9 @@ export class LeaseCore {
         }
       }
       for (const [key, ev] of await txn.list<DiskWriteEventRecord>({ prefix: DWE_PREFIX })) {
+        if (ev.expiresAt <= now) del.push(key); else track(ev.expiresAt);
+      }
+      for (const [key, ev] of await txn.list<VaultWriteEventRecord>({ prefix: VWE_PREFIX })) {
         if (ev.expiresAt <= now) del.push(key); else track(ev.expiresAt);
       }
       const touchedTenants = new Set<string>();

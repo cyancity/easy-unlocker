@@ -239,6 +239,9 @@ export class BrokerState extends DurableObject<Env> {
       case "/disk-write-audit":
       case "/disk-write-events-list":
       case "/disk-write-event-get":
+      case "/vault-write-audit":
+      case "/vault-write-events-list":
+      case "/vault-write-event-get":
         return json(200, await this.leaseCore().dispatchDo(path, body, DEFAULT_TENANT));
       case "/device-authorized": {
         const device = await this.deviceByToken(String(body.deviceToken ?? ""));

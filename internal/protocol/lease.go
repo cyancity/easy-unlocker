@@ -3,6 +3,8 @@ package protocol
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -220,6 +222,30 @@ func SanitizeDiskWritePath(raw string) (string, error) {
 	return cleaned, nil
 }
 
+var strictRFC3339RE = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$`)
+
+// ParseStrictRFC3339 matches the worker-side validator exactly: uppercase RFC3339,
+// a real calendar date, 1–9 fractional digits, and numerically valid UTC offsets.
+// Go's time.Parse alone accepts impossible offsets such as +24:00 or +23:60.
+func ParseStrictRFC3339(raw string) (time.Time, bool) {
+	m := strictRFC3339RE.FindStringSubmatch(raw)
+	if m == nil {
+		return time.Time{}, false
+	}
+	if m[7] != "" {
+		oh, _ := strconv.Atoi(m[8])
+		om, _ := strconv.Atoi(m[9])
+		if oh > 23 || om > 59 {
+			return time.Time{}, false
+		}
+	}
+	ts, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return ts.UTC(), true
+}
+
 // Validate 校验 POST /v1/audit/disk-write 请求体。
 func (r DiskWriteAuditRequest) Validate() error {
 	if TrimSpaceOrFormat(r.RequestID) == "" || len(r.RequestID) > 128 {
@@ -234,10 +260,8 @@ func (r DiskWriteAuditRequest) Validate() error {
 		}
 	}
 	if r.WrittenAt != "" {
-		if _, err := time.Parse(time.RFC3339, r.WrittenAt); err != nil {
-			if _, err2 := time.Parse(time.RFC3339Nano, r.WrittenAt); err2 != nil {
-				return errors.New("written_at must be RFC3339")
-			}
+		if _, ok := ParseStrictRFC3339(r.WrittenAt); !ok {
+			return errors.New("written_at must be RFC3339")
 		}
 	}
 	return nil

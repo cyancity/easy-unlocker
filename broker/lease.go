@@ -41,9 +41,10 @@ type pendingResultRecord struct {
 }
 
 type leasePersistedSnapshot struct {
-	Leases  map[string]leaseRecord           `json:"leases,omitempty"`
-	Tickets map[string]diskWriteTicketRecord `json:"tickets,omitempty"`
-	Events  map[string]diskWriteEventRecord  `json:"events,omitempty"`
+	Leases           map[string]leaseRecord           `json:"leases,omitempty"`
+	Tickets          map[string]diskWriteTicketRecord `json:"tickets,omitempty"`
+	Events           map[string]diskWriteEventRecord  `json:"events,omitempty"`
+	VaultWriteEvents map[string]vaultWriteEventRecord `json:"vault_write_events,omitempty"`
 }
 
 type leaseState struct {
@@ -52,6 +53,7 @@ type leaseState struct {
 	leases           map[string]leaseRecord
 	tickets          map[string]*diskWriteTicketRecord
 	events           map[string]diskWriteEventRecord
+	vaultWriteEvents map[string]vaultWriteEventRecord
 	unlockRate       map[string][]time.Time
 	dwPushRate       map[string][]time.Time
 	pendingResults   map[string]*pendingResultRecord
@@ -70,6 +72,7 @@ func newLeaseState(file string, onUnconfirmed func(tenant, eventID string)) *lea
 		leases:           make(map[string]leaseRecord),
 		tickets:          make(map[string]*diskWriteTicketRecord),
 		events:           make(map[string]diskWriteEventRecord),
+		vaultWriteEvents: make(map[string]vaultWriteEventRecord),
 		unlockRate:       make(map[string][]time.Time),
 		dwPushRate:       make(map[string][]time.Time),
 		pendingResults:   make(map[string]*pendingResultRecord),
@@ -182,6 +185,14 @@ func (l *leaseState) loadLeases() {
 		ev.ID = id
 		l.events[id] = ev
 	}
+	for id, ev := range snap.VaultWriteEvents {
+		if !ev.ExpiresAt.After(now) || id == "" {
+			dirty = true
+			continue
+		}
+		ev.ID = id
+		l.vaultWriteEvents[id] = ev
+	}
 	for reqID, tk := range snap.Tickets {
 		if !tk.ExpiresAt.After(now) || reqID == "" {
 			dirty = true
@@ -213,9 +224,10 @@ func (l *leaseState) saveLeasesLocked() error {
 		return err
 	}
 	snap := leasePersistedSnapshot{
-		Leases:  l.leases,
-		Tickets: make(map[string]diskWriteTicketRecord, len(l.tickets)),
-		Events:  l.events,
+		Leases:           l.leases,
+		Tickets:          make(map[string]diskWriteTicketRecord, len(l.tickets)),
+		Events:           l.events,
+		VaultWriteEvents: l.vaultWriteEvents,
 	}
 	for k, v := range l.tickets {
 		copyTk := *v
