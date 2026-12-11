@@ -21,6 +21,14 @@ class SortLettersTest {
         assertEquals('S', letter("上海机房"))
     }
 
+    @Test fun commonPolyphonicPlaceNamesUseTheirReading() {
+        assertEquals('C', letter("重庆机房跳板机"))
+        assertEquals('C', letter("长沙门店后台"))
+        assertEquals('X', letter("厦门测试服"))
+        // 不在开头的多音字照常按字转。
+        assertEquals('Z', letter("重要备份"))
+    }
+
     @Test fun latinIsUppercased() {
         assertEquals('A', letter("anthropic 接口密钥"))
         assertEquals('O', letter("OpenAI"))
