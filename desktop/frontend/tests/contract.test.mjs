@@ -48,7 +48,7 @@ test("颜色只在 tokens.css 里出现，其他文件只用 CSS 变量", () => 
   }
 });
 
-test("圆角和字号走令牌，任何字号都不小于 14px", () => {
+test("圆角和字号走令牌，除凭据库列表的次要字（13px、12px）外任何字号都不小于 14px", () => {
   for (const f of cssFiles) {
     if (f === "tokens.css") continue;
     read(f).split("\n").forEach((line, i) => {
@@ -62,7 +62,9 @@ test("圆角和字号走令牌，任何字号都不小于 14px", () => {
     });
   }
   const tokens = read("tokens.css");
-  for (const m of tokens.matchAll(/--fs-[a-z-]+:\s*(\d+)px/g)) assert.ok(+m[1] >= 14, `字号令牌 ${m[0]} 小于 14px`);
+  for (const m of tokens.matchAll(/--fs-([a-z-]+):\s*(\d+)px/g)) assert.ok(+m[2] >= ({ meta: 13, "row-sub": 12 }[m[1]] || 14), `字号令牌 ${m[0]} 太小`);
+  // --fs-meta（列表头、分组头 13）和 --fs-row-sub（行里的灰字 12）只给凭据库列表用，别处不许用
+  for (const f of cssFiles) if (f !== "tokens.css" && f !== "library.css") assert.doesNotMatch(read(f), /--fs-(meta|row-sub)\b/, `${f} 用了列表专用的小字`);
   for (const f of jsFiles) {
     for (const m of read(f).matchAll(/font(?:-size)?:\s*(\d+)px/g)) assert.ok(+m[1] >= 14, `${f} 里有 ${m[1]}px 的字`);
   }
@@ -83,7 +85,9 @@ test("没有 console 输出、没有存储 API、没有 any", () => {
   for (const f of jsFiles) {
     const src = read(f);
     assert.doesNotMatch(src, /\bconsole\.(log|info|warn|error|debug)\b/, `${f} 有 console 输出`);
-    assert.doesNotMatch(src, /\b(localStorage|sessionStorage|indexedDB)\b/, `${f} 用了浏览器存储`);
+    // 唯一例外：splitter.js 用 localStorage 记列表宽度，只存这一个键、一个数字（负责人要求）
+    const store = f === "splitter.js" ? src.replace(/\blocalStorage\.(getItem|removeItem)\(LW_KEY\)|\blocalStorage\.setItem\(LW_KEY, String\(Math\.round\(n\)\)\)/g, "") : src;
+    assert.doesNotMatch(store, /\b(localStorage|sessionStorage|indexedDB)\b/, `${f} 用了浏览器存储`);
     assert.doesNotMatch(src, /:\s*any\b|\bas any\b/, `${f} 出现 any`);
   }
 });
