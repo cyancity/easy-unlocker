@@ -52,6 +52,8 @@ type ServerConfig struct {
 	TrustProxyCIDRs []string
 	// JoinLinksFile 是 join-link 哈希表的持久化文件（仅存 SHA-256 哈希，不存明文 join_id）；空则仅内存。
 	JoinLinksFile string
+	// LeaseFile 是可吊销租约与落盘审计的持久化文件（0600 原子写盘）；空则仅内存。
+	LeaseFile string
 }
 
 type Server struct {
@@ -71,6 +73,8 @@ type Server struct {
 	trustProxyPrefixes []netip.Prefix
 	joinLinksFile      string
 	join               *joinState
+	leaseFile          string
+	leases             *leaseState
 
 	mu        sync.Mutex
 	pending   map[string]*pendingRequest
@@ -184,6 +188,7 @@ type PendingView struct {
 	CertTTL    int                   `json:"cert_ttl,omitempty"`
 	Items      []protocol.BundleItem `json:"items,omitempty"`
 	LeaseTTL   int                   `json:"lease_ttl,omitempty"`
+	LeaseMode  string                `json:"lease_mode,omitempty"`
 	DeviceID   string                `json:"device_id,omitempty"`
 	DeviceName string                `json:"device_name,omitempty"`
 }
@@ -229,17 +234,20 @@ func NewServer(config ServerConfig) (*Server, error) {
 		trustProxyPrefixes: trustProxyPrefixes,
 		joinLinksFile:      strings.TrimSpace(config.JoinLinksFile),
 		join:               newJoinState(),
-		maxPending:       defaultMaxPending,
-		pending:          make(map[string]*pendingRequest),
-		pendingByKey:     make(map[string]*pendingRequest),
-		pairCodes:        make(map[string]pairCode),
-		offers:           make(map[string]pairOffer),
-		devices:          make(map[string]deviceRecord),
-		vaults:           make(map[string]vaultBlob),
+		leaseFile:          strings.TrimSpace(config.LeaseFile),
+		maxPending:         defaultMaxPending,
+		pending:            make(map[string]*pendingRequest),
+		pendingByKey:       make(map[string]*pendingRequest),
+		pairCodes:          make(map[string]pairCode),
+		offers:             make(map[string]pairOffer),
+		devices:            make(map[string]deviceRecord),
+		vaults:             make(map[string]vaultBlob),
 	}
+	s.leases = newLeaseState(s.leaseFile, s.sendDiskWritePush)
 	s.loadDevices()
 	s.loadVaults()
 	s.loadJoinLinks()
+	s.leases.loadLeases()
 	return s, nil
 }
 
@@ -259,6 +267,9 @@ func (s *Server) ClosePending() {
 		requests = append(requests, pending)
 	}
 	s.mu.Unlock()
+	if s.leases != nil {
+		s.leases.close()
+	}
 	for _, pending := range requests {
 		_ = s.auditRequest(pending, "broker_shutdown", protocol.StatusFailed, "broker shutdown")
 		pending.done <- protocol.Response{Status: protocol.StatusFailed, RequestID: pending.id, Message: "Broker shutting down"}
@@ -303,6 +314,18 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleDeviceJoinRequests(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/device/join-requests/"):
 		s.handleDeviceJoinDecision(w, r)
+	case r.URL.Path == "/v1/leases":
+		s.handleLeases(w, r)
+	case r.URL.Path == "/v1/leases/revoke":
+		s.handleLeasesRevoke(w, r)
+	case strings.HasPrefix(r.URL.Path, "/v1/leases/"):
+		s.handleLeaseAction(w, r)
+	case r.URL.Path == "/v1/audit/disk-write":
+		s.handleDiskWriteAudit(w, r)
+	case r.URL.Path == "/v1/device/disk-write-events":
+		s.handleDiskWriteEvents(w, r)
+	case strings.HasPrefix(r.URL.Path, "/v1/device/disk-write-events/"):
+		s.handleDiskWriteEventGet(w, r)
 	case r.URL.Path == "/v1/device/devices":
 		s.handleDeviceList(w, r)
 	case r.URL.Path == "/v1/device/revoke":
@@ -373,6 +396,11 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			_ = s.auditRequest(prev, "request_reattached", "", "client reconnected")
 			s.waitResult(w, r, prev)
+			return
+		}
+		if stashed, ok := s.leases.popPendingResult(tenant, key); ok {
+			s.mu.Unlock()
+			writeJSON(w, responseHTTPStatus(stashed.Status), stashed)
 			return
 		}
 		s.mu.Unlock()
@@ -474,9 +502,19 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_decision", Message: "invalid decision"})
 		return
 	}
-	pending, ok := s.claimDecision(id, decision.Decision, decision.Sig, r.Header.Get("Authorization"), decision.Payload)
-	if !ok {
-		writeJSON(w, http.StatusForbidden, protocol.Response{Status: "invalid_decision", Message: "invalid or already used decision"})
+	if decision.LeaseGrants != nil {
+		if decision.Decision != "approve" {
+			writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_decision", Message: "lease_grants only allowed on approve"})
+			return
+		}
+		if err := protocol.ValidateLeaseGrants(decision.LeaseGrants); err != nil {
+			writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_decision", Message: err.Error()})
+			return
+		}
+	}
+	pending, issuedLeases, statusCode, reason := s.claimDecisionWithLeases(id, decision.Decision, decision.Sig, r.Header.Get("Authorization"), decision.Payload, decision.LeaseGrants)
+	if statusCode != http.StatusOK {
+		writeJSON(w, statusCode, protocol.Response{Status: "invalid_decision", Message: reason})
 		return
 	}
 	if decision.Decision == "deny" {
@@ -490,6 +528,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 				Mode:      pending.request.Mode,
 				Payload:   decision.Payload,
 				RequestID: id,
+				Leases:    issuedLeases,
 			}, "decision", "approve")
 		}
 	} else {
@@ -590,11 +629,16 @@ func (s *Server) expireRequest(pending *pendingRequest) {
 }
 
 func (s *Server) claimDecision(id, decision, signature, authorization, payload string) (*pendingRequest, bool) {
+	pending, _, code, _ := s.claimDecisionWithLeases(id, decision, signature, authorization, payload, nil)
+	return pending, code == http.StatusOK
+}
+
+func (s *Server) claimDecisionWithLeases(id, decision, signature, authorization, payload string, leaseGrants []protocol.LeaseGrant) (*pendingRequest, []protocol.LeaseIssued, int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pending, ok := s.pending[id]
 	if !ok || pending.state != pendingStateWaiting || time.Now().UTC().After(pending.expires) {
-		return nil, false
+		return nil, nil, http.StatusForbidden, "invalid or already used decision"
 	}
 	expected := pending.approve
 	if decision == "deny" {
@@ -608,14 +652,43 @@ func (s *Server) claimDecision(id, decision, signature, authorization, payload s
 	// 别的租户手机拿不到 sig，天然进不来。
 	deviceOK := s.approverAuthorizedTenantLocked(authorization, pending.tenant)
 	if !sigOK && !deviceOK {
-		return nil, false
+		return nil, nil, http.StatusForbidden, "invalid or already used decision"
+	}
+	if leaseGrants != nil {
+		if code, reason := checkDecisionLeaseGrantsEligibility(decision, deviceOK, pending.request, pending.deviceID, payload); code != http.StatusOK {
+			return nil, nil, code, reason
+		}
 	}
 	if decision == "approve" && strings.TrimSpace(pending.request.SealPublicKey) != "" && strings.TrimSpace(payload) == "" && !sigOK {
 		// device approve of a phone-sealed request must include the box payload
-		return nil, false
+		return nil, nil, http.StatusForbidden, "invalid or already used decision"
+	}
+	var issuedLeases []protocol.LeaseIssued
+	if decision == "approve" && strings.TrimSpace(pending.request.SealPublicKey) != "" && strings.HasPrefix(payload, "v2.") {
+		if leaseGrants != nil {
+			s.leases.mu.Lock()
+			var code int
+			var reason string
+			issuedLeases, code, reason = s.leases.issueGrantsLocked(pending.tenant, pending.deviceID, pending.deviceName, leaseGrants)
+			s.leases.mu.Unlock()
+			if code != http.StatusOK {
+				return nil, nil, code, reason
+			}
+		} else if shouldIssueDiskWriteTicket(pending.request.Mode, pending.request.Delivery, pending.request.Item) {
+			devName := pending.deviceName
+			if devName == "" {
+				devName = pending.request.Requester
+			}
+			s.leases.mu.Lock()
+			err := s.leases.createDiskWriteTicketLocked(pending.id, pending.tenant, pending.deviceID, devName, pending.request.Item, pending.request.Target)
+			s.leases.mu.Unlock()
+			if err != nil {
+				return nil, nil, http.StatusServiceUnavailable, "cannot persist disk-write ticket"
+			}
+		}
 	}
 	pending.state = pendingStateDeciding
-	return pending, true
+	return pending, issuedLeases, http.StatusOK, ""
 }
 
 func (s *Server) pendingView(pending *pendingRequest, state string) PendingView {
@@ -638,6 +711,7 @@ func (s *Server) pendingView(pending *pendingRequest, state string) PendingView 
 		CertTTL:       pending.request.CertTTL,
 		Items:         pending.request.Items,
 		LeaseTTL:      pending.request.LeaseTTL,
+		LeaseMode:     pending.request.LeaseMode,
 		DeviceID:      pending.deviceID,
 		DeviceName:    pending.deviceName,
 	}
@@ -1041,18 +1115,25 @@ func (s *Server) handleDeviceRevoke(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "id required"})
 		return
 	}
+	targetID := strings.TrimSpace(body.ID)
 	removed := 0
 	// 只能撤自己租户的设备；别的租户的 id 存在也当不存在（removed=0）。
 	for token, rec := range s.devices {
-		if rec.ID == body.ID && rec.tenant() == caller.tenant() {
+		if rec.ID == targetID && rec.tenant() == caller.tenant() {
 			delete(s.devices, token)
 			removed = 1
 			break
 		}
 	}
 	err := s.saveDevicesLocked()
+	var leaseErr error
+	if removed == 1 && err == nil {
+		s.leases.mu.Lock()
+		_, leaseErr = s.leases.revokeDeviceLeasesLocked(caller.tenant(), targetID)
+		s.leases.mu.Unlock()
+	}
 	s.mu.Unlock()
-	if err != nil {
+	if err != nil || leaseErr != nil {
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot persist devices"})
 		return
 	}
@@ -1284,7 +1365,15 @@ func (s *Server) deviceAuthorized(authorization string) (deviceRecord, bool) {
 func (s *Server) finish(pending *pendingRequest, response protocol.Response, event, reason string) {
 	s.mu.Lock()
 	current, ok := s.pending[pending.id]
+	wasDetached := false
+	reqKey := ""
+	tenant := ""
+	var expires time.Time
 	if ok && current == pending {
+		wasDetached = pending.detached
+		reqKey = pending.key
+		tenant = pending.tenant
+		expires = pending.expires
 		s.dropPendingLocked(pending)
 	}
 	s.mu.Unlock()
@@ -1293,13 +1382,37 @@ func (s *Server) finish(pending *pendingRequest, response protocol.Response, eve
 	}
 	if response.Status == protocol.StatusApproved {
 		if err := s.auditRequest(pending, event, response.Status, reason); err != nil {
+			if len(response.Leases) > 0 {
+				ids := make([]string, 0, len(response.Leases))
+				for _, l := range response.Leases {
+					ids = append(ids, l.ID)
+				}
+				s.leases.revokeLeaseIDs(ids)
+			}
 			response.Payload = ""
+			response.Leases = nil
 			response = protocol.Response{Status: protocol.StatusFailed, RequestID: pending.id, Message: "audit log unavailable"}
 		}
 	} else {
 		_ = s.auditRequest(pending, event, response.Status, reason)
 	}
-	pending.done <- response
+	if !wasDetached {
+		if len(response.Leases) > 0 {
+			response.Leases = s.leases.filterLiveIssuedLeases(response.Leases)
+		}
+		pending.done <- response
+		return
+	}
+	if reqKey != "" {
+		ttl := detachGrace
+		if rem := time.Until(expires); rem > 0 && rem < ttl {
+			ttl = rem
+		}
+		s.leases.stashPendingResult(tenant, reqKey, response, ttl)
+		return
+	}
+	response.Payload = ""
+	response.Leases = nil
 }
 
 func (s *Server) sendResult(pending *pendingRequest, response protocol.Response, event, reason string) {

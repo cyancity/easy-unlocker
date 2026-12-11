@@ -61,6 +61,26 @@ func fcmPayloadForNotification(deviceToken string, notification Notification, ga
 	if kind == "" {
 		kind = "request"
 	}
+	gw := strings.TrimRight(strings.TrimSpace(gateway), "/")
+	if kind == "disk_write" {
+		// 方案 N2：data-only 高优推送，零敏感路径/条目名经过 Google FCM，由手机后台凭 event_id 拉取详情。
+		data := map[string]string{
+			"kind":     kind,
+			"event_id": notification.EventID,
+		}
+		if gw != "" {
+			data["gateway"] = gw
+		}
+		return map[string]any{
+			"message": map[string]any{
+				"token": deviceToken,
+				"data":  data,
+				"android": map[string]any{
+					"priority": "HIGH",
+				},
+			},
+		}
+	}
 	data := map[string]string{"kind": kind}
 	bodyText := "有一条待批准的请求"
 	if kind == "join" {
@@ -69,8 +89,8 @@ func fcmPayloadForNotification(deviceToken string, notification Notification, ga
 	} else {
 		data["request_id"] = notification.RequestID
 	}
-	if strings.TrimSpace(gateway) != "" {
-		data["gateway"] = strings.TrimRight(strings.TrimSpace(gateway), "/")
+	if gw != "" {
+		data["gateway"] = gw
 	}
 	return map[string]any{
 		"message": map[string]any{

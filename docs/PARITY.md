@@ -11,8 +11,8 @@
 | env 请求 → 批准 → 密封交付（boxpayload） | ✅ | ✅ | |
 | list 模式（#items 手选） | ✅ | ✅ | |
 | 批量请求与租约字段（`#bundle`、`items`、`lease_ttl`） | ✅ | ✅ | 禁用通知栏 `sig` 直批；两端校验与 `PendingView` 一致 |
-| 第三期：2-of-2 可吊销 30 天租约（`lease_mode=revocable`、`lease_grants`、`/v1/leases/*`、设备撤销级联、60/分限流） | 🚧 | ✅ | `MaxLeaseTTLSeconds=28800` 保留给老内存租约，`MaxRevocableLeaseTTLSeconds=2592000` 仅用于可吊销租约；`GET /v1/leases` 永不返回 `broker_share`；Go broker 待 PR 3A-2 对齐 |
-| 第三期：落盘禁租约硬校验与落盘审计推送（`dw_ticket`、`/v1/audit/disk-write`、`/v1/device/disk-write-events*`、30s 未回报兜底、data-only FCM `kind=disk_write`） | 🚧 | ✅ | D1=方案 I（落盘禁租约+每次指纹+审计推送），D2=方案 N2（data-only 高优 FCM，零敏感路径过 Google）；Go broker 待 PR 3A-2 对齐 |
+| 第三期：2-of-2 可吊销 30 天租约（`lease_mode=revocable`、`lease_grants`、`/v1/leases/*`、设备撤销级联、60/分限流） | ✅ | ✅ | `MaxLeaseTTLSeconds=28800` 保留给老内存租约，`MaxRevocableLeaseTTLSeconds=2592000` 仅用于可吊销租约；`GET /v1/leases` 永不返回 `broker_share`；Go broker 与 CF worker 已对齐 |
+| 第三期：落盘禁租约硬校验与落盘审计推送（`dw_ticket`、`/v1/audit/disk-write`、`/v1/device/disk-write-events*`、30s 未回报兜底、data-only FCM `kind=disk_write`） | ✅ | ✅ | D1=方案 I（落盘禁租约+每次指纹+审计推送），D2=方案 N2（data-only 高优 FCM，零敏感路径过 Google）；Go broker 与 CF worker 已对齐 |
 | 推送式接入（`join-link`、`pair/join`、`join-requests`、429 限流、FCM `kind=join`） | ✅ | ✅ | `join_id` 仅存 SHA-256 哈希；批准绑定 `pub`；grant 读一次即焚 |
 | sign 模式（`public_key`/`ssh_user`/`cert_ttl`） | ✅ | ✅ | 手机端签 OpenSSH 证书 |
 | 请求方指定放哪栏（`field`：`password`/`note`） | ✅ | ✅ | 请求方只给建议，批准页仍可切栏；空 = 批准端自己定（有密码放密码，没密码放备注） |
