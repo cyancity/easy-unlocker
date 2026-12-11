@@ -1,15 +1,26 @@
 /* 凭据库：工具条、列表、详情同在一张内容卡里。工具条左区和列表栏同宽，中间一根 1px 细线分开列表和详情。 */
-.lib-top { display: grid; grid-template-columns: var(--list-w) minmax(0, 1fr); padding: 0; gap: 0; }
+/* 列表栏宽：默认按宽度分档（--list-w），拖过分割线后用 --list-user；CSS 再按上下限夹一次，缩窗时详情栏至少留 --detail-min */
+#page-library { --list-col: clamp(var(--list-min), var(--list-user, var(--list-w)), min(var(--list-max), 100% - var(--detail-min))); }
+.lib-top { display: grid; grid-template-columns: var(--list-col) minmax(0, 1fr); padding: 0; gap: 0; }
 .lt-left { display: flex; align-items: center; gap: 8px; padding: 0 12px; min-width: 0; }
 .lt-left .search { flex: 1; min-width: 0; }
 .lib-top:has(.search) .titles { display: none; }
 .lib-top:not(:has(.search)) .lt-left { padding-left: 20px; }
 .lib-top .tb-actions { justify-content: flex-end; padding: 0 12px; }
-.content { flex: 1; min-height: 0; display: grid; grid-template-columns: var(--list-w) minmax(0, 1fr); }
+.content { flex: 1; min-height: 0; display: grid; grid-template-columns: var(--list-col) minmax(0, 1fr); }
+.content > .lib-list { grid-area: 1 / 1; }
+.content > .lib-detail { grid-area: 1 / 2; }
+/* 分割线：叠在详情栏左边那根细线上，热区 9px 大多落在详情栏的内边距里，不挡列表的滚动条；悬停、聚焦、拖动时细线变成 3px 主色 */
+.lib-split { grid-area: 1 / 2; justify-self: start; position: relative; z-index: 2; width: 9px; margin-left: -1px; cursor: col-resize; touch-action: none; outline: none; }
+.lib-split::after { content: ""; position: absolute; top: 0; bottom: 0; left: 1px; width: 1px; background: transparent; transition: background var(--t-std) var(--ease); }
+.lib-split:hover::after, .lib-split:focus-visible::after, .col-resizing .lib-split::after { left: 0; width: 3px; background: var(--accent); }
+body.col-resizing { cursor: col-resize; user-select: none; }
+#page-library.is-empty .lib-split { display: none; }
+@media (max-width: 760px) { .lib-split { display: none; } }
 .content > .pane { background: transparent; border: 0; border-radius: 0; }
 .content > .lib-detail { border-left: 1px solid var(--hair); overflow-x: hidden; container: detail / inline-size; }
 .list-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 4px; }
-.list-head .t { font-weight: var(--fw-mid); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list-head .t { font-size: var(--fs-meta); font-weight: var(--fw-mid); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-head .t .muted { font-weight: var(--fw-body); }
 .lib-detail > * { max-width: 860px; }
 .rows { padding: 0 6px 8px; }
@@ -20,11 +31,12 @@
 .row .mono-tile { width: 32px; height: 32px; border-radius: var(--r-tile); font-size: var(--fs-body); }
 .row[aria-selected="true"] { background: var(--fg-soft-h); }
 .row .txt { flex: 1; min-width: 0; }
-.row .t1 { font-size: var(--fs-name); font-weight: var(--fw-mid); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row .t2 { color: var(--muted); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .t1 { font-size: var(--fs-body); font-weight: var(--fw-mid); line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 名字下面依次是备注小标题（.t3）和分类信息（.t2），都比名字小一号、用次要色，单行省略；没有备注就少一行 */
+.row :is(.t2, .t3) { font-size: var(--fs-meta); color: var(--muted); line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row .t2.mono { font-family: var(--mono); }
 .row .side { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
-.group-head { display: flex; align-items: center; gap: 8px; padding: 12px 10px 4px; color: var(--muted); }
+.group-head { display: flex; align-items: center; gap: 8px; padding: 12px 10px 4px; color: var(--muted); font-size: var(--fs-meta); }
 @media (hover: hover) and (pointer: fine) { .row:hover { background: var(--fg-soft); } .row[aria-selected="true"]:hover { background: var(--fg-soft-h); } }
 
 .pane.detail { padding-bottom: 24px; }
@@ -128,6 +140,7 @@
 @media (min-width: 761px) {
   body:not(.bare) #page-library.is-empty.active { max-width: var(--empty-card); height: auto; max-height: 100%; }
   #page-library.is-empty :is(.lib-top, .content) { grid-template-columns: minmax(0, 1fr); }
+  #page-library.is-empty .content > .pane { grid-area: auto; }
   #page-library.is-empty .lib-top .tb-actions,
   #page-library.is-empty:not(.adding) #lib-detail,
   #page-library.is-empty.adding #lib-list { display: none; }

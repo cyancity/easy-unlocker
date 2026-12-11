@@ -91,7 +91,7 @@ test("设计师复核：列表行 56、列表头 500、滚动条不超过 6px、
     const list = document.querySelector("#lib-list");
     const de = document.documentElement;
     return {
-      row: Math.round(document.querySelector("#lib-list .row").getBoundingClientRect().height),
+      row: Math.round(document.querySelector("#lib-list .row:not(:has(.t3))").getBoundingClientRect().height), // 带备注的行多一行，见 listresize
       head: getComputedStyle(document.querySelector(".list-head .t")).fontWeight,
       gutter: list.offsetWidth - list.clientWidth - 1, // 减去左边 1px 分隔线
       root: de.scrollHeight - de.clientHeight,
