@@ -21,6 +21,8 @@ const A = window.go && window.go.main && window.go.main.App;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// 品牌标：28px 显示的扁平版应用图标，按屏幕倍率取 1x/2x/3x。
+const BRAND_MARK = `<img class="brand-mark" src="brand-28.png" srcset="brand-28.png 1x, brand-56.png 2x, brand-84.png 3x" width="28" height="28" alt="">`;
 const ic = (name, cls) => `<svg class="ic${cls ? " " + cls : ""}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
 const mq = (q) => !!(window.matchMedia && window.matchMedia(q).matches);
