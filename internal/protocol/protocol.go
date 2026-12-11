@@ -1,9 +1,11 @@
 package protocol
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // maxCertTTLSeconds 是 sign 请求能要的最长证书有效期（24 小时）。请求想挂多久等
@@ -11,6 +13,8 @@ import (
 const maxCertTTLSeconds = 86400
 
 const (
+	DecisionKindPutReceipt = "put_receipt"
+
 	ModeSign  = "sign"
 	ModeWrite = "write"
 	ModePut   = "put"
@@ -170,10 +174,10 @@ func (r Request) Validate(maxTTL int) error {
 		return errors.New("put_payload is only allowed for put mode")
 	}
 	if r.Mode == ModePut {
-		if IsReservedItemName(r.Item) {
-			return errors.New("put item cannot be a reserved name")
+		if err := validatePutName(r.Item, "item"); err != nil {
+			return err
 		}
-		if len(r.RequestKey) < 16 || strings.TrimSpace(r.RequestKey) != r.RequestKey {
+		if len(r.RequestKey) < 16 || TrimSpaceOrFormat(r.RequestKey) != r.RequestKey || strings.IndexFunc(r.RequestKey, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
 			return errors.New("put mode requires a random request_key of at least 16 bytes")
 		}
 		if strings.TrimSpace(r.PutPayload) == "" {
@@ -222,8 +226,29 @@ type Response struct {
 }
 
 type Decision struct {
-	Decision    string       `json:"decision"`
-	Sig         string       `json:"sig,omitempty"`
-	Payload     string       `json:"payload,omitempty"`
-	LeaseGrants []LeaseGrant `json:"lease_grants,omitempty"`
+	Decision string `json:"decision"`
+	// DecisionKind is an explicit capability proof for classes of approval that
+	// legacy clients must never perform accidentally. mode=put approvals require
+	// decision_kind="put_receipt"; other decisions must omit it.
+	DecisionKind string       `json:"decision_kind,omitempty"`
+	Sig          string       `json:"sig,omitempty"`
+	Payload      string       `json:"payload,omitempty"`
+	LeaseGrants  []LeaseGrant `json:"lease_grants,omitempty"`
+}
+
+var allowedDecisionKeys = map[string]bool{
+	"decision": true, "decision_kind": true, "sig": true, "payload": true, "lease_grants": true,
+}
+
+// DecodeDecisionJSON strictly decodes POST /v1/decision/{id}; top-level keys are
+// case-sensitive because legacy approvals are security-sensitive capability proof.
+func DecodeDecisionJSON(raw []byte) (Decision, error) {
+	if _, err := ParseStrictJSONObject(raw, allowedDecisionKeys); err != nil {
+		return Decision{}, err
+	}
+	var decision Decision
+	if err := json.Unmarshal(raw, &decision); err != nil {
+		return Decision{}, err
+	}
+	return decision, nil
 }

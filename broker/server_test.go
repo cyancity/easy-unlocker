@@ -535,6 +535,68 @@ func TestRequestKeyTenantIsolation(t *testing.T) {
 	}
 }
 
+func TestSameTenantRequestKeyIsIsolatedByDeviceAndRejectsMixedReuse(t *testing.T) {
+	_, httpServer := newTestServer(t, NewMapStore(nil), &testNotifier{ch: make(chan Notification, 8)}, &testAudit{}, 30*time.Second)
+	approver := pairApproverVault(t, httpServer.URL, "tenant-same")
+	requesterA, deviceA := claimTenantRequester(t, httpServer.URL, approver, "requester-a")
+	requesterB, deviceB := claimTenantRequester(t, httpServer.URL, approver, "requester-b")
+	if deviceA == "" || deviceB == "" || deviceA == deviceB {
+		t.Fatalf("unexpected requester device ids: %q %q", deviceA, deviceB)
+	}
+	base := protocol.Request{
+		Item: "shared-item", Mode: protocol.ModeWrite, Purpose: "device isolation", TTL: 20,
+		Delivery: protocol.DeliveryEphemeral, SealPublicKey: "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4",
+		RequestKey: "shared-key-cross-device",
+	}
+	first := make(chan protocol.Response, 1)
+	go func() {
+		r, err := postRequestCtx(context.Background(), t, httpServer.URL, requesterA, base)
+		if err == nil {
+			first <- r
+		}
+	}()
+	second := make(chan protocol.Response, 1)
+	go func() {
+		r, err := postRequestCtx(context.Background(), t, httpServer.URL, requesterB, base)
+		if err == nil {
+			second <- r
+		}
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	ids := map[string]bool{}
+	for len(ids) < 2 {
+		_, listBody := doJSON(t, http.MethodGet, httpServer.URL+"/v1/device/pending", approver, nil)
+		var list []PendingView
+		_ = json.Unmarshal(listBody, &list)
+		for _, view := range list {
+			ids[view.RequestID] = true
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cross-device same request_key did not create two isolated pendings: %+v", list)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// 同设备 active pending 仍续等；但同 key 换 item/mode 不能静默串请求，必须 409。
+	mixed := base
+	mixed.Item = "different-item"
+	mixedResp, mixedBody := postRequest(t, httpServer.URL, requesterA, mixed)
+	if mixedResp.StatusCode != http.StatusConflict || mixedBody.Status != "conflict" {
+		t.Fatalf("mixed request_key reuse status=%d body=%+v, want 409 conflict", mixedResp.StatusCode, mixedBody)
+	}
+
+	for id := range ids {
+		doJSON(t, http.MethodPost, httpServer.URL+"/v1/decision/"+id, approver, map[string]string{"decision": "deny"})
+	}
+	if got := <-first; got.Status != protocol.StatusDenied {
+		t.Fatalf("device A status=%s, want denied", got.Status)
+	}
+	if got := <-second; got.Status != protocol.StatusDenied {
+		t.Fatalf("device B status=%s, want denied", got.Status)
+	}
+
+}
+
 func TestNotificationFailureFailsClosed(t *testing.T) {
 	notifier := &testNotifier{err: errors.New("push unavailable")}
 	_, httpServer := newTestServer(t, NewMapStore(nil), notifier, &testAudit{}, 30*time.Second)
