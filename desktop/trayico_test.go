@@ -29,3 +29,17 @@ func TestIcoEntryPicksNearestLarger(t *testing.T) {
 		t.Fatal("非 ICO 数据应当报错")
 	}
 }
+
+func TestIcoEntryRejectsHugeOffsetAndLength(t *testing.T) {
+	// 偏移和长度都是 0x7fffffff：32 位 int 相加会溢出成负数，不能因此通过越界检查。
+	ico := make([]byte, 6+16+8)
+	ico[2], ico[4] = 1, 1
+	e := ico[6:]
+	e[0], e[1] = 16, 16
+	for _, at := range []int{8, 12} {
+		e[at], e[at+1], e[at+2], e[at+3] = 0xff, 0xff, 0xff, 0x7f
+	}
+	if _, _, err := icoEntry(ico, 16); err == nil {
+		t.Fatal("越界的偏移和长度应当报错")
+	}
+}

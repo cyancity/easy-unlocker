@@ -47,9 +47,11 @@ func icoEntry(ico []byte, want int) ([]byte, int, error) {
 		}
 	}
 	e := ico[6+16*best:]
-	length := int(binary.LittleEndian.Uint32(e[8:]))
-	off := int(binary.LittleEndian.Uint32(e[12:]))
-	if off < 0 || length <= 0 || off+length > len(ico) {
+	// 用 uint64 比较，32 位平台上 off+length 也不会溢出绕过检查。
+	length := uint64(binary.LittleEndian.Uint32(e[8:]))
+	off := uint64(binary.LittleEndian.Uint32(e[12:]))
+	total := uint64(len(ico))
+	if length == 0 || off > total || length > total-off {
 		return nil, 0, errors.New("ICO 图像数据越界")
 	}
 	return ico[off : off+length], bestSize, nil
