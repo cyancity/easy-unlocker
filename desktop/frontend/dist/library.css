@@ -82,6 +82,17 @@
 .usage-path .ut { flex: none; }
 .usage .chip { flex: none; display: block; max-width: 160px; height: 24px; line-height: 24px; overflow: hidden; text-overflow: ellipsis; }
 
+/* 添加面板：在详情栏原位 */
+.add-fields { display: flex; flex-direction: column; gap: 12px; padding-top: 4px; max-width: 520px; }
+.af .f-label { display: block; margin-bottom: 6px; }
+.af .opt-tag { margin-left: 6px; color: var(--muted); }
+.add-panel .input { height: var(--h-ctrl); font-size: var(--fs-body); padding: 0 10px; }
+.add-panel .input.area { height: auto; min-height: 96px; padding: 8px 10px; resize: vertical; line-height: var(--lh-body); }
+.add-panel select.input { appearance: auto; cursor: pointer; }
+.add-panel .pw .input { padding-right: 44px; }
+.add-panel .pw .icon-btn { top: 2px; right: 2px; }
+.add-foot { display: flex; align-items: center; gap: 8px; padding: 20px 24px 0; }
+
 .mono-block { font-family: var(--mono); font-size: var(--fs-body); background: var(--raised); border-radius: var(--r-ctrl); padding: 10px 12px; display: flex; align-items: center; gap: 10px; margin-top: 8px; }
 .mono-block code { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: inherit; }
 .how { display: flex; gap: 10px; align-items: flex-start; padding: 10px 0; }
@@ -93,6 +104,7 @@
   .d-head { padding: 16px 16px 12px; }
   .d-notice { margin: 0 16px 10px; }
   .section { padding: 0 16px; }
+  .add-foot { padding: 20px 16px 0; }
   .f-row { grid-template-columns: 72px minmax(0, 1fr) auto; gap: 8px; }
   .f-acts .hold, .f-acts .btn-soft { width: var(--h-ctrl-sm); padding: 0; }
   .f-acts .hold > span, .f-acts .btn-soft .swap span > span { display: none; }

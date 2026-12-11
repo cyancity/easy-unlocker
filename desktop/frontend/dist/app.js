@@ -89,7 +89,7 @@ async function doSync() {
 // 锁库时先把明文和条目从界面拿掉，没到点的剪贴板也马上清。
 function wipeVaultUi() {
   releaseHolds();
-  lib.detail = null; lib.sel = ""; lib.editNote = false; lib.fresh = null;
+  lib.detail = null; lib.sel = ""; lib.editNote = false; lib.fresh = null; lib.adding = null; lib.added.clear();
   ["lib-detail", "lib-list", "device-list"].forEach((id) => { const el = $(id); if (el) el.innerHTML = ""; });
   wipeLeasePanels();
   return B.flushClipClear();

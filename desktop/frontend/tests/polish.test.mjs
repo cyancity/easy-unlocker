@@ -1,4 +1,4 @@
-// 2026-12-11 打磨回归：自绘标题栏、默认窗口和最小窗口不横向滚动、侧栏分类是凭据库子项、导入账本收进抽屉。
+// 2026-12-11 打磨回归：自绘标题栏、默认窗口和最小窗口不横向滚动、侧栏分类是凭据库子项、添加面板、导入账本收进抽屉。
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { launch, openApp, nav } from "./lib.mjs";
@@ -72,6 +72,34 @@ test("侧栏：6 类是凭据库的子项，不写分组标题；选了分类时
   assert.match(await page.locator('.nav-item[data-nav="library"]').getAttribute("class"), /parent-on/);
   assert.equal(await page.locator('.nav-item[data-nav="cat:api"]').getAttribute("aria-current"), "page");
   assert.match(await page.locator(".list-head").innerText(), /API 密钥 6 条 · 给程序和脚本用/);
+  await context.close();
+});
+
+test("添加面板：在详情栏原位打开，保存后新行挂刚加，值不留在界面上；重名就地报错", async () => {
+  const { page, errors, context } = await openApp(browser, {});
+  await nav(page, "library");
+  await page.click('.lib-top [data-act="add"]');
+  await page.waitForSelector("#lib-detail .add-panel");
+  await page.selectOption("#add-cat", "api");
+  await page.fill("#add-name", "OPENAI_API_KEY");
+  await page.fill("#add-secret", "demo-typed-value");
+  await page.click("#add-save");
+  assert.match(await page.locator("#add-err").innerText(), /已经有「OPENAI_API_KEY」/);
+  await page.fill("#add-name", "NEW_DEMO_KEY");
+  await page.fill("#add-purpose", "演示用");
+  await page.click("#add-save");
+  await page.waitForSelector('[data-sel="NEW_DEMO_KEY"] .chip.ok');
+  assert.match(await page.locator('[data-sel="NEW_DEMO_KEY"]').innerText(), /刚加/);
+  assert.equal(await page.locator(".add-panel").count(), 0);
+  assert.ok(!(await page.evaluate(() => document.body.innerHTML.includes("demo-typed-value"))), "保存后值还留在页面上");
+  const add = await page.evaluate(() => window.__mockLog.filter((x) => x[0] === "add-item").pop());
+  assert.deepEqual(add, ["add-item", "NEW_DEMO_KEY", "api"]);
+  await page.click('.lib-top [data-act="add"]');
+  await page.fill("#add-secret", "demo-typed-value");
+  await page.evaluate(() => doLock());
+  await page.waitForSelector("#page-lock.active");
+  assert.ok(!(await page.evaluate(() => document.body.innerHTML.includes("demo-typed-value"))), "锁库后值还留在页面上");
+  assert.deepEqual(errors, []);
   await context.close();
 });
 
