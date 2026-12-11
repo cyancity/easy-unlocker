@@ -115,6 +115,26 @@
   .f-acts .hold > span, .f-acts .btn-soft .swap span > span { display: none; }
 }
 
+/* 矮窗口先收竖向留白，再让详情栏滚动 */
+@media (min-width: 761px) and (max-height: 860px) {
+  .d-head { padding-top: 16px; padding-bottom: 10px; }
+  .section h3 { margin-top: 14px; margin-bottom: 4px; }
+  .usage { padding-block: 6px; }
+  .how { padding-block: 8px; }
+}
+
+/* 空库（library.js 挂 is-empty）：整页一张自然高度的小卡，不留空详情栏；工具条的导入、添加和空态按钮重复，收掉。
+   从空库手动添加（再挂 adding）时，卡里只放添加表单 */
+@media (min-width: 761px) {
+  body:not(.bare) #page-library.is-empty.active { max-width: var(--empty-card); height: auto; max-height: 100%; }
+  #page-library.is-empty :is(.lib-top, .content) { grid-template-columns: minmax(0, 1fr); }
+  #page-library.is-empty .lib-top .tb-actions,
+  #page-library.is-empty:not(.adding) #lib-detail,
+  #page-library.is-empty.adding #lib-list { display: none; }
+  #page-library.is-empty .content > .lib-detail { border-left: 0; }
+  #page-library.is-empty #lib-list > .empty { padding: 40px 24px 44px; }
+}
+
 /* 窄窗口首页的分类块 */
 .m-home { display: none; }
 .m-sect { margin: 4px 4px 10px; color: var(--muted); }

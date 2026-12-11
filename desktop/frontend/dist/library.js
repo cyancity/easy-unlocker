@@ -197,10 +197,18 @@ function renderLibPanes() {
   renderNav();
 }
 
+// 空库时整页收成一张小卡、只留空态（样式见 library.css）；从空库手动添加时再挂 adding，卡里只放表单。
+function libShape(mode) {
+  const root = $("page-library");
+  root.classList.toggle("is-empty", (mode || libMode()) === "empty");
+  root.classList.toggle("adding", !!lib.adding);
+}
+
 function renderLibDetail(mode) {
   const el = $("lib-detail");
   if (!el) return;
   mode = mode || libMode();
+  libShape(mode);
   el.classList.toggle("detail-sheet", isNarrow() && lib.mDetail);
   document.body.style.overflow = isNarrow() && lib.mDetail ? "hidden" : "";
   if (mode === "loading") {
