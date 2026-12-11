@@ -246,6 +246,7 @@ private val Type = Typography(
 fun UnlockerTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     reduceMotion: Boolean = false,
+    reduceTransparency: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val tokens = buildTokens(darkTheme)
@@ -287,6 +288,9 @@ fun UnlockerTheme(
     CompositionLocalProvider(
         LocalTokens provides tokens,
         LocalReduceMotion provides reduceMotion,
+        LocalEuColors provides if (darkTheme) EuDark else EuLight,
+        LocalEuType provides EuTypeDefault,
+        LocalReduceTransparency provides reduceTransparency,
     ) {
         MaterialTheme(colorScheme = scheme, typography = Type, content = content)
     }
