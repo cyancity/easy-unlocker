@@ -10,7 +10,7 @@
 /* 来源、用途、交付方式：和详情一样的字段行，左边 88 宽灰字段名，右边值 */
 .req-meta { display: grid; grid-template-columns: 88px minmax(0, 1fr); column-gap: 12px; margin-top: 10px; border-top: 1px solid var(--hair); }
 .req-meta > div { display: contents; }
-.req-meta dt, .req-meta dd { padding: 8px 0; border-bottom: 1px solid var(--hair); min-width: 0; }
+.req-meta dt, .req-meta dd { min-height: var(--h-field); display: flex; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--hair); min-width: 0; }
 .req-meta dt { color: var(--muted); }
 .req-meta dd { overflow-wrap: anywhere; }
 .req-meta dd.mono { font-family: var(--mono); }

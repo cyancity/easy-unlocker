@@ -84,7 +84,7 @@ for (const [w, h] of [[960, 640], [1104, 720], [1280, 820], [1440, 900]]) {
   });
 }
 
-test("设计师复核：列表行 56、列表头 500、滚动条不超过 6px、抽屉不盖住窗口按钮、页面没有 1px 溢出", async () => {
+test("设计师复核：列表行 56、列表头 500、滚动条不超过 6px、抽屉不盖住窗口按钮、页面没有 1px 溢出、待批准字段行 44", async () => {
   const { page, errors, context } = await openApp(browser, { width: 1104, height: 720 });
   await nav(page, "library");
   const m = await page.evaluate(() => {
@@ -102,13 +102,18 @@ test("设计师复核：列表行 56、列表头 500、滚动条不超过 6px、
   assert.ok(m.gutter <= 6, `滚动条占 ${m.gutter}px`);
   assert.equal(m.root, 0, "页面比窗口高");
   await nav(page, "import");
-  await page.click("[data-act=payload-example]");
+  await page.click("[data-act=ledger]");
   await page.waitForSelector(".scrim.open");
   const hit = await page.evaluate(() => {
     const r = document.querySelector('.cap[data-win="close"]').getBoundingClientRect();
     return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest(".cap")?.dataset.win || "";
   });
   assert.equal(hit, "close", "抽屉打开时点不到关闭键");
+  await page.keyboard.press("Escape");
+  await nav(page, "approve");
+  await page.waitForSelector(".req-meta dt");
+  const rows = await page.evaluate(() => [...document.querySelectorAll(".req-meta dt")].map((e) => Math.round(e.getBoundingClientRect().height)));
+  assert.ok(rows.length && rows.every((h) => h >= 44), `待批准字段行高 ${rows}`);
   assert.deepEqual(errors, []);
   await context.close();
 });
