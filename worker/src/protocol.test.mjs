@@ -7,6 +7,7 @@ import {
   MAX_BUNDLE_ITEMS,
   MAX_PUT_PAYLOAD_ENVELOPE_BYTES,
   RESERVED_BUNDLE_ITEM,
+  pendingIdempotencyMatch,
   validateRequest,
 } from "./protocol.ts";
 
@@ -118,4 +119,25 @@ test("put pending view carries opaque payload and binding key, and direct sig is
   assert.equal(view.lease_ttl, undefined);
   assert.equal(allowsDirectSigApproval("android-google-services", "approve", "put"), false);
   assert.equal(allowsDirectSigApproval("android-google-services", "deny", "put"), true);
+});
+
+
+test("request_key idempotency is scoped to tenant and device and rejects mixed reuse", () => {
+  const record = {
+    requestKey: "shared-key-0123456789",
+    tenant: "tenant-a",
+    deviceId: "device-a",
+    mode: "put",
+    item: "prod-token",
+    state: "waiting",
+    expiresAt: 2_000,
+  };
+  const input = { key: record.requestKey, tenant: "tenant-a", deviceId: "device-a", mode: "put", item: "prod-token" };
+  assert.equal(pendingIdempotencyMatch(record, input, 1_000), "match");
+  assert.equal(pendingIdempotencyMatch(record, { ...input, deviceId: "device-b" }, 1_000), "none");
+  assert.equal(pendingIdempotencyMatch(record, { ...input, tenant: "tenant-b" }, 1_000), "none");
+  assert.equal(pendingIdempotencyMatch(record, { ...input, item: "other-item" }, 1_000), "conflict");
+  assert.equal(pendingIdempotencyMatch(record, { ...input, mode: "write" }, 1_000), "conflict");
+  assert.equal(pendingIdempotencyMatch({ ...record, state: "approved" }, input, 1_000), "none");
+  assert.equal(pendingIdempotencyMatch(record, input, 2_000), "none");
 });

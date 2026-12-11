@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -35,7 +36,8 @@ func TestPutPendingDisablesDirectSigAndReturnsSealedReceipt(t *testing.T) {
 	kp, _ := boxpayload.Generate()
 	defer kp.Clear()
 
-	cancel, responses := startAsyncRequest(t, ts.URL, requester, testPutRequest(kp.PublicBase64()))
+	putReq := testPutRequest(kp.PublicBase64())
+	cancel, responses := startAsyncRequest(t, ts.URL, requester, putReq)
 	defer cancel()
 	note := waitNote(t, notifier)
 	if note.ApproveSig != "" {
@@ -69,8 +71,16 @@ func TestPutPendingDisablesDirectSigAndReturnsSealedReceipt(t *testing.T) {
 		t.Fatalf("put direct sig approve status=%d, want 403", code)
 	}
 
+	// 旧 Android/iOS 不知道 put_receipt capability，绝不能把读取密文误交回 put 请求。
+	code, _ = doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+note.RequestID, approver, map[string]string{
+		"decision": "approve", "payload": "v2.legacy-client-read-secret",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("legacy put approve without decision_kind status=%d, want 400", code)
+	}
+
 	code, raw = doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+note.RequestID, approver, map[string]string{
-		"decision": "approve", "payload": "v2.sealed-put-receipt",
+		"decision": "approve", "decision_kind": protocol.DecisionKindPutReceipt, "payload": "v2.sealed-put-receipt",
 	})
 	if code != http.StatusOK {
 		t.Fatalf("put approve status=%d body=%s", code, raw)
@@ -81,6 +91,12 @@ func TestPutPendingDisablesDirectSigAndReturnsSealedReceipt(t *testing.T) {
 	}
 	if strings.Contains(final.Payload, "google-services") || strings.Contains(final.Payload, "value") {
 		t.Fatalf("put receipt must stay opaque and metadata-only: %+v", final)
+	}
+
+	// 已终态的 put request_key 至少 15 分钟内不能连原信封一起重放成新 pending。
+	replayResp, replayBody := postRequest(t, ts.URL, requester, putReq)
+	if replayResp.StatusCode != http.StatusConflict || replayBody.Status != "conflict" {
+		t.Fatalf("replayed put request_key status=%d body=%+v, want 409 conflict", replayResp.StatusCode, replayBody)
 	}
 }
 
@@ -123,8 +139,9 @@ func TestPutRejectsLeaseRequestAndDecisionGrants(t *testing.T) {
 	note := waitNote(t, notifier)
 	leaseID := hexLeaseID(77)
 	code, raw := doLeaseJSON(t, http.MethodPost, ts.URL+"/v1/decision/"+note.RequestID, approver, protocol.Decision{
-		Decision: "approve",
-		Payload:  "v2.put-receipt-with-lease",
+		Decision:     "approve",
+		DecisionKind: protocol.DecisionKindPutReceipt,
+		Payload:      "v2.put-receipt-with-lease",
 		LeaseGrants: []protocol.LeaseGrant{{
 			ID: leaseID, Item: "android-google-services", VaultItemID: "vault-item-1", Field: protocol.FieldNote, TTL: protocol.MaxRevocableLeaseTTLSeconds,
 		}},
@@ -273,12 +290,13 @@ func TestPairOfferGrantCarriesRegisteredIntakeKey(t *testing.T) {
 
 func TestVaultIntakeKeyEndpointAndPersistence(t *testing.T) {
 	vaultFile := t.TempDir() + "/vaults.json"
-	newServer := func(t *testing.T) (*Server, *httptest.Server) {
+	newServer := func(t *testing.T) (*Server, *httptest.Server, *testAudit) {
 		t.Helper()
+		audit := &testAudit{}
 		srv, err := NewServer(ServerConfig{
 			PairingToken: "pairing-test-token",
 			Store:        NewMapStore(nil),
-			Audit:        &testAudit{},
+			Audit:        audit,
 			MaxTTL:       30 * time.Second,
 			VaultFile:    vaultFile,
 		})
@@ -290,9 +308,9 @@ func TestVaultIntakeKeyEndpointAndPersistence(t *testing.T) {
 			srv.ClosePending()
 			ts.Close()
 		})
-		return srv, ts
+		return srv, ts, audit
 	}
-	_, ts := newServer(t)
+	_, ts, audit := newServer(t)
 	approverA := pairTenantApprover(t, ts.URL, "phone-a", "tenant-a")
 	approverB := pairTenantApprover(t, ts.URL, "phone-b", "tenant-b")
 	requester, _ := claimTenantRequester(t, ts.URL, approverA, "intake-requester")
@@ -338,8 +356,64 @@ func TestVaultIntakeKeyEndpointAndPersistence(t *testing.T) {
 		}
 	}
 
+	// JSON 键名严格区分大小写；limit+1 之外的尾随垃圾也不能被静默截断。
+	code, _ = doLeaseJSON(t, http.MethodPut, ts.URL+"/v1/vault/intake-key", approverA, json.RawMessage(`{"INTAKE_PUB":"`+pub+`"}`))
+	if code != http.StatusBadRequest {
+		t.Fatalf("uppercase intake key status=%d, want 400", code)
+	}
+	padded := append([]byte(`{"intake_pub":"`+pub+`"}`), []byte(strings.Repeat(" ", 4<<10))...)
+	paddedReq, err := http.NewRequest(http.MethodPut, ts.URL+"/v1/vault/intake-key", bytes.NewReader(padded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paddedReq.Header.Set("Authorization", "Bearer "+approverA)
+	paddedReq.Header.Set("Content-Type", "application/json")
+	paddedResp, err := http.DefaultClient.Do(paddedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = paddedResp.Body.Close()
+	if paddedResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oversized padded intake key status=%d, want 400", paddedResp.StatusCode)
+	}
+
+	// 覆盖已有不同公钥必须显式 replace=true，并留下审计事件；同键重写保持幂等。
+	altKP, err := boxpayload.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer altKP.Clear()
+	alt := altKP.PublicBase64()
+	code, _ = doLeaseJSON(t, http.MethodPut, ts.URL+"/v1/vault/intake-key", approverA, protocol.IntakeKeyPut{IntakePub: alt})
+	if code != http.StatusConflict {
+		t.Fatalf("silent intake overwrite status=%d, want 409", code)
+	}
+	code, raw = doLeaseJSON(t, http.MethodGet, ts.URL+"/v1/vault/intake-key", approverA, nil)
+	if code != http.StatusOK || !strings.Contains(string(raw), pub) {
+		t.Fatalf("conflicted overwrite changed key: status=%d body=%s", code, raw)
+	}
+	code, raw = doLeaseJSON(t, http.MethodPut, ts.URL+"/v1/vault/intake-key", approverA, protocol.IntakeKeyPut{IntakePub: alt, Replace: true})
+	if code != http.StatusOK {
+		t.Fatalf("explicit intake replace status=%d body=%s", code, raw)
+	}
+	audit.mu.Lock()
+	events := append([]AuditEvent(nil), audit.events...)
+	audit.mu.Unlock()
+	var sawRegistered, sawReplaced bool
+	for _, event := range events {
+		if event.Event == "vault_intake_key_registered" && event.Tenant == "tenant-a" {
+			sawRegistered = true
+		}
+		if event.Event == "vault_intake_key_replaced" && event.Tenant == "tenant-a" {
+			sawReplaced = true
+		}
+	}
+	if !sawRegistered || !sawReplaced {
+		t.Fatalf("missing intake audit events: %+v", events)
+	}
+
 	// 重启同一个 vaultFile：派生的 .intake-keys.json 应保留租户公钥。
-	_, ts2 := newServer(t)
+	_, ts2, _ := newServer(t)
 	approverA2 := pairTenantApprover(t, ts2.URL, "phone-a2", "tenant-a")
 	code, raw = doLeaseJSON(t, http.MethodGet, ts2.URL+"/v1/vault/intake-key", approverA2, nil)
 	if code != http.StatusOK {
@@ -347,7 +421,7 @@ func TestVaultIntakeKeyEndpointAndPersistence(t *testing.T) {
 	}
 	var restarted protocol.IntakeKeyResponse
 	_ = json.Unmarshal(raw, &restarted)
-	if restarted.IntakePub != pub {
-		t.Fatalf("restarted intake_pub=%q, want %q", restarted.IntakePub, pub)
+	if restarted.IntakePub != alt {
+		t.Fatalf("restarted intake_pub=%q, want %q", restarted.IntakePub, alt)
 	}
 }

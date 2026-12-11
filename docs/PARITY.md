@@ -20,9 +20,10 @@
 | 配对码（pair-code → claim） | ✅ | ✅ | 绑租户+角色；claim 响应回 `role` |
 | vault 密文同步 `GET/POST /v1/vault` | ✅ | ✅ | 租户内 opaque blob，≤2MiB；Go 版落 `data/vaults.json`，worker 落 DO storage |
 | vault `rev` 乐观锁（`expected_rev` → 409）与 `since_rev` 增量检查（→ 304） | ✅ | ✅ | 不带参数的老客户端照旧整份覆盖；老库读出按 `rev=1`；见 PROTOCOL.md「vault 版本号」 |
-| `mode=put` 请求线格式与大小上限（`put_payload` ≤192KiB、put 请求体 ≤256KiB、普通请求 ≤64KiB） | ✅ | ✅ | 共享 `internal/protocol/testdata/put_parity.json`；put 强制 ephemeral、`request_key` 绑定与 receipt `seal_public_key` |
-| vault 写入入口公钥 `GET/PUT/POST /v1/vault/intake-key` 与配对 grant 分发 | ✅ | ✅ | 同租户 requester 可 GET；仅 approver 可替换；Go 落 `<vaultFile>.intake-keys.json`，worker 落 DO storage；pair offer 与 join grant 在已注册时携带 `intake_pub` |
-| `mode=put` pending 转发、密封 receipt、禁通知栏 approve sig、禁止 put 租约请求与 `lease_grants` | ✅ | ✅ | Broker 不解密，无法区分新增/覆盖，因此 approve 必须进批准端；deny sig 仍可用；存入绝不顺带签租约 |
+| `mode=put` 请求线格式与大小上限（`put_payload` ≤192KiB、put 请求体 ≤256KiB、普通请求 ≤64KiB） | ✅ | ✅ | 共享 `internal/protocol/testdata/put_parity.json`；put 强制 ephemeral、`request_key` 绑定与 receipt `seal_public_key`；外层 item/request_key 的空白、控制/格式字符与长度规则一致 |
+| vault 写入入口公钥 `GET/PUT/POST /v1/vault/intake-key` 与配对 grant 分发 | ✅ | ✅ | 同租户 requester 可 GET；仅 approver 可替换；strict JSON + limit+1，异键覆盖必须 `replace:true` 否则 409，登记/替换写审计；Go 落 `<vaultFile>.intake-keys.json`，worker 落 DO storage；pair offer 与 join grant 在已注册时携带 `intake_pub` |
+| `mode=put` pending 转发、密封 receipt、禁通知栏 approve sig、禁止 put 租约请求与 `lease_grants` | ✅ | ✅ | Broker 不解密，无法区分新增/覆盖，因此 approve 必须进批准端并显式携带 `decision_kind="put_receipt"`；不懂 put 的旧批准端 fail-closed；deny sig 仍可用；存入绝不顺带签租约 |
+| `mode=put` `request_key` 跨设备隔离与终态防重放 | ✅ | ✅ | 幂等键按 `(tenant, device_id, request_key)`；跨设备同 key 互不可见，同设备换 mode/item 409；put 终态后 15 分钟内拒绝重放，`PutPayload.created_at` 由批准端再做 ±300 秒 freshness 检查 |
 | QR 配对 `POST+GET /v1/pair/offer` | ✅ | ✅ | 密封 grant（X25519+HKDF+AES-GCM，session 作 AAD），5min TTL 取一次即焚；worker 侧走 WebCrypto |
 | 设备列表/撤销/续期 | ✅ | ✅ | 租户内；时间字段两端都是 RFC3339（worker 早先透传 epoch 毫秒，已对齐） |
 | 设备改名 `POST /v1/device/rename` | ✅ | ✅ | 租户内，approver |

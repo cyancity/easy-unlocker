@@ -60,7 +60,7 @@ function deps(storage, tenantFor = { approver: "t1", approverB: "t2" }) {
       if (path === "/vault-get") return await vaultGet(storage, body.tenant);
       if (path === "/vault-put") return await vaultPut(storage, body.tenant, body.blob, body.wrap, body.expectedRev);
       if (path === "/intake-key-get") return await intakeKeyGet(storage, body.tenant);
-      if (path === "/intake-key-put") return await intakeKeyPut(storage, body.tenant, body.intakePub);
+      if (path === "/intake-key-put") return await intakeKeyPut(storage, body.tenant, body.intakePub, body.replace);
       throw new Error(`unexpected DO path ${path}`);
     },
     readJsonLimit: async (request, allowed, maxBytes) => {
@@ -216,4 +216,18 @@ test("intake key get/put validates shape, persists per tenant, and requires appr
     assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: bad })).status, 400, `bad=${bad}`);
   }
   assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: pub, extra: true })).status, 400);
+});
+
+test("intake key overwrite requires explicit replace and same-key rewrite stays idempotent", async () => {
+  const storage = new SerializedStorage();
+  const pub = "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4";
+  const alt = "7v4zGcDUp9WkQ9cWJY1K5PV7KjjRZh8rWjWQ7A5K2S0";
+  assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: pub })).status, 200);
+  assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: alt })).status, 409);
+  assert.equal((await callIntake(storage, "GET", "approver")).body.intake_pub, pub);
+  assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: pub })).status, 200);
+  const replaced = await callIntake(storage, "PUT", "approver", { intake_pub: alt, replace: true });
+  assert.equal(replaced.status, 200);
+  assert.equal((await callIntake(storage, "GET", "approver")).body.intake_pub, alt);
+  assert.equal((await callIntake(storage, "PUT", "approver", { intake_pub: alt, replace: "true" })).status, 400);
 });
