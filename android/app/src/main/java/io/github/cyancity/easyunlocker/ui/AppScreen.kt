@@ -124,7 +124,8 @@ fun AppScreen(
     onApprovePassword: (String, String) -> Unit,
     onDeny: (String) -> Unit,
     onRetry: () -> Unit,
-    onExpire: (String) -> Unit,
+    onExpire: (List<String>) -> Unit,
+    onFocusQueue: (String) -> Unit,
     onClearIncoming: () -> Unit,
     onExport: () -> Unit,
     onExportSave: () -> Unit,
@@ -159,7 +160,8 @@ fun AppScreen(
     val editItem = state.items.firstOrNull { it.id == state.editingId }
     // 已换成 v2 的页面自己处理状态栏和手势条（玻璃顶栏铺到状态栏后面），不走下面那个留边的 Column。
     val vaultShown = state.screen == Screen.Vault
-    val fullBleed = vaultShown || state.screen == Screen.Item || state.screen == Screen.Edit
+    val fullBleed = vaultShown || state.screen == Screen.Item || state.screen == Screen.Edit ||
+        state.screen == Screen.Pending || state.screen == Screen.Approved
     val showBiometricBanner = VaultAuthFlow.shouldShowBiometricSealBanner(
         isUnlocked = state.screen != Screen.Setup && state.screen != Screen.Unlock,
         isOnboarding = state.screen == Screen.SetupSecurity,
@@ -231,6 +233,40 @@ fun AppScreen(
                 purposeSlot = { meta -> PurposeSection(meta, onSavePurpose) },
             )
         }
+        if (state.screen == Screen.Pending) {
+            PendingScreen(
+                state = state,
+                onFocus = onFocusQueue,
+                onPick = { req -> sheet = Sheet.Picker(req.request_id, req.item, req.mode == "sign") },
+                onAddNew = { req ->
+                    onClearFormError()
+                    sheet = Sheet.PendingAdd(req.request_id, req.item, req.mode == "sign")
+                },
+                onToggleBundleRow = onToggleBundleRow,
+                onPickBundleRow = { req, idx, row -> sheet = Sheet.Picker(req.request_id, row.item, false, idx) },
+                onAddBundleRowNew = { req, idx, row ->
+                    onClearFormError()
+                    sheet = Sheet.PendingAdd(req.request_id, row.item, false, idx)
+                },
+                onSelectBundleRowField = onSelectBundleRowField,
+                onSelectLease = onSelectLease,
+                onApproveJoin = onApproveJoin,
+                onDenyJoin = onDenyJoin,
+                onSelectField = onSelectField,
+                onRemember = onRemember,
+                onApprove = onApprove,
+                onApprovePassword = onApprovePassword,
+                onDeny = onDeny,
+                onRetry = onRetry,
+                onRefresh = onRefresh,
+                onExpire = onExpire,
+                onArrived = onClearIncoming,
+                onOpenGateway = onSwitchToPending,
+            )
+        }
+        if (state.screen == Screen.Approved) {
+            ApprovedScreen(state.lastApprovedItem, state.lastApprovedRequester, state.autoCloseSeconds) { onGo(Screen.Vault) }
+        }
         if (state.screen == Screen.Edit) {
             EditPane(
                 isNew = state.editingId == null,
@@ -284,34 +320,8 @@ fun AppScreen(
                 Screen.Vault -> {}
                 Screen.Item -> {}
                 Screen.Edit -> {}
-                Screen.Pending -> PendingPane(
-                    state = state,
-                    onPick = { req -> sheet = Sheet.Picker(req.request_id, req.item, req.mode == "sign") },
-                    onAddNew = { req ->
-                        onClearFormError()
-                        sheet = Sheet.PendingAdd(req.request_id, req.item, req.mode == "sign")
-                    },
-                    onToggleBundleRow = onToggleBundleRow,
-                    onPickBundleRow = { req, idx, row -> sheet = Sheet.Picker(req.request_id, row.item, false, idx) },
-                    onAddBundleRowNew = { req, idx, row ->
-                        onClearFormError()
-                        sheet = Sheet.PendingAdd(req.request_id, row.item, false, idx)
-                    },
-                    onSelectBundleRowField = onSelectBundleRowField,
-                    onSelectLease = onSelectLease,
-                    onApproveJoin = onApproveJoin,
-                    onDenyJoin = onDenyJoin,
-                    onSelectField = onSelectField,
-                    onRemember = onRemember,
-                    onApprove = onApprove,
-                    onApprovePassword = onApprovePassword,
-                    onDeny = onDeny,
-                    onRetry = onRetry,
-                    onExpire = onExpire,
-                    onArrived = onClearIncoming,
-                    onOpenGateway = onSwitchToPending,
-                )
-                Screen.Approved -> ApprovedPane(state.lastApprovedItem, state.lastApprovedRequester) { onGo(Screen.Vault) }
+                Screen.Pending -> {}
+                Screen.Approved -> {}
                 Screen.Scan -> ScanPane(
                     onBack = { onGo(Screen.Devices) },
                     onCode = onPairOffer,

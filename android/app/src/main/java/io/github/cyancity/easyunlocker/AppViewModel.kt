@@ -33,6 +33,7 @@ import io.github.cyancity.easyunlocker.data.OnboardingSource
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.Pairing
 import io.github.cyancity.easyunlocker.data.PairingStore
+import io.github.cyancity.easyunlocker.data.PendingQueue
 import io.github.cyancity.easyunlocker.data.PendingRequest
 import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.PostAuthDecision
@@ -140,6 +141,10 @@ data class UiState(
     val joinRequests: List<JoinRequest> = emptyList(),
     val joinLinkUrl: String = "",
     val focusJoinRequestId: String = "",
+    /** 待批准页展开哪一张（PendingQueue 的 key）；空 = 默认（加入申请在前）。 */
+    val queueFocusKey: String = "",
+    /** 这次进程里批准了几次；每 +1 震一下、响一声（队列没空时不进已放行页）。 */
+    val approvedCount: Int = 0,
     val rememberAlias: Boolean = true,
     val openItemId: String? = null,
     val editingId: String? = null,
@@ -1767,6 +1772,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * 点队列里的一行，把它换成展开的那张。换到请求时它就是新的 selectedPending
+     * （批准校验认的那条），批量请求重新取消勾选，要用户自己再核对一遍。
+     */
+    fun focusQueue(key: String) {
+        val s = _state.value
+        if (key.startsWith("join:")) {
+            _state.value = s.copy(queueFocusKey = key)
+            return
+        }
+        val target = s.pending.firstOrNull { PendingQueue.reqKey(it.request_id) == key } ?: return
+        val shown = if (target.request_id == s.selectedPending?.request_id) target else PendingSelection.resetBundleChecks(target)
+        _state.value = s.copy(
+            queueFocusKey = key,
+            selectedPending = shown,
+            pending = s.pending.map { if (it.request_id == shown.request_id) shown else it },
+        )
+    }
+
+    /**
      * 把条目选进指定的那张请求卡（requestId 绑定）。多条 pending 时不串卡；
      * 请求已不在（过期/被撤/已处理）则不动——新条目留在库里但不选给其它请求。
      */
@@ -2060,17 +2084,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(toast = "")
     }
 
-    fun expireRequest(id: String) {
-        val gone = _state.value.pending.firstOrNull { it.request_id == id } ?: return
-        val left = _state.value.pending.filterNot { it.request_id == id }
-        rememberDecision(gone, "expired")
+    fun expireRequest(id: String) = expireRequests(listOf(id))
+
+    /** 到时自动移出；正看着的那条超时了，焦点换到下一条（批量请求重新取消勾选）。 */
+    fun expireRequests(ids: List<String>) {
+        val gone = _state.value.pending.filter { it.request_id in ids }
+        if (gone.isEmpty()) return
+        gone.forEach { rememberDecision(it, "expired") }
+        val next = PendingQueue.remove(
+            _state.value.pending,
+            gone.map { it.request_id }.toSet(),
+            _state.value.selectedPending?.request_id,
+            System.currentTimeMillis(),
+        )
         _state.value = _state.value.copy(
-            pending = left,
-            selectedPending = left.firstOrNull { it.request_id == _state.value.selectedPending?.request_id } ?: left.firstOrNull(),
+            pending = next.pending,
+            selectedPending = next.selected,
             timedOut = true,
-            toast = "已超时",
+            toast = "有 ${gone.size} 条请求超时了",
         )
         dropStaleNotifications()
+    }
+
+    /**
+     * 一条请求批准或拒绝之后：队列里还有（含加入申请）就留在待批准页、焦点移到下一条，
+     * 并提示刚才放行了什么；空了才进「已放行」页（拒绝则回凭据库）。
+     */
+    private fun afterDecision(s: UiState, done: PendingRequest, approvedLabel: String?): UiState {
+        val now = System.currentTimeMillis()
+        val next = PendingQueue.remove(s.pending, setOf(done.request_id), s.selectedPending?.request_id, now)
+        val stay = next.selected != null || s.joinRequests.any { it.remainingSeconds(now) > 0 }
+        return s.copy(
+            pending = next.pending,
+            selectedPending = next.selected,
+            queueFocusKey = if (s.queueFocusKey == PendingQueue.reqKey(done.request_id)) "" else s.queueFocusKey,
+            screen = when {
+                stay -> Screen.Pending
+                approvedLabel != null -> Screen.Approved
+                else -> Screen.Vault
+            },
+            toast = when {
+                approvedLabel == null -> "已拒绝"
+                stay -> "已放行：$approvedLabel → ${done.requester}"
+                else -> ""
+            },
+            approvedCount = if (approvedLabel != null) s.approvedCount + 1 else s.approvedCount,
+        )
     }
 
     /** via 只用于本地批准记录展示与落盘门禁校验；禁止默认值伪装成生物识别。 */
@@ -2194,15 +2253,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         if (field == VaultField.NOTE) "备注" else "密码",
                         leaseTtl = approvedLease,
                     )
-                    land(gen, _state.value.copy(
-                        selectedPending = null,
-                        pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
-                        items = repo.items(),
-                        lastApprovedItem = item.name,
-                        lastApprovedRequester = pending.requester,
-                        screen = Screen.Approved,
-                        timedOut = false,
-                        toast = "",
+                    land(gen, afterDecision(
+                        _state.value.copy(
+                            items = repo.items(),
+                            lastApprovedItem = item.name,
+                            lastApprovedRequester = pending.requester,
+                            timedOut = false,
+                        ),
+                        pending,
+                        approvedLabel = item.name,
                     ))
                     dropStaleNotifications()
                     if (leaseGrants.isNotEmpty()) loadLeases(silent = true)
@@ -2288,15 +2347,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         kind = "bundle",
                         leaseTtl = approvedLease,
                     )
-                    land(gen, _state.value.copy(
-                        selectedPending = null,
-                        pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
-                        items = repo.items(),
-                        lastApprovedItem = "批量 ${prepared.items.size} 项",
-                        lastApprovedRequester = pending.requester,
-                        screen = Screen.Approved,
-                        timedOut = false,
-                        toast = "",
+                    land(gen, afterDecision(
+                        _state.value.copy(
+                            items = repo.items(),
+                            lastApprovedItem = "批量 ${prepared.items.size} 项",
+                            lastApprovedRequester = pending.requester,
+                            timedOut = false,
+                        ),
+                        pending,
+                        approvedLabel = "批量 ${prepared.items.size} 项",
                     ))
                     dropStaleNotifications()
                     if (prepared.grants.isNotEmpty()) loadLeases(silent = true)
@@ -2332,15 +2391,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 broker.decide(pending.request_id, "approve", envelope)
                 main.post {
                     rememberDecision(pending, "approved", ReservedItem.LIST, via, "名单")
-                    land(gen, _state.value.copy(
-                        selectedPending = null,
-                        pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
-                        items = repo.items(),
-                        lastApprovedItem = ReservedItem.LIST,
-                        lastApprovedRequester = pending.requester,
-                        screen = Screen.Approved,
-                        timedOut = false,
-                        toast = "",
+                    land(gen, afterDecision(
+                        _state.value.copy(
+                            items = repo.items(),
+                            lastApprovedItem = ReservedItem.LIST,
+                            lastApprovedRequester = pending.requester,
+                            timedOut = false,
+                        ),
+                        pending,
+                        approvedLabel = "名单",
                     ))
                     dropStaleNotifications()
                     releaseVault()
@@ -2400,15 +2459,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 main.post {
                     rememberDecision(pending, "approved", item.name, via, "证书")
-                    land(gen, _state.value.copy(
-                        selectedPending = null,
-                        pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
-                        items = repo.items(),
-                        lastApprovedItem = item.name,
-                        lastApprovedRequester = pending.requester,
-                        screen = Screen.Approved,
-                        timedOut = false,
-                        toast = "",
+                    land(gen, afterDecision(
+                        _state.value.copy(
+                            items = repo.items(),
+                            lastApprovedItem = item.name,
+                            lastApprovedRequester = pending.requester,
+                            timedOut = false,
+                        ),
+                        pending,
+                        approvedLabel = item.name,
                     ))
                     dropStaleNotifications()
                     releaseVault()
@@ -2443,12 +2502,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             broker.decide(pending.request_id, "deny", null)
             main.post {
                 rememberDecision(pending, "denied")
-                land(gen, _state.value.copy(
-                    selectedPending = null,
-                    pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
-                    screen = Screen.Vault,
-                    toast = "已拒绝",
-                ))
+                land(gen, afterDecision(_state.value, pending, approvedLabel = null))
                 dropStaleNotifications()
             }
         }

@@ -31,7 +31,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -333,7 +335,8 @@ class MainActivity : FragmentActivity() {
                     onApprovePassword = { reqId, pw -> vm.approveRequestWithPassword(reqId, pw) },
                     onDeny = { reqId -> vm.denyRequest(reqId) },
                     onRetry = vm::retryPending,
-                    onExpire = vm::expireRequest,
+                    onExpire = vm::expireRequests,
+                    onFocusQueue = vm::focusQueue,
                     onClearIncoming = vm::clearIncoming,
                     onExport = { exportBackup() },
                     onExportSave = {
@@ -366,8 +369,11 @@ class MainActivity : FragmentActivity() {
                         if (vm.state.value.screen == Screen.Approved) finish()
                     },
                 )
-                LaunchedEffect(state.screen) {
-                    if (state.screen == Screen.Approved) {
+                // 每批准一次震一下、响一声：队列没空时留在待批准页，不能再靠「进了已放行页」来触发。
+                var buzzedFor by rememberSaveable { mutableIntStateOf(state.approvedCount) }
+                LaunchedEffect(state.approvedCount) {
+                    if (state.approvedCount > buzzedFor) {
+                        buzzedFor = state.approvedCount
                         buzzApproved()
                         chime()
                     }
