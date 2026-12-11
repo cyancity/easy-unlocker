@@ -5,6 +5,7 @@ import {
   allowsDirectSigApproval,
   buildPendingView,
   MAX_BUNDLE_ITEMS,
+  MAX_PUT_PAYLOAD_ENVELOPE_BYTES,
   RESERVED_BUNDLE_ITEM,
   validateRequest,
 } from "./protocol.ts";
@@ -72,4 +73,51 @@ test("worker PendingView exposes items and lease_ttl and disables direct sig app
   assert.equal(allowsDirectSigApproval("#BUNDLE", "approve"), false);
   assert.equal(allowsDirectSigApproval(RESERVED_BUNDLE_ITEM, "deny"), true);
   assert.equal(allowsDirectSigApproval("openai", "approve"), true);
+});
+
+const PUT_PARITY_FIXTURE_PATH = new URL("../../internal/protocol/testdata/put_parity.json", import.meta.url);
+
+test("worker validateRequest matches Go put protocol shared parity fixture", () => {
+  const fixture = JSON.parse(readFileSync(PUT_PARITY_FIXTURE_PATH, "utf8"));
+  assert.ok(Array.isArray(fixture.cases) && fixture.cases.length > 0);
+  for (const tc of fixture.cases) {
+    const parsed = JSON.parse(JSON.stringify(tc.body));
+    const err = validateRequest(parsed, fixture.max_ttl);
+    assert.equal(err === "", tc.expect_ok, `put parity case ${tc.name}: err=${err}`);
+  }
+
+  const valid = JSON.parse(JSON.stringify(fixture.cases.find((tc) => tc.name === "valid_put").body));
+  valid.put_payload = `v2.${"A".repeat(MAX_PUT_PAYLOAD_ENVELOPE_BYTES)}`;
+  assert.notEqual(validateRequest(valid, fixture.max_ttl), "");
+});
+
+test("put pending view carries opaque payload and binding key, and direct sig is disabled", () => {
+  const view = buildPendingView({
+    id: "req-put",
+    item: "android-google-services",
+    mode: "put",
+    purpose: "store credential",
+    ttl: 60,
+    target: "",
+    requester: "agent@example-host",
+    delivery: "ephemeral",
+    field: "",
+    receivedAt: 1_700_000_000_000,
+    expiresAt: 1_700_000_060_000,
+    sealPublicKey: "RECEIPT-PUB",
+    publicKey: "",
+    sshUser: "",
+    certTTL: 0,
+    putPayload: "v2.opaque-ciphertext",
+    leaseTTL: 2592000,
+    leaseMode: "revocable",
+    deviceId: "dev1",
+    deviceName: "workstation",
+    requestKey: "0123456789abcdef",
+  });
+  assert.equal(view.put_payload, "v2.opaque-ciphertext");
+  assert.equal(view.request_key, "0123456789abcdef");
+  assert.equal(view.lease_ttl, 2592000);
+  assert.equal(allowsDirectSigApproval("android-google-services", "approve", "put"), false);
+  assert.equal(allowsDirectSigApproval("android-google-services", "deny", "put"), true);
 });

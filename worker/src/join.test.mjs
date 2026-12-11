@@ -129,7 +129,7 @@ test("worker JoinCore concurrency & atomicity (B1 repro cases)", async () => {
     remoteIp: "198.51.100.1",
   });
   assert.equal(sub1.status, 200);
-  const dec1 = await core.decideJoin("t1", sub1.joinRequestId, "approve", pubB64);
+  const dec1 = await core.decideJoin("t1", sub1.joinRequestId, "approve", pubB64, "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4");
   assert.equal(dec1.status, 200);
   const pollResults = await Promise.all(
     Array.from({ length: 10 }, () => core.pollJoin("sess-race-poll-000001")),
@@ -140,6 +140,7 @@ test("worker JoinCore concurrency & atomicity (B1 repro cases)", async () => {
   assert.equal(expiredPolls.length, 9);
   const opened = JSON.parse(new TextDecoder().decode(await openSealed(kp.privateKey, "sess-race-poll-000001", approvedPolls[0].envelope)));
   assert.equal(opened.role, "requester");
+  assert.equal(opened.intake_pub, "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4");
 
   // 2. Concurrent decideJoin on same request: strictly 1 returns 200, rest 409, strictly 1 device stored.
   const sub2 = await core.submitJoin({

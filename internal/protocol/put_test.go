@@ -1,0 +1,240 @@
+package protocol
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func validPutPayload() PutPayload {
+	return PutPayload{
+		Version:     PutPayloadVersion,
+		Kind:        PutPayloadKind,
+		Item:        "android-google-services",
+		Aliases:     []string{"google-services.json"},
+		Category:    PutCategoryKey,
+		Field:       FieldNote,
+		Value:       `{"project_info":{"project_id":"example"}}`,
+		Filename:    "google-services.json",
+		ContentType: "application/json",
+		OnConflict:  PutConflictFail,
+		Origin:      "agent-put",
+	}
+}
+
+func TestPutPayloadEncodeDecodeRoundTrip(t *testing.T) {
+	raw, err := EncodePutPayload(validPutPayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodePutPayload(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Item != "android-google-services" || decoded.Field != FieldNote || decoded.Value == "" || decoded.Aliases[0] != "google-services.json" {
+		t.Fatalf("unexpected decoded payload: %+v", decoded)
+	}
+}
+
+func TestPutPayloadStrictlyRejectsUnknownFields(t *testing.T) {
+	raw, err := EncodePutPayload(validPutPayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatal(err)
+	}
+	obj["value_sha256"] = "not-a-real-hash"
+	withUnknown, _ := json.Marshal(obj)
+	if _, err := DecodePutPayload(withUnknown); err == nil {
+		t.Fatal("unknown put payload field must be rejected")
+	}
+}
+
+func TestPutPayloadValidationBoundaries(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*PutPayload)
+	}{
+		{"bad version", func(p *PutPayload) { p.Version = 2 }},
+		{"bad kind", func(p *PutPayload) { p.Kind = "bundle" }},
+		{"reserved item", func(p *PutPayload) { p.Item = "#bundle" }},
+		{"hash item", func(p *PutPayload) { p.Item = "#prod-token" }},
+		{"edge whitespace item", func(p *PutPayload) { p.Item = " prod-token" }},
+		{"empty value", func(p *PutPayload) { p.Value = "" }},
+		{"oversized value", func(p *PutPayload) { p.Value = strings.Repeat("x", MaxPutPlaintextBytes+1) }},
+		{"nul value", func(p *PutPayload) { p.Value = "a\x00b" }},
+		{"missing category", func(p *PutPayload) { p.Category = "" }},
+		{"bad category", func(p *PutPayload) { p.Category = "secret" }},
+		{"bad field", func(p *PutPayload) { p.Field = "secret" }},
+		{"bad conflict", func(p *PutPayload) { p.OnConflict = "replace" }},
+		{"path filename", func(p *PutPayload) { p.Filename = "../google-services.json" }},
+		{"slash filename", func(p *PutPayload) { p.Filename = "dir/google-services.json" }},
+		{"control content type", func(p *PutPayload) { p.ContentType = "application/json\n" }},
+		{"duplicate alias", func(p *PutPayload) { p.Aliases = []string{"google-services.json", " GOOGLE-SERVICES.JSON "} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := validPutPayload()
+			tc.mutate(&p)
+			if _, err := EncodePutPayload(p); err == nil {
+				t.Fatal("invalid payload accepted")
+			}
+		})
+	}
+}
+
+func TestValidateIntakePublicKey(t *testing.T) {
+	valid := "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
+	if err := ValidateIntakePublicKey(valid); err != nil {
+		t.Fatalf("valid intake key rejected: %v", err)
+	}
+	for _, bad := range []string{"", "AAAA", valid + "=", " " + valid, valid + "x", valid[:len(valid)-1] + "5", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"} {
+		if err := ValidateIntakePublicKey(bad); err == nil {
+			t.Fatalf("bad intake key %q accepted", bad)
+		}
+	}
+}
+
+func TestPutRequestValidation(t *testing.T) {
+	base := func() Request {
+		return Request{
+			Item:          "android-google-services",
+			Mode:          ModePut,
+			Purpose:       "store credential",
+			TTL:           60,
+			Delivery:      DeliveryEphemeral,
+			RequestKey:    "0123456789abcdef",
+			PutPayload:    "v2.AAAA",
+			SealPublicKey: "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4",
+		}
+	}
+	if err := base().Validate(3600); err != nil {
+		t.Fatalf("valid put rejected: %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*Request)
+	}{
+		{"missing payload", func(r *Request) { r.PutPayload = "" }},
+		{"non v2 payload", func(r *Request) { r.PutPayload = "v1.AAAA" }},
+		{"missing request key", func(r *Request) { r.RequestKey = "" }},
+		{"short request key", func(r *Request) { r.RequestKey = "abc" }},
+		{"file delivery", func(r *Request) { r.Delivery = DeliveryFile }},
+		{"missing receipt seal key", func(r *Request) { r.SealPublicKey = "" }},
+		{"target", func(r *Request) { r.Target = "/tmp/x" }},
+		{"reserved item", func(r *Request) { r.Item = ReservedBundleItem }},
+		{"old lease mode", func(r *Request) { r.LeaseTTL = 60 }},
+		{"oversized payload", func(r *Request) { r.PutPayload = "v2." + strings.Repeat("A", MaxPutPayloadEnvelopeBytes) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := base()
+			tc.mutate(&r)
+			if err := r.Validate(3600); err == nil {
+				t.Fatal("invalid put request accepted")
+			}
+		})
+	}
+	r := base()
+	r.LeaseTTL = 30 * 24 * 3600
+	r.LeaseMode = LeaseModeRevocable
+	if err := r.Validate(3600); err != nil {
+		t.Fatalf("put with revocable 30d lease rejected: %v", err)
+	}
+}
+
+func TestPutPayloadRejectedOutsidePutMode(t *testing.T) {
+	r := baseRequest()
+	r.PutPayload = "v2.AAAA"
+	if err := r.Validate(3600); err == nil {
+		t.Fatal("write request must reject put_payload")
+	}
+}
+
+func TestProtocolPutParityFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "put_parity.json"))
+	if err != nil {
+		t.Fatalf("read put parity fixture: %v", err)
+	}
+	var fixture struct {
+		MaxTTL int `json:"max_ttl"`
+		Cases  []struct {
+			Name     string          `json:"name"`
+			Body     json.RawMessage `json:"body"`
+			ExpectOK bool            `json:"expect_ok"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("parse put parity fixture: %v", err)
+	}
+	if len(fixture.Cases) == 0 {
+		t.Fatal("empty put parity fixture")
+	}
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			req, err := DecodeRequestJSON(tc.Body)
+			if err == nil {
+				err = req.Validate(fixture.MaxTTL)
+			}
+			if gotOK := err == nil; gotOK != tc.ExpectOK {
+				t.Fatalf("case %s: got ok=%v (err=%v), want ok=%v", tc.Name, gotOK, err, tc.ExpectOK)
+			}
+		})
+	}
+}
+
+func TestPutReceiptRoundTripAndValidation(t *testing.T) {
+	receipt := PutReceipt{
+		Item:     "android-google-services",
+		Field:    FieldNote,
+		Action:   PutActionAdded,
+		VaultRev: 7,
+		LeaseID:  sampleLeaseID,
+		LeaseTTL: MaxRevocableLeaseTTLSeconds,
+	}
+	raw, err := EncodePutReceipt(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodePutReceipt(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Item != receipt.Item || decoded.LeaseID != sampleLeaseID || decoded.LeaseTTL != MaxRevocableLeaseTTLSeconds || decoded.Action != PutActionAdded {
+		t.Fatalf("unexpected receipt: %+v", decoded)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*PutReceipt)
+	}{
+		{"bad action", func(r *PutReceipt) { r.Action = "overwritten" }},
+		{"missing vault rev", func(r *PutReceipt) { r.VaultRev = 0 }},
+		{"lease id without ttl", func(r *PutReceipt) { r.LeaseTTL = 0 }},
+		{"ttl without lease id", func(r *PutReceipt) { r.LeaseID = "" }},
+		{"skipped with lease", func(r *PutReceipt) { r.Action = PutActionSkipped }},
+		{"bad lease id", func(r *PutReceipt) { r.LeaseID = "not-hex" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := receipt
+			tc.mutate(&bad)
+			if _, err := EncodePutReceipt(bad); err == nil {
+				t.Fatal("invalid put receipt accepted")
+			}
+		})
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatal(err)
+	}
+	obj["value"] = "plaintext-must-never-be-here"
+	unknown, _ := json.Marshal(obj)
+	if _, err := DecodePutReceipt(unknown); err == nil {
+		t.Fatal("receipt with unknown field must be rejected")
+	}
+}

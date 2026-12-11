@@ -403,7 +403,7 @@ export class JoinCore {
     });
   }
 
-  async decideJoin(tenant: string, id: string, decision: string, pub: string) {
+  async decideJoin(tenant: string, id: string, decision: string, pub: string, intakePub = "") {
     if (decision !== "approve" && decision !== "deny") {
       return { status: 400 as const, body: { status: "invalid_request", message: "invalid join decision" } };
     }
@@ -451,7 +451,9 @@ export class JoinCore {
     if (!pre.ok) return { status: pre.status, body: pre.body };
 
     const prepared = this.hooks.prepareRequesterDevice(tenant, pre.rec.name);
-    const grant = new TextEncoder().encode(JSON.stringify({ device_token: prepared.token, role: "requester", name: prepared.name }));
+    const grantFields: Record<string, string> = { device_token: prepared.token, role: "requester", name: prepared.name };
+    if (intakePub !== "") grantFields.intake_pub = intakePub;
+    const grant = new TextEncoder().encode(JSON.stringify(grantFields));
     let envelope: string;
     try {
       envelope = await this.hooks.seal(pre.rec.pub, pre.rec.session, grant);

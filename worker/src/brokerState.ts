@@ -14,7 +14,7 @@ import {
 } from "./protocol";
 import { timingSafeEqual } from "./sign";
 import { sealToPublic } from "./box";
-import { vaultGet, vaultPut } from "./vault";
+import { intakeKeyGet, intakeKeyPut, vaultGet, vaultPut } from "./vault";
 
 // 单个 DO 实例（名字固定 "default"）里保存全部状态，等价于 Go 版那把 sync.Mutex 保护的两个 map，
 // 换来的是强一致：/v1/device/pending 一读就能看到刚创建的请求，不会像 KV 那样读到 60s 前的旧值。
@@ -40,6 +40,8 @@ export interface PendingRecord {
   sshUser: string;
   certTTL: number;
   items?: BundleItem[];
+  /** mode=put 时密封给租户 intake_pub 的 v2 boxpayload；Worker 只中转密文。 */
+  putPayload?: string;
   leaseTTL?: number;
   leaseMode?: string;
   deviceId: string;
@@ -201,6 +203,10 @@ export class BrokerState extends DurableObject<Env> {
         return json(200, await vaultGet(this.ctx.storage, body.tenant));
       case "/vault-put":
         return json(200, await vaultPut(this.ctx.storage, body.tenant, body.blob, body.wrap, body.expectedRev));
+      case "/intake-key-get":
+        return json(200, await intakeKeyGet(this.ctx.storage, body.tenant));
+      case "/intake-key-put":
+        return json(200, await intakeKeyPut(this.ctx.storage, body.tenant, body.intakePub));
       case "/join-link-create":
         return json(200, await this.joinCore().createOrRotateLink(String(body.tenant ?? DEFAULT_TENANT), body.rotate === true));
       case "/join-link-delete":
@@ -220,16 +226,20 @@ export class BrokerState extends DurableObject<Env> {
         return json(200, await this.joinCore().pollJoin(String(body.session ?? "")));
       case "/join-list":
         return json(200, await this.joinCore().listJoinRequests(String(body.tenant ?? DEFAULT_TENANT)));
-      case "/join-decide":
+      case "/join-decide": {
+        const tenant = String(body.tenant ?? DEFAULT_TENANT);
+        const intake = await intakeKeyGet(this.ctx.storage, tenant);
         return json(
           200,
           await this.joinCore().decideJoin(
-            String(body.tenant ?? DEFAULT_TENANT),
+            tenant,
             String(body.id ?? ""),
             String(body.decision ?? ""),
             String(body.pub ?? ""),
+            intake.found ? intake.intakePub : "",
           ),
         );
+      }
       case "/forget-device":
         return json(200, await this.forgetDevice(body));
       case "/leases-list":
@@ -425,7 +435,7 @@ export class BrokerState extends DurableObject<Env> {
       const tenant = record.tenant || DEFAULT_TENANT;
       const expected = decision === "deny" ? record.denySig : record.approveSig;
       const sigOK =
-        allowsDirectSigApproval(record.item, decision) &&
+        allowsDirectSigApproval(record.item, decision, record.mode) &&
         expected !== "" &&
         sig !== "" &&
         timingSafeEqual(sig, expected);
@@ -482,6 +492,11 @@ export class BrokerState extends DurableObject<Env> {
           record.state = "approved";
           record.payload = payload;
         }
+      } else if (record.mode === "put") {
+        // 防御性兜底：合法 put 必带 seal_public_key 并走上面的密封 receipt 路径，
+        // 绝不能落入服务端取值路径。
+        record.state = "failed";
+        record.message = "put receipt seal key required";
       } else {
         // Go 版这里会从 rbw / SSH CA 取值；spike 不实现服务端取值路径
         record.state = "failed";
@@ -630,16 +645,17 @@ export class BrokerState extends DurableObject<Env> {
     const device = this.newDevice(name, role as "approver" | "requester");
     // 信封里装的不止令牌：角色与设备名一并密封下发（对齐 Go handlePairOffer），
     // 桌面拿到即知自己是什么角色，requester 也无需拿新令牌反查设备列表。
-    const grant = new TextEncoder().encode(
-      JSON.stringify({ device_token: token, role: device.role ?? "approver", name: device.name }),
-    );
+    device.tenant = tenantOf(caller);
+    const intake = await intakeKeyGet(this.ctx.storage, device.tenant);
+    const grantFields: Record<string, string> = { device_token: token, role: device.role ?? "approver", name: device.name };
+    if (intake.found) grantFields.intake_pub = intake.intakePub;
+    const grant = new TextEncoder().encode(JSON.stringify(grantFields));
     let envelope: string;
     try {
       envelope = await sealToPublic(pub, session, grant);
     } catch {
       return { ok: false, reason: "cannot seal token" };
     }
-    device.tenant = tenantOf(caller);
     await this.ctx.storage.put(DEV_PREFIX + token, device);
     const expiresAt = Date.now() + OFFER_TTL_MS;
     await this.ctx.storage.put(OFFER_PREFIX + session, {

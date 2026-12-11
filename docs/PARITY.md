@@ -20,6 +20,9 @@
 | 配对码（pair-code → claim） | ✅ | ✅ | 绑租户+角色；claim 响应回 `role` |
 | vault 密文同步 `GET/POST /v1/vault` | ✅ | ✅ | 租户内 opaque blob，≤2MiB；Go 版落 `data/vaults.json`，worker 落 DO storage |
 | vault `rev` 乐观锁（`expected_rev` → 409）与 `since_rev` 增量检查（→ 304） | ✅ | ✅ | 不带参数的老客户端照旧整份覆盖；老库读出按 `rev=1`；见 PROTOCOL.md「vault 版本号」 |
+| `mode=put` 请求线格式与大小上限（`put_payload` ≤192KiB、put 请求体 ≤256KiB、普通请求 ≤64KiB） | ✅ | ✅ | 共享 `internal/protocol/testdata/put_parity.json`；put 强制 ephemeral、`request_key` 绑定与 receipt `seal_public_key` |
+| vault 写入入口公钥 `GET/PUT/POST /v1/vault/intake-key` 与配对 grant 分发 | ✅ | ✅ | 同租户 requester 可 GET；仅 approver 可替换；Go 落 `<vaultFile>.intake-keys.json`，worker 落 DO storage；pair offer 与 join grant 在已注册时携带 `intake_pub` |
+| `mode=put` pending 转发、密封 receipt、禁通知栏 approve sig、`--grant-lease` 租约签发资格 | ✅ | ✅ | Broker 不解密，无法区分新增/覆盖，因此 approve 必须进批准端；deny sig 仍可用 |
 | QR 配对 `POST+GET /v1/pair/offer` | ✅ | ✅ | 密封 grant（X25519+HKDF+AES-GCM，session 作 AAD），5min TTL 取一次即焚；worker 侧走 WebCrypto |
 | 设备列表/撤销/续期 | ✅ | ✅ | 租户内；时间字段两端都是 RFC3339（worker 早先透传 epoch 毫秒，已对齐） |
 | 设备改名 `POST /v1/device/rename` | ✅ | ✅ | 租户内，approver |

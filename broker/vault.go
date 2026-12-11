@@ -37,6 +37,13 @@ type vaultGetResponse struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
+// intakeKeyRecord 只是租户级 X25519 公钥与登记时间；它不是秘密，但写入权限仍限制在
+// approver，防止 requester 或匿名调用者替换写入入口公钥。
+type intakeKeyRecord struct {
+	IntakePub string    `json:"intake_pub"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // vaultRevResponse answers POST /v1/vault: status "ok" with the new rev, or
 // status "conflict" with the rev the caller must merge against.
 type vaultRevResponse struct {
@@ -70,6 +77,68 @@ func (s *Server) handleVault(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusMethodNotAllowed, protocol.Response{Status: protocol.StatusFailed, Message: "method not allowed"})
 	}
+}
+
+// GET/PUT /v1/vault/intake-key：租户级写入口公钥。公钥本身不是秘密，同租户
+// requester 必须能 GET 才能密封 put；但只有 approver 能 PUT/POST 替换，Broker
+// 不提供匿名替换入口，也不能把它当成授权依据（授权仍在 approve/decision）。
+func (s *Server) handleVaultIntakeKey(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	caller, callerOK := s.authorizedDeviceLocked(r.Header.Get("Authorization"))
+	if !callerOK {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "paired device required"})
+		return
+	}
+	tenant := caller.tenant()
+	if r.Method == http.MethodGet {
+		record, found := s.intakeKeys[tenant]
+		s.mu.Unlock()
+		if !found {
+			writeJSON(w, http.StatusNotFound, protocol.Response{Status: protocol.StatusFailed, Message: "no intake key registered"})
+			return
+		}
+		writeJSON(w, http.StatusOK, protocol.IntakeKeyResponse{IntakePub: record.IntakePub, UpdatedAt: record.UpdatedAt.Format(time.RFC3339)})
+		return
+	}
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusMethodNotAllowed, protocol.Response{Status: protocol.StatusFailed, Message: "method not allowed"})
+		return
+	}
+	if caller.role() != deviceRoleApprover {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "approver device required"})
+		return
+	}
+	s.mu.Unlock()
+	var body protocol.IntakeKeyPut
+	if err := decodeJSONLimit(r, &body, 4<<10); err != nil {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid body"})
+		return
+	}
+	if err := protocol.ValidateIntakePublicKey(body.IntakePub); err != nil {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid intake_pub"})
+		return
+	}
+	record := intakeKeyRecord{IntakePub: body.IntakePub, UpdatedAt: time.Now().UTC()}
+	s.mu.Lock()
+	previous, existed := s.intakeKeys[tenant]
+	s.intakeKeys[tenant] = record
+	err := s.saveIntakeKeysLocked()
+	if err != nil {
+		if existed {
+			s.intakeKeys[tenant] = previous
+		} else {
+			delete(s.intakeKeys, tenant)
+		}
+	}
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot persist intake key"})
+		return
+	}
+	writeJSON(w, http.StatusOK, protocol.IntakeKeyResponse{IntakePub: record.IntakePub, UpdatedAt: record.UpdatedAt.Format(time.RFC3339)})
 }
 
 func (s *Server) getVault(w http.ResponseWriter, r *http.Request, blob vaultBlob, found bool) {
@@ -178,4 +247,52 @@ func (s *Server) saveVaultsLocked() error {
 		return err
 	}
 	return os.Rename(tmp, s.vaultFile)
+}
+
+func (s *Server) intakeKeysFile() string {
+	if s.vaultFile == "" {
+		return ""
+	}
+	return s.vaultFile + ".intake-keys.json"
+}
+
+func (s *Server) loadIntakeKeys() {
+	path := s.intakeKeysFile()
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var dump map[string]intakeKeyRecord
+	if json.Unmarshal(raw, &dump) != nil || dump == nil {
+		return
+	}
+	for tenant, record := range dump {
+		if protocol.ValidateIntakePublicKey(record.IntakePub) == nil {
+			s.intakeKeys[tenant] = record
+		}
+	}
+}
+
+func (s *Server) saveIntakeKeysLocked() error {
+	path := s.intakeKeysFile()
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil && !os.IsExist(err) {
+		if filepath.Dir(path) != "." {
+			return err
+		}
+	}
+	raw, err := json.Marshal(s.intakeKeys)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

@@ -28,6 +28,7 @@ const (
 	defaultNotifyTimeout = 5 * time.Second
 	defaultMaxPending    = 256
 	maxRequestBody       = 64 << 10
+	maxPutRequestBody    = protocol.MaxPutRequestBodyBytes
 	// vault 同步体比请求体大得多：整库密文 + wrap，上限 2MB。
 	maxVaultBody = 2 << 20
 )
@@ -76,13 +77,14 @@ type Server struct {
 	leaseFile          string
 	leases             *leaseState
 
-	mu        sync.Mutex
-	pending   map[string]*pendingRequest
-	devices   map[string]deviceRecord
-	pairCodes map[string]pairCode
-	offers    map[string]pairOffer
-	vaults    map[string]vaultBlob
-	vaultFile string
+	mu         sync.Mutex
+	pending    map[string]*pendingRequest
+	devices    map[string]deviceRecord
+	pairCodes  map[string]pairCode
+	offers     map[string]pairOffer
+	vaults     map[string]vaultBlob
+	vaultFile  string
+	intakeKeys map[string]intakeKeyRecord
 	// pendingByKey 按 request_key 索引 pending：断线重连时同 key 续等原请求。
 	pendingByKey map[string]*pendingRequest
 }
@@ -187,10 +189,13 @@ type PendingView struct {
 	SSHUser    string                `json:"ssh_user,omitempty"`
 	CertTTL    int                   `json:"cert_ttl,omitempty"`
 	Items      []protocol.BundleItem `json:"items,omitempty"`
+	PutPayload string                `json:"put_payload,omitempty"`
 	LeaseTTL   int                   `json:"lease_ttl,omitempty"`
 	LeaseMode  string                `json:"lease_mode,omitempty"`
 	DeviceID   string                `json:"device_id,omitempty"`
 	DeviceName string                `json:"device_name,omitempty"`
+	// RequestKey 只对 mode=put 的批准端有意义：它是 boxpayload 的绑定 nonce。
+	RequestKey string `json:"request_key,omitempty"`
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
@@ -242,10 +247,12 @@ func NewServer(config ServerConfig) (*Server, error) {
 		offers:             make(map[string]pairOffer),
 		devices:            make(map[string]deviceRecord),
 		vaults:             make(map[string]vaultBlob),
+		intakeKeys:         make(map[string]intakeKeyRecord),
 	}
 	s.leases = newLeaseState(s.leaseFile, s.sendDiskWritePush)
 	s.loadDevices()
 	s.loadVaults()
+	s.loadIntakeKeys()
 	s.loadJoinLinks()
 	s.leases.loadLeases()
 	return s, nil
@@ -340,6 +347,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleDevicePushToken(w, r)
 	case r.URL.Path == "/v1/vault":
 		s.handleVault(w, r)
+	case r.URL.Path == "/v1/vault/intake-key":
+		s.handleVaultIntakeKey(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/decision/"):
 		s.handleDecision(w, r)
 	default:
@@ -364,13 +373,18 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, protocol.Response{Status: "unauthorized", Message: "authorization required"})
 		return
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
-	if err != nil || len(rawBody) > maxRequestBody {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxPutRequestBody+1))
+	if err != nil || len(rawBody) > maxPutRequestBody {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid request body"})
 		return
 	}
 	request, err := protocol.DecodeRequestJSON(rawBody)
 	if err != nil {
+		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid request body"})
+		return
+	}
+	// 常规读取请求仍是 64KiB；只有 mode=put 的密封入库信封可以到 256KiB。
+	if len(rawBody) > maxRequestBody && request.Mode != protocol.ModePut {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid request body"})
 		return
 	}
@@ -415,7 +429,8 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	approveSig := s.decisionSignature(id, "approve")
 	// 批量请求禁用通知栏直达批准：必须打开 App 看完完整清单再生物识别。
-	if protocol.IsBundleItemName(request.Item) {
+	// mode=put 也禁用：Broker 看不见密封 payload，无法区分新增与覆盖，覆盖必须进 App 生物识别。
+	if protocol.IsBundleItemName(request.Item) || request.Mode == protocol.ModePut {
 		approveSig = ""
 	}
 	pending := &pendingRequest{
@@ -532,6 +547,10 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 				Leases:    issuedLeases,
 			}, "decision", "approve")
 		}
+	} else if pending.request.Mode == protocol.ModePut {
+		// 防御性兜底：合法 put 请求必带 seal_public_key 并走上面的密封 receipt 路径；
+		// 即便内存里混入旧/异常请求，也绝不能掉进服务端 rbw 取值路径。
+		s.finish(pending, protocol.Response{Status: protocol.StatusFailed, RequestID: id, Message: "put receipt seal key required"}, "decision", "put missing receipt seal key")
 	} else {
 		go s.approve(pending)
 	}
@@ -646,7 +665,7 @@ func (s *Server) claimDecisionWithLeases(id, decision, signature, authorization,
 		expected = pending.deny
 	}
 	sigOK := expected != "" && signature != "" && hmac.Equal([]byte(expected), []byte(signature))
-	if decision == "approve" && protocol.IsBundleItemName(pending.request.Item) {
+	if decision == "approve" && (protocol.IsBundleItemName(pending.request.Item) || pending.request.Mode == protocol.ModePut) {
 		sigOK = false
 	}
 	// 设备令牌决定只能批自己租户的请求；FCM sig 本来就绑定单个 request_id，
@@ -693,6 +712,10 @@ func (s *Server) claimDecisionWithLeases(id, decision, signature, authorization,
 }
 
 func (s *Server) pendingView(pending *pendingRequest, state string) PendingView {
+	requestKey := ""
+	if pending.request.Mode == protocol.ModePut {
+		requestKey = pending.request.RequestKey
+	}
 	return PendingView{
 		RequestID:     pending.id,
 		Item:          pending.request.Item,
@@ -711,10 +734,12 @@ func (s *Server) pendingView(pending *pendingRequest, state string) PendingView 
 		SSHUser:       pending.request.SSHUser,
 		CertTTL:       pending.request.CertTTL,
 		Items:         pending.request.Items,
+		PutPayload:    pending.request.PutPayload,
 		LeaseTTL:      pending.request.LeaseTTL,
 		LeaseMode:     pending.request.LeaseMode,
 		DeviceID:      pending.deviceID,
 		DeviceName:    pending.deviceName,
+		RequestKey:    requestKey,
 	}
 }
 
@@ -1000,11 +1025,17 @@ func (s *Server) handlePairOffer(w http.ResponseWriter, r *http.Request) {
 	device.Tenant = caller.tenant()
 	// 信封里装的不止令牌：角色与设备名一并密封下发，桌面拿到即知自己是什么角色，
 	// 不需要再用新令牌去反查（requester 角色本来就查不了设备列表）。
-	grant, err := json.Marshal(map[string]string{
+	grantFields := map[string]string{
 		"device_token": token,
 		"role":         device.role(),
 		"name":         device.Name,
-	})
+	}
+	// 新配对设备在 E2E grant 里拿到当前租户 intake_pub 作为首轮 pin 输入；
+	// 还没注册时省略，老客户端忽略未知字段。
+	if intake, ok := s.intakeKeys[device.tenant()]; ok {
+		grantFields["intake_pub"] = intake.IntakePub
+	}
+	grant, err := json.Marshal(grantFields)
 	if err != nil {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusServiceUnavailable, protocol.Response{Status: protocol.StatusFailed, Message: "cannot encode grant"})

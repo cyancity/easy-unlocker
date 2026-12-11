@@ -168,7 +168,7 @@ func pollJoinReq(t *testing.T, baseURL, session string) (int, string, string) {
 
 func TestBrokerJoinFlowParityCases(t *testing.T) {
 	t.Run("approve flow, read-once burn, requester RBAC, cross-tenant isolation, audit redaction", func(t *testing.T) {
-		_, ts, notifier, audit, approverA := newJoinTestServer(t)
+		srv, ts, notifier, audit, approverA := newJoinTestServer(t)
 		approverB := pairApproverForTenant(t, ts.URL, "phone-b", "tenant-b")
 
 		// Empty chunked body (ContentLength == -1) on POST /v1/device/join-link succeeds.
@@ -259,7 +259,10 @@ func TestBrokerJoinFlowParityCases(t *testing.T) {
 			t.Fatalf("mismatched pub status=%d, want 400", st)
 		}
 
-		// Approve with matching pub.
+		// Approve with matching pub; tenant already has a registered write-intake key.
+		srv.mu.Lock()
+		srv.intakeKeys["tenant-a"] = intakeKeyRecord{IntakePub: "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4", UpdatedAt: time.Now().UTC()}
+		srv.mu.Unlock()
 		if st := decideJoinReq(t, ts.URL, approverA, reqID, "approve", kp.PublicBase64()); st != http.StatusOK {
 			t.Fatalf("approve status=%d, want 200", st)
 		}
@@ -277,9 +280,13 @@ func TestBrokerJoinFlowParityCases(t *testing.T) {
 			DeviceToken string `json:"device_token"`
 			Role        string `json:"role"`
 			Name        string `json:"name"`
+			IntakePub   string `json:"intake_pub"`
 		}
 		if err := json.Unmarshal(plain, &grant); err != nil || grant.DeviceToken == "" || grant.Role != "requester" {
 			t.Fatalf("unexpected grant: %+v err=%v", grant, err)
+		}
+		if grant.IntakePub != "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4" {
+			t.Fatalf("grant intake_pub=%q", grant.IntakePub)
 		}
 		_, st2, env2 := pollJoinReq(t, ts.URL, session)
 		if st2 != "expired" || env2 != "" {

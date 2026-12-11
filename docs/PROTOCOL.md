@@ -42,6 +42,7 @@
 | `POST /v1/leases/{id}/unlock` | requester 设备令牌（禁 pairing token） | `{item, field?, delivery:"ephemeral", purpose?}` → `200 {lease_id, broker_share, expires_at, mode:"no_disk"}` / `404` / `429`。2-of-2 在线换片；严校 tenant/device_id/item/field/ephemeral/未过期；每设备 60 次/分限流 |
 | `POST /v1/leases/{id}/self-revoke` | requester 设备令牌 | `{}` → `200 {status:"ok", revoked:0\|1}`。本机主动销毁对应服务端 `broker_share` |
 | `POST /v1/audit/disk-write` | requester 设备令牌 | `{request_id, path, env_key?, written_at?}` → `200 {status:"ok", event_id}` / `403`。凭一次性落盘票据上报真实路径，入库 7 天并触发 `kind=disk_write` 推送 |
+| `GET /v1/vault/intake-key` | requester 或 approver 设备令牌 | → `{intake_pub, updated_at}` / `404`。读取本租户写入入口公钥；它只是公钥，但必须按租户隔离，且客户端应本地 pin 后拒绝被 Broker 替换 |
 | `GET /v1/device/pending` | — | requester 不能用（401，approver 专属） |
 
 ### 批准方（approver）
@@ -49,7 +50,7 @@
 | 端点 | 认证 | 说明 |
 |---|---|---|
 | `GET /v1/device/pending` | approver | 本租户 pending 列表（PendingView[]） |
-| `POST /v1/decision/{id}` | approver **或** body `sig` | `{decision: "approve"\|"deny", sig?, payload?, lease_grants?}` → `{status:"accepted"}`。带 `lease_grants` 时仅允许 `decision="approve"` + approver 设备令牌（禁 `sig`）+ `pending.mode="write"` + `pending.delivery="ephemeral"` + `pending.item!="#items"` + `pending.device_id!=""` + `v2.` 密封载荷 + `1..16` 条 + `1..2592000s`（单租户活跃上限 256，单设备上限 64）；批准落盘请求（`mode="write"` 且 `delivery!="ephemeral"`）自动签发一次性 5 分钟落盘票据并排 30 秒未回报兜底闹钟 |
+| `POST /v1/decision/{id}` | approver **或** body `sig` | `{decision: "approve"\|"deny", sig?, payload?, lease_grants?}` → `{status:"accepted"}`。带 `lease_grants` 时仅允许 `decision="approve"` + approver 设备令牌（禁 `sig`）+ `pending.mode="write"|"put"` + `pending.delivery="ephemeral"` + `pending.item!="#items"` + `pending.device_id!=""` + `v2.` 密封载荷 + `1..16` 条 + `1..2592000s`（单租户活跃上限 256，单设备上限 64）；批准落盘请求（`mode="write"` 且 `delivery!="ephemeral"`）自动签发一次性 5 分钟落盘票据并排 30 秒未回报兜底闹钟 |
 | `GET /v1/leases` | approver | 可选 `?device_id=` → `{leases:[...]}`。返回本租户活跃租约元数据，**永不返回 `broker_share`** |
 | `POST /v1/leases/revoke` | approver | `{id?, device_id?, vault_item_id?, all?}` → `{status:"ok", revoked}`。至少提供一个选择器，立即永久销毁匹配租约的 `broker_share` |
 | `GET /v1/device/disk-write-events` | approver | → `{events:[...]}`。返回本租户最近 7 天最多 50 条落盘审计事件（倒序） |
@@ -63,11 +64,12 @@
 | `POST /v1/device/push-token` | approver | `{token}` → `{status:"ok"}`，注册 FCM token |
 | `GET /v1/vault` | approver | 本租户整库密文 → `{blob, wrap?, rev, updated_at}`；未同步过返回 404。可带 `?since_rev=<n>`：库的 `rev` 仍等于 n 时返回 `304 Not Modified`（无响应体），否则照常 200；n 不是非负整数返回 400 |
 | `POST /v1/vault` | approver | `{blob, wrap?, expected_rev?}` → `{status:"ok", rev, updated_at}`（`updated_at` 是这次落库时间，RFC3339，与随后 `GET` 返回的一致）。opaque 密文，broker 不解码；请求体 ≤2MiB。`wrap` 若出现必须是字符串，`expected_rev` 若出现必须是 0 到 2^53−1 的整数，否则 400 且不写入。带 `expected_rev` 时必须等于当前 `rev`（还没有库时为 0），不等返回 `409 {status:"conflict", message, rev}` 且不写入；不带则按老行为整份覆盖 |
-| `POST /v1/pair/offer` | approver | `{session, pub, name, role?}` → `{status:"ok"}`。QR 配对的手机半拍：在**本租户**下建一个设备，把 `{device_token, role, name}` 用 `pub`（桌面 X25519 公钥）密封后挂到 session 上，5 分钟有效、取一次即焚。省略 role = `approver` |
+| `PUT/POST /v1/vault/intake-key` | approver | `{intake_pub}` → `{intake_pub, updated_at}`。登记本租户确定性写入入口公钥；`intake_pub` 必须是 canonical rawURL base64 的 32 字节非低阶 X25519 公钥。requester 只能用上面的 GET 读取，不能替换 |
+| `POST /v1/pair/offer` | approver | `{session, pub, name, role?}` → `{status:"ok"}`。QR 配对的手机半拍：在**本租户**下建一个设备，把 `{device_token, role, name, intake_pub?}` 用 `pub`（桌面 X25519 公钥）密封后挂到 session 上；`intake_pub` 在当前租户已注册时携带，供新设备首轮 pin，5 分钟有效、取一次即焚。省略 role = `approver` |
 | `POST /v1/device/join-link` | approver | `{rotate?: bool}` → `{join_id, created_at}`。每租户同时只保留一个有效加入链接；Broker 仅持久化 `SHA-256(join_id)` |
 | `DELETE /v1/device/join-link` | approver | → `{ok:true}`，立即作废当前加入链接 |
 | `GET /v1/device/join-requests` | approver | 本租户待处理的设备加入申请列表 `[{id, session, pub, broker_nonce, name, remote_ip, received_at, expires_at}]` |
-| `POST /v1/device/join-requests/{id}` | approver | `{decision: "approve"\|"deny", pub?}` → `{ok:true}`。批准时 `pub` 必须与申请记录里的公钥一致（防止中间人替换），Broker 签发 `requester` 令牌并用 `pub` 密封挂到 `session` 上（沿用申请的 10 分钟 TTL、取一次即焚） |
+| `POST /v1/device/join-requests/{id}` | approver | `{decision: "approve"\|"deny", pub?}` → `{ok:true}`。批准时 `pub` 必须与申请记录里的公钥一致（防止中间人替换），Broker 签发 `requester` 令牌，把 `{device_token, role, name, intake_pub?}` 用 `pub` 密封挂到 `session` 上（沿用申请的 10 分钟 TTL、取一次即焚） |
 
 ### vault 版本号（rev）
 
@@ -99,7 +101,7 @@
 
 1. 桌面生成一次性 X25519 密钥对 + 随机 session，QR 内容为 `{"v":1,"kind":"eu-pair","broker":"<url>","s":"<session>","k":"<X25519 pub>","n":"<桌面名>"}`
 2. 手机扫码 → 校验 `kind` 与 broker 一致性 → `POST /v1/pair/offer`
-3. 桌面轮询 `GET /v1/pair/offer/{session}` → `boxpayload.Open` 出 `{device_token, role, name}` → 落本地配置（并同步写 easyGet 配置）
+3. 桌面轮询 `GET /v1/pair/offer/{session}` → `boxpayload.Open` 出 `{device_token, role, name, intake_pub?}` → 落本地配置（并同步写 easyGet 配置）
 
 QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者。session 是 offer 的 AAD，重放到别的会话解不开。
 
@@ -117,7 +119,7 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
 ```json
 {
   "item":            "条目名（必填，≤256B）",
-  "mode":            "write | sign（必填）",
+  "mode":            "write | sign | put（必填）",
   "purpose":         "用途说明，批准页显示（必填，≤4KB）",
   "ttl":             60,
   "target":          "write 模式的目标路径提示（≤4KB）",
@@ -129,12 +131,15 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
   "cert_ttl":        "（sign）证书有效期秒，≤86400；0 = 签发方默认",
   "request_key":     "客户端幂等键（≤128B，可空）",
   "items":           "（#bundle 必填，1..16 条）[{env, item, field?}]，env 须匹配 ^[A-Za-z_][A-Za-z0-9_]*$ 且不重复",
+  "put_payload":     "（mode=put 必填）密封给租户 intake_pub 的 v2 boxpayload，≤192KiB；Broker 只转发密文",
   "lease_ttl":       "可选，租约秒数（0 = 仅这次；未传 lease_mode 时上限 MaxLeaseTTLSeconds=28800；lease_mode=revocable 时上限 MaxRevocableLeaseTTLSeconds=2592000）",
   "lease_mode":      "可选，仅允许 \"revocable\"（2-of-2 可吊销租约，须配合 delivery=ephemeral）"
 }
 ```
 
-校验要点：`item`/`purpose` 必填；`ttl` 1 ≤ x ≤ broker `--max-ttl`（默认 1h）；`mode=sign` 强制 `public_key` + `seal_public_key` 且禁止 `lease_ttl > 0` 与 `lease_mode`；`item="#items"` 是 list 握手的保留名且禁止 `lease_ttl > 0` 与 `lease_mode`；`delivery != "ephemeral"`（落盘写入）硬禁 `lease_ttl > 0` 与 `lease_mode`（服务端返回 400）；`item="#bundle"` 是批量请求保留名（强制 `mode=write`、`delivery=ephemeral`、`seal_public_key` 与非空 `items`，且禁止通过通知栏 `sig` 直批）。
+校验要点：`item`/`purpose` 必填；`ttl` 1 ≤ x ≤ broker `--max-ttl`（默认 1h）；`mode=sign` 强制 `public_key` + `seal_public_key` 且禁止 `lease_ttl > 0` 与 `lease_mode`；`item="#items"` 是 list 握手的保留名且禁止 `lease_ttl > 0` 与 `lease_mode`；`delivery != "ephemeral"`（落盘写入）硬禁 `lease_ttl > 0` 与 `lease_mode`（服务端返回 400）；`item="#bundle"` 是批量请求保留名（强制 `mode=write`、`delivery=ephemeral`、`seal_public_key` 与非空 `items`，且禁止通过通知栏 `sig` 直批）；`mode=put` 是写入保险库请求（禁止保留条目名、禁止 target/field/sign 字段、强制 `delivery=ephemeral`、`request_key` 至少 16 字节、`put_payload` 为 `v2.` 信封、`seal_public_key` 必填用于密封回执，且同样禁止通知栏 approve `sig` 直批）。非 put 请求禁止携带 `put_payload`。
+
+请求体上限：普通请求仍 ≤64KiB；只有合法 `mode=put` 可以到 256KiB（128KiB 明文 + JSON/base64/加密信封开销留出余量）。
 
 常数区分：保留 `MaxLeaseTTLSeconds = 28800`（8 小时）给老版不可吊销内存租约，阻止未传 `lease_mode="revocable"` 的老客户端申请超长租约；新增 `MaxRevocableLeaseTTLSeconds = 2592000`（30 天），仅在 `lease_mode="revocable"`、`LeaseGrant` 与携带 `lease_id` 的 `BundlePayload` 路径生效。
 
@@ -155,6 +160,58 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
 
 校验要点：批准端只能保持或缩短 `lease_ttl`（`0 <= response.lease_ttl <= request.lease_ttl`）；无 `lease_id` 时 `lease_ttl` 上限 28800，含合法 `lease_id` 时 `lease_ttl` 须在 `1..2592000` 且条目间 `lease_id` 不重复；CLI 解包时严格校验 `v==1`、`kind=="bundle"`、env 名格式与 `lease_ttl` 上界，绝不把非法载荷原样当密文或凭据落盘。
 
+#### 保险库写入载荷（`PutPayload` / `PutReceipt`）
+
+`mode=put` 的 `put_payload` 明文是以下 JSON，密封对象不是本次请求回话公钥，而是租户级写入入口公钥 `intake_pub`：
+
+```json
+{
+  "v": 1,
+  "kind": "put",
+  "item": "android-google-services",
+  "aliases": ["google-services.json"],
+  "category": "key",
+  "field": "note",
+  "value": "...",
+  "filename": "google-services.json",
+  "content_type": "application/json",
+  "on_conflict": "fail | skip | overwrite",
+  "origin": "agent-put"
+}
+```
+
+校验要点：`value` 必填、合法 UTF-8、无 NUL、≤128KiB；`category` 仅 `login|totp|api|token|db|key`（对齐 vaultwrite 的六类），`field` 仅 `password|note`；`on_conflict` 仅 `fail|skip|overwrite`；`aliases` 至多 8 条且与主名去重；`filename` 若出现必须是不含路径分隔符的普通 basename；未知字段一律拒绝。明文只在 CLI 与已解锁批准端内存中出现，绝不进命令行参数、日志、Broker 或推送。
+
+`intake_pub` 由批准端从 `vault_key` 与 `vault_id` 确定性派生：
+
+```
+intake_priv = HKDF-SHA256(ikm = vault_key,
+                          salt = "easy-unlocker/v1/intake-x25519/",
+                          info = vault_id)[32]
+intake_pub  = X25519(intake_priv, basepoint)
+```
+
+`put` 信封的 HKDF info/AAD 绑定串是 `easy-unlocker/v1/put/<request_key>`，而不是服务器分配的 request_id；这让 CLI 可以一次提交请求，同时防止 Broker 把同一密文绑到另一笔 `request_key` 重放。批准端必须用 PendingView 里的 `request_key` 作为同一绑定串解封。
+
+`intake_pub` 的分发遵循 TOFU/pin：配对 grant 能带则带；老机器首次 GET 后本地保存。之后若 Broker 返回不同公钥，客户端必须 fail-closed，绝不能自动换 pin。注意配对 grant 只是分发便利——现有协议里 Broker 是 grant 的生成者，因此它不能单独充当抗主动恶意 Broker 的信任根；首次 pin 的高保证路径仍是在批准端核对短指纹。
+
+`mode=put` 批准后返回的是密封给请求 `seal_public_key` 的 `PutReceipt`（不含任何凭据值）：
+
+```json
+{
+  "v": 1,
+  "kind": "put_receipt",
+  "item": "android-google-services",
+  "field": "note",
+  "action": "added | updated | skipped",
+  "vault_rev": 7,
+  "lease_id": "32hex（可选）",
+  "lease_ttl": 2592000
+}
+```
+
+`lease_id` 与 `lease_ttl` 必须同时出现；`skipped` 不得签发租约。请求方申请 `--grant-lease` 时使用现有 `lease_mode="revocable"` + `lease_ttl` 请求字段，批准端仍在 `lease_grants` 中下发授权，Broker 只生成 `broker_share`；请求方本机已有原文，因此可以用与读取路径相同的 2-of-2 逻辑创建本地租约密文。
+
 #### 幂等续等（request_key）
 
 长轮询可能被代理 CONNECT 超时、断网、Wi-Fi 切换掐断。客户端给请求一个随机 `request_key` 后：
@@ -168,7 +225,7 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
 
 ```json
 { "status": "approved | denied | expired | failed",
-  "mode": "write|sign",
+  "mode": "write|sign|put",
   "payload": "v2.<b64 密文>",
   "request_id": "…",
   "message": "失败原因（可选）",
@@ -179,7 +236,7 @@ HTTP 码：approved→200，denied→403，expired→408，failed→503。`lease
 
 ### `PendingView`（GET /v1/device/pending 元素）
 
-Request 全字段（含 `lease_mode`）+ `request_id`、`received_at`、`expires_at`、`state`（waiting/deciding/…）、`device_id`/`device_name`（发起方设备）。**payload 与 broker_share 不在其中**——批准时才产出。
+Request 全字段（含 `lease_mode`、`put_payload`；`request_key` 仅在 mode=put 时随 pending 暴露，因为它是解封绑定 nonce）+ `request_id`、`received_at`、`expires_at`、`state`（waiting/deciding/…）、`device_id`/`device_name`（发起方设备）。`put_payload` 在这里是给批准端解封的 opaque 密文；**响应 payload 与 broker_share 不在其中**——批准时才产出。
 
 ### 决策签名
 
@@ -195,7 +252,7 @@ ct    = AES-256-GCM(key, nonce12, plaintext, aad = request_id)
 wire  = "v2." + b64url( eph_pub[32] | nonce[12] | ct )
 ```
 
-手机用请求里的 `seal_public_key` 封；只有持有对应一次性私钥的 CLI 进程能开。request_id 进 HKDF 和 AAD 双重绑定，换 request 重放失败。
+手机用请求里的 `seal_public_key` 封；只有持有对应一次性私钥的 CLI 进程能开。读取/签名响应的 request_id 进 HKDF 和 AAD 双重绑定，换 request 重放失败。`mode=put` 方向相反：CLI 用租户 `intake_pub` 封写入载荷，绑定串为 `easy-unlocker/v1/put/<request_key>`；批准端回执才恢复使用 `seal_public_key` + request_id 的常规方向。
 
 ### `v1.` securepayload（兼容路径）
 
@@ -212,13 +269,13 @@ wire  = "v2." + b64url( eph_pub[32] | nonce[12] | ct )
 
 ## 7. 推送与轮询
 
-- approver 注册 `push-token` 后，新请求触发 FCM：`{request_id, approve_sig, deny_sig}`，**只发同租户设备**；`#bundle` 请求不携带 `approve_sig`（禁用通知栏直批）
+- approver 注册 `push-token` 后，新请求触发 FCM：`{request_id, approve_sig, deny_sig}`，**只发同租户设备**；`#bundle` 与 `mode=put` 请求不携带 `approve_sig`（禁用通知栏直批）
 - 推送式接入触发 FCM：`{kind: "join", join_request_id, gateway}`（不向 FCM 传设备名或来源 IP），无通知栏直批签名，用户点进 App 核对 6 位 SAS 校验码（`SHA-256("eu-join/v2" | session | pub | broker_nonce)` 前 6 位十进制）后生物识别批准；同一链接下出现相同校验码或相同设备名的多条申请时，手机端显示警告提示
 - 落盘审计触发 FCM（方案 N2）：**data-only 高优推送**（`android.priority = "HIGH"`，不带 `notification` 块），`data` 仅含 `{kind: "disk_write", event_id, gateway}`，**零敏感路径/条目名/设备名经过 Google FCM**，由手机端凭 `GET /v1/device/disk-write-events/{id}` 拉取详情；每租户 10 次/分推送限流（超限事件仍入库）；落盘批准后 30 秒内若 CLI 未回报，Broker 闹钟自动生成 `status="unconfirmed"` 兜底事件并推送
 - 无 FCM 时 App 前台 3s 轮询 `GET /v1/device/pending` 与 `GET /v1/device/join-requests` 兜底
 
 ## 8. Broker 视野（威胁模型）
 
-**看得到**：item 名、批量请求的 `items`（env 名、条目名、栏名提示）、`lease_ttl`/`lease_mode`、租约元数据（条目/栏位/设备/过期时间/使用次数）与 256-bit `broker_share`、落盘审计记录（设备名/条目名/落盘路径/env_key/时间）、purpose、target 路径、requester 字符串、mode、设备名/id、推送接入申请的设备名/来源 IP/临时公钥、租户 UUID、时间戳、推送 token、vault 密文 blob 的存在/大小/更新时间（内容不可读，恢复码与解锁密码永不出端）。
-**看不到**：任何条目值、批量密封包里的明文值、请求端本地租约密文与 `local_share`（Broker 仅有 `broker_share` 在信息论上无法解开任何明文）、CA 私钥、证书明文（v2 密封后）、推送接入的 `join_id` 明文（仅存 SHA-256 哈希）与密封后的设备令牌、vault 内容。
+**看得到**：item 名、批量请求的 `items`（env 名、条目名、栏名提示）、`lease_ttl`/`lease_mode`、租约元数据（条目/栏位/设备/过期时间/使用次数）与 256-bit `broker_share`、落盘审计记录（设备名/条目名/落盘路径/env_key/时间）、purpose、target 路径、`put_payload` 密文与其长度、requester 字符串、mode、设备名/id、推送接入申请的设备名/来源 IP/临时公钥、租户 UUID、时间戳、推送 token、vault 密文 blob 的存在/大小/更新时间（内容不可读，恢复码与解锁密码永不出端）。
+**看不到**：任何条目值、批量密封包里的明文值、`put_payload` 解封后的写入明文、请求端本地租约密文与 `local_share`（Broker 仅有 `broker_share` 在信息论上无法解开任何明文）、CA 私钥、证书明文（v2 密封后）、推送接入的 `join_id` 明文（仅存 SHA-256 哈希）与密封后的设备令牌、vault 内容。
 **能作恶**：拖延/丢弃请求、发假推送（但没有有效 sig 就批不了东西；伪 approver 也只能批到假 pending）。机密性不依赖 broker 诚实。

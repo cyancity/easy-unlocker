@@ -13,6 +13,7 @@ const maxCertTTLSeconds = 86400
 const (
 	ModeSign  = "sign"
 	ModeWrite = "write"
+	ModePut   = "put"
 
 	// Field 指出这次要放出条目的哪一栏。空串 = 不指定，由批准端自己决定
 	// （与旧版行为一致）。
@@ -82,6 +83,10 @@ type Request struct {
 	// Items 仅在 item == "#bundle" 时非空，携带批量请求的变量与条目映射。
 	Items []BundleItem `json:"items,omitempty"`
 
+	// PutPayload 仅在 mode == "put" 时非空，是密封给租户 intake_pub 的 v2 boxpayload。
+	// Broker 只转发密文；明文形状见 PutPayload。
+	PutPayload string `json:"put_payload,omitempty"`
+
 	// LeaseTTL 请求的租约时长（秒）；0 表示仅这次。
 	// 未指定 lease_mode 时上限 28800（8 小时）；lease_mode="revocable" 时上限 2592000（30 天）。
 	LeaseTTL int `json:"lease_ttl,omitempty"`
@@ -97,8 +102,8 @@ func (r Request) Validate(maxTTL int) error {
 	if len(r.Item) > 256 {
 		return errors.New("item is too long")
 	}
-	if r.Mode != ModeSign && r.Mode != ModeWrite {
-		return fmt.Errorf("mode must be %q or %q", ModeSign, ModeWrite)
+	if r.Mode != ModeSign && r.Mode != ModeWrite && r.Mode != ModePut {
+		return fmt.Errorf("mode must be %q, %q or %q", ModeSign, ModeWrite, ModePut)
 	}
 	if strings.TrimSpace(r.Purpose) == "" {
 		return errors.New("purpose is required")
@@ -160,6 +165,38 @@ func (r Request) Validate(maxTTL int) error {
 	}
 	if err := validateBundleFields(r); err != nil {
 		return err
+	}
+	if r.Mode != ModePut && r.PutPayload != "" {
+		return errors.New("put_payload is only allowed for put mode")
+	}
+	if r.Mode == ModePut {
+		if IsReservedItemName(r.Item) {
+			return errors.New("put item cannot be a reserved name")
+		}
+		if len(r.RequestKey) < 16 || strings.TrimSpace(r.RequestKey) != r.RequestKey {
+			return errors.New("put mode requires a random request_key of at least 16 bytes")
+		}
+		if strings.TrimSpace(r.PutPayload) == "" {
+			return errors.New("put_payload is required for put mode")
+		}
+		if len(r.PutPayload) > MaxPutPayloadEnvelopeBytes {
+			return errors.New("put_payload is too long")
+		}
+		if !strings.HasPrefix(r.PutPayload, "v2.") {
+			return errors.New("put_payload must be a v2 boxpayload")
+		}
+		if r.Delivery != DeliveryEphemeral {
+			return errors.New("delivery must be ephemeral for put mode")
+		}
+		if strings.TrimSpace(r.SealPublicKey) == "" {
+			return errors.New("seal_public_key is required for put receipts")
+		}
+		if r.Target != "" || r.PublicKey != "" || r.SSHUser != "" || r.CertTTL != 0 || r.Field != "" {
+			return errors.New("put mode does not allow target, field, sign fields or cert_ttl")
+		}
+		if r.LeaseTTL > 0 && r.LeaseMode != LeaseModeRevocable {
+			return errors.New("put mode leases must be revocable")
+		}
 	}
 	// 服务端没有 CA：sign 只能由手机签发并密封回来，少了这两样请求永远批不下来。
 	if r.Mode == ModeSign {

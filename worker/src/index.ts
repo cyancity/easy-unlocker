@@ -5,9 +5,15 @@ import { sendFcm } from "./fcm";
 import { routeJoinRequest } from "./joinHttp";
 import type { RequesterAuth } from "./leaseHttp";
 import { routeLeaseRequest } from "./leaseHttp";
-import { ALLOWED_REQUEST_KEYS, isBundleItemName, normalizeBundleItems, validateRequest } from "./protocol";
+import {
+  ALLOWED_REQUEST_KEYS,
+  MAX_PUT_REQUEST_BODY_BYTES,
+  isBundleItemName,
+  normalizeBundleItems,
+  validateRequest,
+} from "./protocol";
 import { bearer, bearerToken, decisionSignature } from "./sign";
-import { handleVault } from "./vault";
+import { handleVault, handleVaultIntakeKey } from "./vault";
 
 export { BrokerState };
 
@@ -55,14 +61,25 @@ function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+const utf8Encoder = new TextEncoder();
+
+function byteLength(text: string): number {
+  return utf8Encoder.encode(text).length;
+}
+
 /** 对齐 Go 的 decodeJSON：限长、必须是单个 JSON 对象、拒绝未知字段。 */
 async function readJson(request: Request, allowed: string[]): Promise<any | null> {
   return readJsonLimit(request, allowed, MAX_BODY);
 }
 
-async function readJsonLimit(request: Request, allowed: string[], maxBytes: number): Promise<any | null> {
+async function readJsonLimitWithSize(
+  request: Request,
+  allowed: string[],
+  maxBytes: number,
+): Promise<{ body: any; bytes: number } | null> {
   const text = await request.text();
-  if (text.length > maxBytes) return null;
+  const bytes = byteLength(text);
+  if (bytes > maxBytes) return null;
   let body: any;
   try {
     body = JSON.parse(text);
@@ -71,7 +88,11 @@ async function readJsonLimit(request: Request, allowed: string[], maxBytes: numb
   }
   if (body === null || typeof body !== "object" || Array.isArray(body)) return null;
   for (const key of Object.keys(body)) if (!allowed.includes(key)) return null;
-  return body;
+  return { body, bytes };
+}
+
+async function readJsonLimit(request: Request, allowed: string[], maxBytes: number): Promise<any | null> {
+  return (await readJsonLimitWithSize(request, allowed, maxBytes))?.body ?? null;
 }
 
 async function callDo<T>(env: Env, path: string, body?: unknown): Promise<T> {
@@ -110,8 +131,13 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
     // 租户从发起方令牌反查：CLI 不传租户 id，伪造不了。
     tenant = authz.tenant || "default";
   }
-  const body = await readJson(request, ALLOWED_REQUEST_KEYS);
-  if (body === null) {
+  const decoded = await readJsonLimitWithSize(request, ALLOWED_REQUEST_KEYS, MAX_PUT_REQUEST_BODY_BYTES);
+  if (decoded === null) {
+    return json(400, { status: "invalid_request", message: "invalid request body" });
+  }
+  const body = decoded.body;
+  // 常规读取请求仍是 64KiB；只有 mode=put 的密封入库信封可以到 256KiB（对齐 Go broker）。
+  if (decoded.bytes > MAX_BODY && body.mode !== "put") {
     return json(400, { status: "invalid_request", message: "invalid request body" });
   }
   const maxTTL = numberVar(env.MAX_TTL_SECONDS, DEFAULT_MAX_TTL);
@@ -124,7 +150,7 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
   const receivedAt = Date.now();
   const itemName = String(body.item);
   const approveSig =
-    isBundleItemName(itemName)
+    isBundleItemName(itemName) || body.mode === "put"
       ? ""
       : await decisionSignature(env.EASY_UNLOCKER_DECISION_KEY, id, "approve");
   const record = {
@@ -142,6 +168,7 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
     sshUser: str(body.ssh_user).trim(),
     certTTL: typeof body.cert_ttl === "number" ? body.cert_ttl : 0,
     items: normalizeBundleItems(body.items),
+    putPayload: str(body.put_payload),
     leaseTTL: typeof body.lease_ttl === "number" ? body.lease_ttl : 0,
     leaseMode: str(body.lease_mode).trim(),
     deviceId,
@@ -479,6 +506,17 @@ async function requireApproverTenant(request: Request, env: Env): Promise<string
   return authz.ok ? (authz.tenant ?? "default") : null;
 }
 
+/** 任意已配对设备（requester/approver）的租户与角色：intake_pub 是公钥，requester 也需 GET。 */
+async function requirePairedDevice(request: Request, env: Env): Promise<{ tenant: string; role: string } | null> {
+  const deviceToken = bearerToken(request.headers.get("authorization"));
+  if (deviceToken === "") return null;
+  const authz = await callDo<{ ok: boolean; tenant?: string; role?: string }>(env, "/device-authorized", {
+    deviceToken,
+  });
+  if (!authz.ok) return null;
+  return { tenant: authz.tenant || "default", role: authz.role ?? "approver" };
+}
+
 async function requireRequesterDevice(request: Request, env: Env): Promise<RequesterAuth | null> {
   const deviceToken = bearerToken(request.headers.get("authorization"));
   if (deviceToken === "") return null;
@@ -543,6 +581,13 @@ export default {
       if (path === "/v1/vault") {
         return await handleVault(request, {
           requireApproverTenant: (req) => requireApproverTenant(req, env),
+          callDo: <T>(doPath: string, body: unknown) => callDo<T>(env, doPath, body),
+          readJsonLimit,
+        });
+      }
+      if (path === "/v1/vault/intake-key") {
+        return await handleVaultIntakeKey(request, {
+          requireDevice: (req) => requirePairedDevice(req, env),
           callDo: <T>(doPath: string, body: unknown) => callDo<T>(env, doPath, body),
           readJsonLimit,
         });

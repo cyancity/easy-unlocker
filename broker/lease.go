@@ -140,7 +140,7 @@ func checkDecisionLeaseGrantsEligibility(decision string, deviceOK bool, req pro
 	if !deviceOK {
 		return http.StatusForbidden, "approver device token required for lease_grants"
 	}
-	if req.Mode != protocol.ModeWrite || req.Delivery != protocol.DeliveryEphemeral || req.Item == protocol.ReservedListItem || deviceID == "" {
+	if (req.Mode != protocol.ModeWrite && req.Mode != protocol.ModePut) || req.Delivery != protocol.DeliveryEphemeral || req.Item == protocol.ReservedListItem || deviceID == "" {
 		return http.StatusBadRequest, "request not eligible for lease_grants"
 	}
 	if strings.TrimSpace(req.SealPublicKey) == "" || !strings.HasPrefix(payload, "v2.") {

@@ -14,6 +14,12 @@ export const LEASE_MODE_NO_DISK = "no_disk";
 export const MAX_LEASE_GRANTS = MAX_BUNDLE_ITEMS;
 export const MAX_DISK_WRITE_PATH_BYTES = 4096;
 export const MAX_ENV_NAME_LEN = 128;
+export const MAX_PUT_PLAINTEXT_BYTES = 128 * 1024;
+export const MAX_PUT_PAYLOAD_ENVELOPE_BYTES = 192 * 1024;
+export const MAX_PUT_REQUEST_BODY_BYTES = 256 * 1024;
+export const MAX_PUT_ALIASES = 8;
+export const PUT_PAYLOAD_VERSION = 1;
+export const PUT_PAYLOAD_KIND = "put";
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const LEASE_ID_RE = /^[0-9a-f]{32}$/;
@@ -35,6 +41,7 @@ export const ALLOWED_REQUEST_KEYS = [
   "seal_public_key",
   "request_key",
   "items",
+  "put_payload",
   "lease_ttl",
   "lease_mode",
 ];
@@ -100,7 +107,7 @@ export function validateRequest(body: unknown, maxTTL: number): string {
   }
 
   const modeF = optStr(obj.mode);
-  if (!modeF.ok || (modeF.value !== "sign" && modeF.value !== "write")) return "mode is invalid";
+  if (!modeF.ok || (modeF.value !== "sign" && modeF.value !== "write" && modeF.value !== "put")) return "mode is invalid";
 
   const purposeF = optStr(obj.purpose);
   if (!purposeF.ok) return "purpose must be a string";
@@ -141,6 +148,9 @@ export function validateRequest(body: unknown, maxTTL: number): string {
 
   const reqKeyF = optStr(obj.request_key);
   if (!reqKeyF.ok || utf8Bytes(reqKeyF.value) > 128) return "request_key is invalid";
+
+  const putPayloadF = optStr(obj.put_payload);
+  if (!putPayloadF.ok) return "put_payload must be a string";
 
   const certTtlF = optInt(obj.cert_ttl);
   if (!certTtlF.ok || certTtlF.value < 0 || certTtlF.value > 86400) {
@@ -209,6 +219,25 @@ export function validateRequest(body: unknown, maxTTL: number): string {
     }
   }
 
+  if (modeF.value !== "put" && putPayloadF.value !== "") return "put_payload is only allowed for put mode";
+  if (modeF.value === "put") {
+    if (isReservedItemName(rawItem)) return "put item cannot be a reserved name";
+    if (utf8Bytes(reqKeyF.value) < 16 || reqKeyF.value.trim() !== reqKeyF.value) {
+      return "put mode requires a random request_key of at least 16 bytes";
+    }
+    if (putPayloadF.value.trim() === "") return "put_payload is required for put mode";
+    if (utf8Bytes(putPayloadF.value) > MAX_PUT_PAYLOAD_ENVELOPE_BYTES) return "put_payload is too long";
+    if (!putPayloadF.value.startsWith("v2.")) return "put_payload must be a v2 boxpayload";
+    if (deliveryF.value !== "ephemeral") return "delivery must be ephemeral for put mode";
+    if (sealPubF.value.trim() === "") return "seal_public_key is required for put receipts";
+    if (targetF.value !== "" || pubKeyF.value !== "" || sshUserF.value !== "" || certTtlF.value !== 0 || fieldF.value !== "") {
+      return "put mode does not allow target, field, sign fields or cert_ttl";
+    }
+    if (leaseTtlF.value > 0 && leaseModeF.value !== LEASE_MODE_REVOCABLE) {
+      return "put mode leases must be revocable";
+    }
+  }
+
   if (modeF.value === "sign") {
     if (pubKeyF.value.trim() === "") return "public_key is required for sign";
     if (sealPubF.value.trim() === "") return "seal_public_key is required for sign";
@@ -230,10 +259,10 @@ export function normalizeBundleItems(raw: unknown): BundleItem[] | undefined {
   });
 }
 
-/** 批量请求禁用通知栏直达批准（必须打开 App 看清单后生物识别）。 */
-export function allowsDirectSigApproval(item: string, decision: string): boolean {
-  if (decision === "approve" && isBundleItemName(item)) return false;
-  return true;
+/** 批量请求禁用通知栏直达批准；put 因 Broker 看不见新增/覆盖也必须进 App 生物识别。 */
+export function allowsDirectSigApproval(item: string, decision: string, mode = ""): boolean {
+  if (decision !== "approve") return true;
+  return !isBundleItemName(item) && mode !== "put";
 }
 
 export interface PendingViewInput {
@@ -253,10 +282,12 @@ export interface PendingViewInput {
   sshUser: string;
   certTTL: number;
   items?: BundleItem[];
+  putPayload?: string;
   leaseTTL?: number;
   leaseMode?: string;
   deviceId: string;
   deviceName: string;
+  requestKey?: string;
 }
 
 export function buildPendingView(record: PendingViewInput) {
@@ -278,10 +309,12 @@ export function buildPendingView(record: PendingViewInput) {
     ssh_user: record.sshUser || undefined,
     cert_ttl: record.certTTL || undefined,
     items: record.items && record.items.length > 0 ? record.items : undefined,
+    put_payload: record.putPayload || undefined,
     lease_ttl: record.leaseTTL || undefined,
     lease_mode: record.leaseMode || undefined,
     device_id: record.deviceId || undefined,
     device_name: record.deviceName || undefined,
+    request_key: record.mode === "put" ? record.requestKey || undefined : undefined,
   };
 }
 
@@ -391,7 +424,7 @@ export function checkDecisionLeaseGrantsEligibility(p: {
 }): { ok: true } | { ok: false; status: number; reason: string } {
   if (p.decision !== "approve") return { ok: false, status: 400, reason: "lease_grants only allowed on approve" };
   if (!p.deviceOK) return { ok: false, status: 403, reason: "approver device token required for lease_grants" };
-  if (p.mode !== "write" || p.delivery !== "ephemeral" || p.item === RESERVED_LIST_ITEM || p.deviceId === "") {
+  if ((p.mode !== "write" && p.mode !== "put") || p.delivery !== "ephemeral" || p.item === RESERVED_LIST_ITEM || p.deviceId === "") {
     return { ok: false, status: 400, reason: "request not eligible for lease_grants" };
   }
   if (p.sealPublicKey === "" || !p.payload.startsWith("v2.")) {

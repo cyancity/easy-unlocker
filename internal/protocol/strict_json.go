@@ -127,6 +127,7 @@ var allowedRequestKeys = map[string]bool{
 	"seal_public_key": true,
 	"request_key":     true,
 	"items":           true,
+	"put_payload":     true,
 	"lease_ttl":       true,
 	"lease_mode":      true,
 }
@@ -160,6 +161,7 @@ func DecodeRequestJSON(raw []byte) (Request, error) {
 		{"ssh_user", &req.SSHUser},
 		{"seal_public_key", &req.SealPublicKey},
 		{"request_key", &req.RequestKey},
+		{"put_payload", &req.PutPayload},
 		{"lease_mode", &req.LeaseMode},
 	}
 	for _, b := range strBindings {

@@ -1,0 +1,187 @@
+{
+  "max_ttl": 3600,
+  "cases": [
+    {
+      "name": "valid_put",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
+      },
+      "expect_ok": true
+    },
+    {
+      "name": "valid_put_revocable_lease",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4",
+        "lease_mode": "revocable",
+        "lease_ttl": 2592000
+      },
+      "expect_ok": true
+    },
+    {
+      "name": "reject_put_missing_receipt_seal_key",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v2.AAAA"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_put_missing_payload",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_put_non_v2_payload",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v1.AAAA"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_put_missing_request_key",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_put_file_delivery",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "file",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_put_with_outer_field",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4",
+        "field": "password"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_put_with_target",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4",
+        "target": "/tmp/x"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_put_reserved_item",
+      "body": {
+        "item": "#bundle",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_put_legacy_lease",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4",
+        "lease_ttl": 60
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_write_with_put_payload",
+      "body": {
+        "item": "openai",
+        "mode": "write",
+        "purpose": "read credential",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"
+      },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_put_unknown_request_field",
+      "body": {
+        "item": "android-google-services",
+        "mode": "put",
+        "purpose": "store Firebase config",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "request_key": "0123456789abcdef",
+        "put_payload": "v2.AAAA",
+        "seal_public_key": "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4",
+        "value": "plaintext-must-never-be-here"
+      },
+      "expect_ok": false
+    }
+  ]
+}

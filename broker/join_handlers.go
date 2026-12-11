@@ -130,7 +130,7 @@ func (s *Server) handlePairJoin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid join parameters"})
 		return
 	}
-	if _, err := boxpayload.ParsePublic(pubStr); err != nil || isLowOrderX25519Key(pubStr) {
+	if _, err := boxpayload.ParsePublic(pubStr); err != nil || !protocol.IsValidX25519PublicKey(pubStr) {
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid public key"})
 		return
 	}
@@ -391,7 +391,7 @@ func (s *Server) handleDeviceJoinDecision(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "pub_mismatch", Message: "public key mismatch"})
 		return
 	}
-	if isLowOrderX25519Key(rec.Pub) {
+	if !protocol.IsValidX25519PublicKey(rec.Pub) {
 		s.join.mu.Unlock()
 		writeJSON(w, http.StatusBadRequest, protocol.Response{Status: "invalid_request", Message: "invalid public key"})
 		return
@@ -426,11 +426,15 @@ func (s *Server) handleDeviceJoinDecision(w http.ResponseWriter, r *http.Request
 	s.mu.Lock()
 	dev := s.newDeviceLocked(recName, deviceRoleRequester)
 	dev.Tenant = tenant
-	grant, err := json.Marshal(map[string]string{
+	grantFields := map[string]string{
 		"device_token": token,
 		"role":         deviceRoleRequester,
 		"name":         dev.Name,
-	})
+	}
+	if intake, ok := s.intakeKeys[tenant]; ok {
+		grantFields["intake_pub"] = intake.IntakePub
+	}
+	grant, err := json.Marshal(grantFields)
 	if err != nil {
 		s.mu.Unlock()
 		revertPending()

@@ -1,0 +1,27 @@
+# WIP: agent 凭据写入协议与双 Broker（分支: cyancity/eu-put-protocol）
+
+## 需求与意图
+让已绑定机器上的 agent 能把单条/文件型凭据端到端加密写入保险库：Broker 只见密文，新增条目免人工批准并给手机审计推送，覆盖已有条目必须进 App 生物识别确认。本 PR 只落地协议面、Go broker 与 CF worker 双实现，不改 CLI/Desktop/Android 审批界面。
+
+## 上下文与依赖
+- 原始基准：`origin/main` f6e88db；上游 `internal/vaultwrite` 与 Desktop AddItem/UpdateItem 已合入 57dca03，后续 PR rebase 后复用，不在本 PR 修改 `internal/vaultwrite`。
+- 双实现规则：Go broker 与 CF worker 同步；协议文档与 `docs/PARITY.md` 同步。
+
+## 当前状态
+- [x] `mode=put` 请求线格式、`PutPayload`/`PutReceipt`、128KiB 原文 / 192KiB 信封 / 256KiB put 请求体上限与 strict JSON。
+- [x] `internal/vaultfile.DeriveIntakeKey`（HKDF 静态测试向量）。
+- [x] `/v1/vault/intake-key` 双实现：同租户 requester GET，approver PUT/POST；Go 持久化到 `<vaultFile>.intake-keys.json`，worker 落 DO storage；公钥要求 canonical base64url 且非低阶点。
+- [x] pending 转发 `put_payload` + request_key（仅 put 暴露），put 禁 approve sig 直批，密封 receipt 回传，`lease_grants` 资格扩展到 mode=put。
+- [x] pair offer 与 join request 的 E2E grant 在租户已有 intake key 时携带 `intake_pub`，作为首轮 pin 输入（不是抗主动恶意 Broker 的独立信任根）。
+- [x] Go broker 与 worker 单测/parity fixture；worker typecheck。
+- [ ] 待办：rebase 到 57dca03 后最终测试、提交、开 PR 并盯 CI。
+
+## 下一步（接手指南）
+先跑 `git status` 确认分支；Go 测试用 docker 镜像 `eu-go-test:local`，重命令套 `/home/ubuntu/handoff-files/heavy.sh`；worker 测试在 `worker/` 下 `npm test` 与 `npm run typecheck`（本机 npm remote tarball 被禁时可临时 symlink 其它 worktree 的相同 lockfile node_modules，勿提交）。
+
+## 决策记录
+- 2026-12-11: `mode=put` 复用客户端随机 `request_key` 作为 boxpayload 绑定，避免为拿 request_id 增加两阶段协议。
+- 2026-12-11: 所有 `mode=put` 禁止通知栏 approve sig 直批；新增条目的“免批准”由后续批准端自动写入器完成，Broker 不解密也无法区分新增/覆盖。
+- 2026-12-11: `seal_public_key` 在 put 中必填，但用途不是接收凭据明文，而是接收不含 value 的 `PutReceipt`（action/vault_rev/lease_id），让 `--on-conflict skip` 与 `--grant-lease` 有明确回执。
+- 2026-12-11: 新增写入的“中转”不另做 W2 收件箱/配额：复用现有长轮询 pending 与 `request_key` 幂等重连，由在线 Desktop/Android 自动写入器处理；Go broker 重启或无人上线时仍会丢/超时，这是有意的简单取舍，后续 PR 描述需写明。
+- 2026-12-11: `kind=vault_write` data-only 审计推送不在本协议 PR 里做，避免继续膨胀；紧随其后的 broker 小 PR 先落地双端事件与推送接口，再由批准端写入集成调用。
