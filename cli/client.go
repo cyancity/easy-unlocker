@@ -7,12 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,21 +35,73 @@ type Settings struct {
 	NoProxy bool
 }
 
-// ParseLeaseDuration 解析租约时长字符串（如 "15m"、"2h"、"8h"、"0"），上限 8 小时。
+// ParseLeaseDuration 解析旧版不可吊销租约时长字符串（如 "15m"、"2h"、"8h"、"0"），上限 8 小时。
+// 如需支持 30 天可吊销租约（如 "1d"、"7d"、"30d"），请传 leaseMode=protocol.LeaseModeRevocable 调用 ParseLeaseDurationWithMode。
 func ParseLeaseDuration(raw string) (int, error) {
+	return ParseLeaseDurationWithMode(raw, "")
+}
+
+// ParseLeaseDurationWithMode 按 leaseMode 解析租约时长：
+//   - leaseMode == "revocable"：支持 "1d"/"7d"/"30d" 与标准时长，上限 30 天（2592000 秒）
+//   - leaseMode == ""（旧路径）：上限 8 小时（28800 秒）
+func ParseLeaseDurationWithMode(raw, leaseMode string) (int, error) {
+	if leaseMode != "" && leaseMode != protocol.LeaseModeRevocable {
+		return 0, errors.New("无效的租约模式")
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "0" || trimmed == "0s" || strings.EqualFold(trimmed, "once") {
 		return 0, nil
 	}
-	d, err := time.ParseDuration(trimmed)
+	d, err := parseDurationWithDays(trimmed)
 	if err != nil || d < 0 || d%time.Second != 0 {
+		if leaseMode == protocol.LeaseModeRevocable {
+			return 0, errors.New("租约时长格式无效（示例：15m、2h、8h、7d、30d，或 0 表示仅这次）")
+		}
 		return 0, errors.New("租约时长格式无效（示例：15m、2h、8h，或 0 表示仅这次）")
 	}
 	sec := int(d / time.Second)
-	if sec > protocol.MaxLeaseTTLSeconds {
+	maxSec := protocol.MaxLeaseTTLSeconds
+	if leaseMode == protocol.LeaseModeRevocable {
+		maxSec = protocol.MaxRevocableLeaseTTLSeconds
+	}
+	if sec > maxSec {
+		if leaseMode == protocol.LeaseModeRevocable {
+			return 0, errors.New("可吊销租约时长不能超过 30d（2592000 秒）")
+		}
 		return 0, errors.New("租约时长不能超过 8h（28800 秒）")
 	}
 	return sec, nil
+}
+
+func parseDurationWithDays(raw string) (time.Duration, error) {
+	if strings.HasPrefix(raw, "-") || strings.HasPrefix(raw, "+") {
+		return 0, errors.New("negative duration")
+	}
+	idx := strings.IndexByte(raw, 'd')
+	if idx < 0 {
+		return time.ParseDuration(raw)
+	}
+	dayPart := raw[:idx]
+	rest := raw[idx+1:]
+	if dayPart == "" || strings.ContainsAny(dayPart, " \t.+-") {
+		return 0, errors.New("invalid day duration")
+	}
+	days, err := strconv.ParseUint(dayPart, 10, 32)
+	if err != nil || days > 3650 {
+		return 0, errors.New("invalid day count")
+	}
+	total := time.Duration(days) * 24 * time.Hour
+	if rest == "" {
+		return total, nil
+	}
+	if strings.HasPrefix(rest, "-") || strings.HasPrefix(rest, "+") || strings.ContainsRune(rest, 'd') {
+		return 0, errors.New("invalid duration remainder")
+	}
+	tail, err := time.ParseDuration(rest)
+	if err != nil || tail < 0 {
+		return 0, errors.New("invalid duration remainder")
+	}
+	return total + tail, nil
 }
 
 func LoadSettings(configPath string) (Settings, error) {
@@ -116,7 +170,7 @@ func loadConfigFile(path string, settings *Settings) error {
 		case "requester":
 			settings.Requester = value
 		case "lease":
-			sec, err := ParseLeaseDuration(value)
+			sec, err := ParseLeaseDurationWithMode(value, protocol.LeaseModeRevocable)
 			if err != nil {
 				return err
 			}
@@ -199,10 +253,25 @@ func (c Client) Request(ctx context.Context, request protocol.Request) (protocol
 		}
 		request.RequestKey = key
 	}
+	downgraded := false
 	for {
-		result, err := c.doRequest(ctx, request)
+		result, statusCode, err := c.doRequest(ctx, request)
+		// 仅当老 Broker 返回 400 且明确拒收未知字段/请求体时，去 lease_mode 并将 lease_ttl 钳制至 8h 重试一次。
+		if statusCode == http.StatusBadRequest && err == nil && request.LeaseMode != "" && !downgraded && isOldBrokerLeaseMode400(result) {
+			downgraded = true
+			request.LeaseMode = ""
+			if request.LeaseTTL > protocol.MaxLeaseTTLSeconds {
+				request.LeaseTTL = protocol.MaxLeaseTTLSeconds
+			}
+			fmt.Fprintln(os.Stderr, "easyGet: Broker 不支持可吊销租约参数，已自动降级为旧协议（租约上限 8h）")
+			continue
+		}
 		if err == nil {
 			return result, nil
+		}
+		// 非 2xx/5xx 的客户端错误（如代理非 JSON 400）不属于传输断线，直接返回不盲目重试。
+		if statusCode >= http.StatusBadRequest && statusCode < http.StatusInternalServerError {
+			return protocol.Response{}, err
 		}
 		// 只有传输层错误才重连：服务端明确返回的失败响应（如批准被拒）原样返回。
 		// ctx 到期（TTL 用完/用户取消）就不再续了。
@@ -214,35 +283,43 @@ func (c Client) Request(ctx context.Context, request protocol.Request) (protocol
 	}
 }
 
-func (c Client) doRequest(ctx context.Context, request protocol.Request) (protocol.Response, error) {
+func isOldBrokerLeaseMode400(result protocol.Response) bool {
+	if result.Status != "invalid_request" {
+		return false
+	}
+	msg := strings.ToLower(result.Message)
+	return strings.Contains(msg, "invalid request body") || strings.Contains(msg, "lease_mode")
+}
+
+func (c Client) doRequest(ctx context.Context, request protocol.Request) (protocol.Response, int, error) {
 	body, err := json.Marshal(request)
 	if err != nil {
-		return protocol.Response{}, errors.New("无法编码请求")
+		return protocol.Response{}, 0, errors.New("无法编码请求")
 	}
 	url := strings.TrimRight(c.BrokerURL, "/") + "/v1/request"
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return protocol.Response{}, errors.New("无法连接 Broker")
+		return protocol.Response{}, 0, errors.New("无法连接 Broker")
 	}
 	httpRequest.Header.Set("Authorization", "Bearer "+c.PairingToken)
 	httpRequest.Header.Set("Content-Type", "application/json")
 	response, err := c.httpClient().Do(httpRequest)
 	if err != nil {
-		return protocol.Response{}, err
+		return protocol.Response{}, 0, err
 	}
 	defer response.Body.Close()
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody))
 	if err != nil {
-		return protocol.Response{}, errors.New("无法读取 Broker 响应")
+		return protocol.Response{}, response.StatusCode, errors.New("无法读取 Broker 响应")
 	}
 	var result protocol.Response
 	if err := json.Unmarshal(responseBody, &result); err != nil {
-		return protocol.Response{}, errors.New("Broker 返回了无效响应")
+		return protocol.Response{}, response.StatusCode, errors.New("Broker 返回了无效响应")
 	}
 	if result.Status == "" {
-		return protocol.Response{}, errors.New("Broker 响应缺少状态")
+		return protocol.Response{}, response.StatusCode, errors.New("Broker 响应缺少状态")
 	}
-	return result, nil
+	return result, response.StatusCode, nil
 }
 
 func (c Client) Ping(ctx context.Context) error {
