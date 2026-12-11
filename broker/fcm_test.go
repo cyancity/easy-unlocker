@@ -64,3 +64,46 @@ func TestFCMPayloadOmitsEmptyGateway(t *testing.T) {
 		t.Fatal("gateway should be omitted when not configured")
 	}
 }
+
+func TestFCMPayloadDiskWriteDataOnly(t *testing.T) {
+	raw, err := json.Marshal(fcmPayloadForNotification("fcm-tok-1", Notification{
+		Kind:    "disk_write",
+		EventID: "ev-123",
+	}, "https://broker.example.com/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	msg := payload["message"].(map[string]any)
+	if _, hasNotif := msg["notification"]; hasNotif {
+		t.Fatalf("disk_write FCM must be data-only (no notification block): %s", string(raw))
+	}
+	android := msg["android"].(map[string]any)
+	if android["priority"] != "HIGH" {
+		t.Fatalf("android.priority=%v, want HIGH", android["priority"])
+	}
+	if _, hasAndroidNotif := android["notification"]; hasAndroidNotif {
+		t.Fatalf("disk_write FCM must not contain android.notification: %s", string(raw))
+	}
+	data := msg["data"].(map[string]any)
+	if data["kind"] != "disk_write" || data["event_id"] != "ev-123" || data["gateway"] != "https://broker.example.com" {
+		t.Fatalf("unexpected disk_write data: %#v", data)
+	}
+	if len(data) != 3 {
+		t.Fatalf("disk_write data must only contain kind/event_id/gateway, got %#v", data)
+	}
+
+	rawNoGW, err := json.Marshal(fcmPayloadForNotification("fcm-tok-1", Notification{
+		Kind:    "disk_write",
+		EventID: "ev-456",
+	}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawNoGW), "gateway") {
+		t.Fatalf("empty gateway must be omitted: %s", string(rawNoGW))
+	}
+}
