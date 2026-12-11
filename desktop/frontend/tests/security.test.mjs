@@ -227,3 +227,130 @@ test("核对字典：变量名叫 toString、constructor、__proto__ 时不误�
   assert.deepEqual(errors, []);
   await context.close();
 });
+
+test("XSS 探针：恶意设备名、条目名、落盘路径只当文字显示，不执行脚本、不生成节点", async () => {
+  const evil = '<img src=x onerror="window.__pwn=1"><script>window.__pwn=2</script>';
+  const evilAttr = '" onmouseover="window.__pwn=3" data-x="';
+  const { page, context } = await openApp(browser, {
+    mock: {},
+  });
+  await page.evaluate(({ evil, evilAttr }) => {
+    const exp = new Date(Date.now() + 20 * 86400e3).toISOString();
+    window.go.main.App.Leases = async () => [
+      { id: "c".repeat(32), device_id: evilAttr, device_name: evil, item: evil, vault_item: evilAttr + evil, field: evil, mode: "no_disk", expires_at: exp, last_used_at: evil, use_count: evil },
+      { id: "d".repeat(32), device_id: "", device_name: "", item: "<b>x</b>", field: "note", mode: "no_disk", expires_at: "not-a-date", use_count: 1 },
+    ];
+    window.go.main.App.DiskWriteEvents = async () => [
+      { id: evil, request_id: "r", device_name: evil, item: evilAttr, path: "/tmp/" + evil, env_key: evil, status: evil, approved_at: exp, created_at: exp, written_at: evil },
+    ];
+    window.go.main.App.Devices = async () => [{ id: "d1", name: "主力机", role: "approver", current: true }];
+  }, { evil, evilAttr });
+  await nav(page, "devices");
+  await page.waitForSelector(".lease-group");
+  await page.waitForSelector(".dw-row");
+  await page.locator(".lease-row .t1").first().hover();
+  const r = await injected(page, "#page-devices");
+  assert.deepEqual(r, { imgs: 0, attrs: [], pwn: null });
+  assert.equal(await page.locator("#page-devices script, #page-devices b").count(), 0);
+  const text = await page.locator("#page-devices").innerText();
+  assert.ok(text.includes('<img src=x onerror="window.__pwn=1">'), "恶意设备名应原样当文字显示");
+  assert.ok(text.includes("/tmp/<img src=x"), "恶意路径应原样当文字显示");
+  assert.match(text, /未知设备/);
+  assert.match(text, /到期时间未知/);
+  // 吊销确认框里的设备名也只当文字。
+  await page.locator(".lease-revoke-all").first().click();
+  const dlg = await page.evaluate(() => ({ imgs: document.querySelectorAll("#dialog-root img, #dialog-root script").length, text: document.querySelector("#dialog-root").innerText }));
+  assert.equal(dlg.imgs, 0);
+  assert.ok(dlg.text.includes("<img src=x"));
+  await page.click('#dialog-root [data-act="cancel"]');
+  assert.equal(await page.evaluate(() => window.__pwn ?? null), null);
+  await context.close();
+});
+
+test("XSS 探针：审批卡的恶意租约档位和条目名不注入节点，越界档位被丢弃", async () => {
+  const { page, context } = await openApp(browser, {});
+  await page.evaluate(async () => {
+    const exp = new Date(Date.now() + 180e3).toISOString();
+    const evil = '<img src=x onerror="window.__pwn=9">';
+    window.go.main.App.Pending = async () => [{
+      request_id: "x1", item: evil, mode: "write", delivery: "ephemeral", ttl: 300, expires_at: exp, requester: evil, purpose: evil, lease_ttl: 7200, lease_mode: "revocable",
+      card: { kind: "single", title: evil, delivery_kind: "memory", lease_ttl: 7200, approvable: true, revocable: true,
+        lease_options: [{ ttl: 0, label: evil }, { ttl: '7200" onclick="window.__pwn=8', label: evil }, { ttl: 7200, label: evil }, { ttl: 2592000, label: "30 天" }, { ttl: -1 }, { ttl: 1.5 }], highlights: [] },
+    }];
+    await refreshPending();
+  });
+  await page.waitForSelector(".req-card .lease-opt");
+  const r = await injected(page, "#page-approve");
+  assert.deepEqual(r, { imgs: 0, attrs: [], pwn: null });
+  assert.deepEqual(await page.locator(".lease-opt").allInnerTexts(), ["仅这次", "2 小时"], "超过请求上限、非整数和负数档位都要丢掉，文字按秒数重算");
+  await context.close();
+});
+
+test("锁库：立即清空并藏起租约、落盘记录和设备列表", async () => {
+  const { page, context } = await openApp(browser, {});
+  await nav(page, "devices");
+  await page.waitForSelector(".lease-group");
+  await page.waitForSelector(".dw-row");
+  await page.evaluate(async () => { await window.go.main.App.Lock(); window.__mockEmit("vault:locked"); });
+  const left = await page.evaluate(() => ({
+    lease: document.getElementById("lease-list").childElementCount,
+    dw: document.getElementById("dw-list").childElementCount,
+    dev: document.getElementById("device-list").childElementCount,
+    leaseHidden: document.getElementById("lease-sec").hidden,
+    dwHidden: document.getElementById("dw-sec").hidden,
+    text: document.getElementById("page-devices").textContent,
+  }));
+  assert.deepEqual([left.lease, left.dw, left.dev, left.leaseHidden, left.dwHidden], [0, 0, 0, true, true]);
+  assert.doesNotMatch(left.text, /OPENAI_API_KEY|sellerpen\/\.env|构建服务器/);
+  await context.close();
+});
+
+test("锁库竞态：锁前在途的 Leases / DiskWriteEvents 在锁库后才返回，也绝不回写页面", async () => {
+  const { page, context } = await openApp(browser, {});
+  await page.evaluate(() => {
+    window.__late = {};
+    window.go.main.App.Leases = () => new Promise((r) => { window.__late.leases = r; });
+    window.go.main.App.DiskWriteEvents = () => new Promise((r) => { window.__late.dw = r; });
+  });
+  await nav(page, "devices");
+  await page.waitForFunction(() => window.__late.leases && window.__late.dw);
+  await page.evaluate(async () => { await window.go.main.App.Lock(); window.__mockEmit("vault:locked"); });
+  await page.waitForTimeout(100);
+  await page.evaluate(() => {
+    const exp = new Date(Date.now() + 5 * 86400e3).toISOString();
+    window.__late.leases([{ id: "e".repeat(32), device_id: "d9", device_name: "迟到的机器", item: "LATE_SECRET_NAME", field: "password", mode: "no_disk", expires_at: exp, use_count: 1 }]);
+    window.__late.dw([{ id: "x", device_name: "迟到的机器", item: "LATE_SECRET_NAME", path: "/srv/late/.env", status: "confirmed", created_at: exp }]);
+  });
+  await page.waitForTimeout(200);
+  const left = await page.evaluate(() => ({
+    lease: document.getElementById("lease-list").childElementCount,
+    dw: document.getElementById("dw-list").childElementCount,
+    text: document.body.textContent,
+  }));
+  assert.equal(left.lease, 0);
+  assert.equal(left.dw, 0);
+  assert.doesNotMatch(left.text, /LATE_SECRET_NAME|迟到的机器|\/srv\/late/);
+  await context.close();
+});
+
+test("吊销失败：保留租约列表和吊销按钮，方便直接重试", async () => {
+  const { page, context } = await openApp(browser, {});
+  // 网关短暂不可达：吊销和随后的列表刷新都会失败。
+  await page.evaluate(() => {
+    window.go.main.App.RevokeLease = () => {
+      window.go.main.App.Leases = () => Promise.reject(new Error("网关不可达"));
+      return Promise.reject(new Error("网关不可达"));
+    };
+  });
+  await nav(page, "devices");
+  await page.waitForSelector(".lease-row");
+  const before = await page.locator(".lease-row").count();
+  await page.click('.lease-row button[aria-label="吊销 OPENAI_API_KEY"]');
+  await page.click('#dialog-root [data-act="ok"]');
+  await page.waitForFunction(() => /网关不可达/.test(document.getElementById("toast-root").textContent));
+  await page.waitForTimeout(150);
+  assert.equal(await page.locator(".lease-row").count(), before);
+  assert.equal(await page.locator('.lease-row button[aria-label="吊销 OPENAI_API_KEY"]').count(), 1);
+  assert.equal(await page.locator("#lease-list .lease-note").count(), 0);
+  await context.close();
+});

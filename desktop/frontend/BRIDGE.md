@@ -32,8 +32,20 @@
 | restorePickFile | `RestorePickFile` | 无 | `{label, updated_at, count}` 或 null | 不显示「导入备份文件」 |
 | bioAvailable | `BiometricAvailable` | 无 | bool | 只要有 bioEnable 就当可用 |
 | bioEnable | `EnableBiometricUnlock` | 无 | 无 | 跳过 Windows Hello 这一步 |
+| approveLease | `ApproveWithLease` | requestID, item, field, leaseTTL（秒，0 = 仅这次；可吊销请求只能取卡片 `lease_options` 里的档位） | 无；可吊销且 >0 时后端生成 32 位小写十六进制 `lease_id`，同时写进 E2E 密封的 `BundlePayload` 和 `lease_grants` | 审批卡不显示免认证时长，照旧调 `Approve`（可吊销请求只放这一次） |
+| leases | `Leases` | 无 | `[{id, device_id, device_name, item, vault_item, field, mode, created_at, expires_at, last_used_at, use_count}]`（永不含 `broker_share`） | 设备页不显示「已授权租约」 |
+| revokeLease | `RevokeLease` | id（32 位小写十六进制） | 实际吊销条数 | 同 leases |
+| revokeDeviceLeases | `RevokeDeviceLeases` | deviceID | 实际吊销条数（设备本身不撤销） | 同 leases |
+| diskWrites | `DiskWriteEvents` | 无 | `[{id, request_id, device_name, item, path, env_key, status(confirmed\|unconfirmed), approved_at, written_at, created_at}]`，最近 7 天最多 50 条 | 设备页不显示「近期落盘记录」 |
 
 事件：`import:progress`，载荷 `{stage(files\|names\|config\|repos\|infer), env_files, key_files, vars, config, repos_total, repos_done, sent}`，字段可缺省；`vault:changed`，库内容变了时前端重拉条目。
+
+## 待批卡片（`Pending` 每条的 `card`）
+
+`kind`、`title`、`delivery_kind`（memory 或 disk）、`target`、`lease_ttl`、`bundle_items`、`approvable`、`block_reason`、`highlights`。
+可吊销租约（第三期）新增：`revocable`（仅不落盘的单条请求且请求带 `lease_mode="revocable"` 时为 true）、
+`lease_options[{ttl, label}]`（`0` 仅这次、`7200`、`28800`、`2592000`，只给不超过请求方上限的档位）。
+落盘请求（`delivery != "ephemeral"`）、SSH 签名、`#items` 永远没有 `lease_options`；前端只认整数秒档位，文字按秒数重算。
 
 ## 条目元数据（`Items` / `ItemDetail`，只有名字和形状，不含值）
 

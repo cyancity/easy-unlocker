@@ -37,7 +37,19 @@ type approvalCard struct {
 	Approvable  bool                  `json:"approvable"`
 	BlockReason string                `json:"block_reason,omitempty"`
 	Highlights  []string              `json:"highlights"`
+	// Revocable 为 true 时批准端可选可吊销租约时长（LeaseOptions），LeaseTTL 是请求方要的上限。
+	Revocable    bool          `json:"revocable"`
+	LeaseOptions []leaseOption `json:"lease_options,omitempty"`
 }
+
+// leaseOption 是审批卡上的一个可选租约时长；TTL 0 表示仅这次。
+type leaseOption struct {
+	TTL   int    `json:"ttl"`
+	Label string `json:"label"`
+}
+
+// revocableLeaseChoices 与 Android ApprovalPolicy 的 REVOCABLE_LEASE_CHOICES 对齐。
+var revocableLeaseChoices = []int{0, 7200, 28800, protocol.MaxRevocableLeaseTTLSeconds}
 
 // pendingCardView 保留 broker 原字段（前端现有代码照读），另挂一张 card。
 type pendingCardView struct {
@@ -84,8 +96,22 @@ func classifyPending(p pendingView) approvalCard {
 			card.Delivery = deliveryMemory
 		}
 	}
-	if card.Delivery == deliveryMemory && p.LeaseTTL > 0 {
-		card.LeaseTTL = min(p.LeaseTTL, protocol.MaxLeaseTTLSeconds)
+	// 可吊销租约只给：显式 write、不落盘、单条、带发起设备的请求。
+	// 请求方要了可吊销租约但前提不满足时，不降级成老式租约：LeaseTTL 保持 0，只能放这一次。
+	mode := strings.ToLower(protocol.TrimSpaceOrFormat(p.Mode))
+	hasDevice := protocol.TrimSpaceOrFormat(p.DeviceID) != ""
+	wantsRevocable := strings.ToLower(protocol.TrimSpaceOrFormat(p.LeaseMode)) == protocol.LeaseModeRevocable
+	revocable := wantsRevocable && card.Kind == kindSingle && mode == protocol.ModeWrite &&
+		card.Delivery == deliveryMemory && hasDevice
+	if card.Delivery == deliveryMemory && card.Kind != kindItemList && p.LeaseTTL > 0 {
+		switch {
+		case revocable:
+			card.LeaseTTL = min(p.LeaseTTL, protocol.MaxRevocableLeaseTTLSeconds)
+		case wantsRevocable:
+			card.Highlights = append(card.Highlights, "请求的可吊销租约缺少发起设备或请求模式，只能放这一次")
+		default:
+			card.LeaseTTL = min(p.LeaseTTL, protocol.MaxLeaseTTLSeconds)
+		}
 	}
 	switch card.Kind {
 	case kindSign:
@@ -110,7 +136,10 @@ func classifyPending(p pendingView) approvalCard {
 			card.Highlights = append(card.Highlights, "落盘写入：未指定目标路径")
 		}
 	}
-	if card.LeaseTTL > 0 {
+	switch {
+	case revocable && card.LeaseTTL > 0:
+		card.Highlights = append(card.Highlights, "可吊销免批租约，最长 "+fmtSeconds(card.LeaseTTL)+"：仅不写磁盘生效，随时可吊销")
+	case card.LeaseTTL > 0:
 		card.Highlights = append(card.Highlights, "免批租约 "+fmtSeconds(card.LeaseTTL)+"：期间再取不再询问")
 	}
 	card.BlockReason = kindBlockReasons[card.Kind]
@@ -118,7 +147,47 @@ func classifyPending(p pendingView) approvalCard {
 		card.BlockReason = diskBlockReason
 	}
 	card.Approvable = card.BlockReason == ""
+	if revocable && card.Approvable && card.LeaseTTL > 0 {
+		card.Revocable = true
+		card.LeaseOptions = leaseOptionsFor(card.LeaseTTL)
+	}
 	return card
+}
+
+// leaseOptionsFor 只给不超过请求方上限的档位（批准端只能保持或缩短），上限不在档位里就补一档。
+func leaseOptionsFor(maxTTL int) []leaseOption {
+	out := make([]leaseOption, 0, len(revocableLeaseChoices)+1)
+	hasMax := false
+	for _, ttl := range revocableLeaseChoices {
+		if ttl > maxTTL {
+			break
+		}
+		if ttl == maxTTL {
+			hasMax = true
+		}
+		out = append(out, leaseOption{TTL: ttl, Label: leaseLabel(ttl)})
+	}
+	if !hasMax {
+		out = append(out, leaseOption{TTL: maxTTL, Label: leaseLabel(maxTTL)})
+	}
+	return out
+}
+
+func leaseLabel(ttl int) string {
+	if ttl <= 0 {
+		return "仅这次"
+	}
+	return fmtSeconds(ttl)
+}
+
+// allowsLease 判断批准端选的时长是否在卡片给出的档位里。
+func (c approvalCard) allowsLease(ttl int) bool {
+	for _, o := range c.LeaseOptions {
+		if o.TTL == ttl {
+			return true
+		}
+	}
+	return false
 }
 
 // summary 是托盘通知的一行：标题加全部风险提示。
@@ -131,6 +200,8 @@ func (c approvalCard) summary() string {
 
 func fmtSeconds(sec int) string {
 	switch {
+	case sec >= 86400 && sec%86400 == 0:
+		return fmt.Sprintf("%d 天", sec/86400)
 	case sec%3600 == 0:
 		return fmt.Sprintf("%d 小时", sec/3600)
 	case sec%60 == 0:

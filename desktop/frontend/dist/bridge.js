@@ -22,6 +22,11 @@ const CAPS = {
   restorePickFile: "RestorePickFile",
   bioAvailable: "BiometricAvailable",
   bioEnable: "EnableBiometricUnlock",
+  approveLease: "ApproveWithLease",
+  leases: "Leases",
+  revokeLease: "RevokeLease",
+  revokeDeviceLeases: "RevokeDeviceLeases",
+  diskWrites: "DiskWriteEvents",
 };
 
 const has = (cap) => !!(A && typeof A[CAPS[cap]] === "function");
@@ -71,6 +76,37 @@ function normItem(raw) {
     keyPath: str(r.key_path),
     recoveryTotal: num(r.recovery_total),
     recoveryUsed: num(r.recovery_used),
+  };
+}
+
+// 可吊销租约（GET /v1/leases，从不含 broker_share）→ 前端形状。全是展示用字符串，渲染时只走 textContent。
+function normLease(raw) {
+  const r = raw || {};
+  return {
+    id: str(r.id),
+    deviceId: str(r.device_id),
+    deviceName: str(r.device_name),
+    item: str(r.item),
+    vaultItem: str(r.vault_item),
+    field: str(r.field),
+    createdAt: str(r.created_at),
+    expiresAt: str(r.expires_at),
+    lastUsedAt: str(r.last_used_at),
+    useCount: num(r.use_count) || 0,
+  };
+}
+
+// 落盘审计事件（GET /v1/device/disk-write-events）。status 只认 confirmed / unconfirmed。
+function normDiskWrite(raw) {
+  const r = raw || {};
+  return {
+    id: str(r.id),
+    deviceName: str(r.device_name),
+    item: str(r.item),
+    path: str(r.path),
+    envKey: str(r.env_key),
+    unconfirmed: r.status === "unconfirmed",
+    at: str(r.written_at) || str(r.created_at) || str(r.approved_at),
   };
 }
 
@@ -140,6 +176,11 @@ const B = {
   restorePickFile: () => capCall("restorePickFile"),
   async bioAvailable() { return has("bioEnable") && (!has("bioAvailable") || !!(await capCall("bioAvailable").catch(() => false))); },
   bioEnable: () => capCall("bioEnable"),
+  approveWithLease: (rid, item, field, ttl) => capCall("approveLease", rid, item, field, ttl),
+  async leases() { return arr(await capCall("leases")).map(normLease).filter((l) => l.id); },
+  revokeLease: (id) => capCall("revokeLease", id),
+  revokeDeviceLeases: (deviceId) => capCall("revokeDeviceLeases", deviceId),
+  async diskWrites() { return arr(await capCall("diskWrites")).map(normDiskWrite); },
   on(name, fn) {
     if (window.runtime && typeof window.runtime.EventsOn === "function") return window.runtime.EventsOn(name, fn);
     return () => {};

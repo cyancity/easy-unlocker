@@ -113,6 +113,7 @@
       { id: "d1", name: "主力机", role: "approver", last_used_at: ago(1), current: true },
       { id: "d2", name: "我的手机", role: "approver", last_used_at: ago(12) },
       { id: "d3", name: "小号机", role: "requester", last_used_at: ago(60 * 26) },
+      { id: "d4", name: "构建服务器", role: "requester", last_used_at: ago(41) },
     ]),
     RevokeDevice: () => Promise.resolve(),
     RenameDevice: () => Promise.resolve(),
@@ -145,6 +146,19 @@
     config: { count: 41, rows: [["PORT", "端口号"], ["NODE_ENV", "运行环境开关"], ["LOG_LEVEL", "日志详细程度"], ["BRIDGE_WEBHOOK_URL", "推送地址，不是密钥"], ["BRIDGE_WEBHOOK_SOURCE", "来源标识，不是密钥"], ["DEBUG", "调试开关"], ["TZ", "时区"]].map(([v, w]) => ({ var: v, why: w })) },
   };
   let scanCancelled = false;
+
+  // 可吊销租约与落盘记录：只有元数据，没有 broker_share 和任何值。
+  const later = (days) => new Date(now + days * 86400e3).toISOString();
+  const L = (id, device_id, device_name, item, vault_item, field, days, use_count, last) => ({ id: id.padEnd(32, "0"), device_id, device_name, item, vault_item, field, mode: "no_disk", created_at: ago(60), expires_at: later(days), last_used_at: last ? ago(last) : "", use_count });
+  let LEASES = fx === "empty" ? [] : [
+    L("a1", "d3", "小号机", "OPENAI_API_KEY", "OPENAI_API_KEY", "password", 29.5, 14, 30),
+    L("a2", "d3", "小号机", "hf", "HF_TOKEN", "password", 0.2, 2, 300),
+    L("b1", "d4", "构建服务器", "DATABASE_URL", "DATABASE_URL", "note", 6.2, 0, 0),
+  ];
+  const DISK_WRITES = fx === "empty" ? [] : [
+    { id: "e1", request_id: "q1", device_name: "构建服务器", item: "DATABASE_URL", path: "/srv/sellerpen/.env", env_key: "DATABASE_URL", status: "confirmed", approved_at: ago(42), written_at: ago(41), created_at: ago(41) },
+    { id: "e2", request_id: "q2", device_name: "小号机", item: "RESEND_API_KEY", path: "D:\\code\\mailer\\.env", status: "unconfirmed", approved_at: ago(60 * 30), created_at: ago(60 * 30) },
+  ];
 
   const next = {
     ItemDetail: (name) => Promise.resolve(itemMeta(find(name) || {})),
@@ -209,6 +223,11 @@
     RestorePickFile: () => Promise.resolve({ label: "备份文件 demo.eu1", updated_at: ago(60 * 24 * 7), count: 112 }),
     BiometricAvailable: () => Promise.resolve(true),
     EnableBiometricUnlock: () => Promise.resolve(),
+    ApproveWithLease: (rid, item, field, ttl) => { const i = pending.findIndex((r) => r.request_id === rid); if (i >= 0) pending.splice(i, 1); log.push(["approve-lease", rid, ttl]); return Promise.resolve(); },
+    Leases: () => Promise.resolve(LEASES.slice()),
+    RevokeLease: (id) => { log.push(["revoke-lease", id]); const n = LEASES.length; LEASES = LEASES.filter((l) => l.id !== id); return Promise.resolve(n - LEASES.length); },
+    RevokeDeviceLeases: (dev) => { log.push(["revoke-device-leases", dev]); const n = LEASES.length; LEASES = LEASES.filter((l) => l.device_id !== dev); return Promise.resolve(n - LEASES.length); },
+    DiskWriteEvents: () => Promise.resolve(DISK_WRITES.slice()),
   };
 
   function qrSvg() {

@@ -125,6 +125,14 @@
       <header class="toolbar glass"><div class="titles"><h1>设备</h1><div class="sub">同一凭据库下的所有设备。撤销后对方立即失能。</div></div></header>
       <div class="card pane page-pane"><div class="pane-inner">
         <div class="dev-list" id="device-list"></div>
+        <section class="dev-sec" id="lease-sec" aria-labelledby="lease-h" hidden>
+          <div class="sec-head"><h2 id="lease-h">已授权租约</h2><span class="sec-sub">30 天免认证只对不写磁盘的取值生效，随时可吊销，吊销后对方下次取值要重新批准。</span></div>
+          <div id="lease-list" class="lease-list"></div>
+        </section>
+        <section class="dev-sec" id="dw-sec" aria-labelledby="dw-h" hidden>
+          <div class="sec-head"><h2 id="dw-h">近期落盘记录</h2><span class="sec-sub">最近 7 天凭据被写进了哪台机器的哪个文件。落盘每次都要在手机上批准，不走免认证。</span></div>
+          <div id="dw-list" class="dw-list"></div>
+        </section>
         <div class="self-row"><span class="grow">本机 <span class="name" id="self-name"></span>。解除后本机令牌作废、本地库缓存清空，等于退出登录。</span>
           <button type="button" class="btn btn-ghost quiet danger" id="unpair-btn"><svg class="ic" aria-hidden="true"><use href="#i-log-out"/></svg>解除本机配对</button></div>
       </div></div>
@@ -146,6 +154,7 @@
 <script src="import.js"></script>
 <script src="restore.js"></script>
 <script src="approve.js"></script>
+<script src="leases.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
