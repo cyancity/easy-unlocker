@@ -26,6 +26,9 @@ import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.VaultAuthFlow
 import io.github.cyancity.easyunlocker.UiState
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
+import io.github.cyancity.easyunlocker.data.IcuRomanizer
+import io.github.cyancity.easyunlocker.data.SortLetters
+import io.github.cyancity.easyunlocker.data.ItemMeta
 import io.github.cyancity.easyunlocker.data.LockedUi
 import kotlinx.coroutines.delay
 
@@ -41,6 +44,7 @@ private sealed class Sheet {
     data object Export : Sheet()
     data class Menu(val id: String) : Sheet()
     data class Confirm(val id: String, val name: String) : Sheet()
+    data class Sort(val id: String) : Sheet()
     data class GatewayMenu(val id: String) : Sheet()
     data class GatewayRename(val id: String, val name: String) : Sheet()
     data class GatewayConfirm(val id: String, val name: String) : Sheet()
@@ -68,7 +72,9 @@ fun AppScreen(
     onGo: (Screen) -> Unit,
     onOpenItem: (String) -> Unit,
     onStartEdit: (String?) -> Unit,
-    onSaveItem: (String, String, String) -> Unit,
+    /** 名称、用途、密码、备注。 */
+    onSaveItem: (String, String, String, String) -> Unit,
+    onSetSortLetter: (String, Char?) -> Unit,
     onClearFormError: () -> Unit,
     onDelete: (String) -> Unit,
     onCopy: (String) -> Unit,
@@ -153,7 +159,7 @@ fun AppScreen(
     val editItem = state.items.firstOrNull { it.id == state.editingId }
     // 已换成 v2 的页面自己处理状态栏和手势条（玻璃顶栏铺到状态栏后面），不走下面那个留边的 Column。
     val vaultShown = state.screen == Screen.Vault
-    val fullBleed = vaultShown || state.screen == Screen.Item
+    val fullBleed = vaultShown || state.screen == Screen.Item || state.screen == Screen.Edit
     val showBiometricBanner = VaultAuthFlow.shouldShowBiometricSealBanner(
         isUnlocked = state.screen != Screen.Setup && state.screen != Screen.Unlock,
         isOnboarding = state.screen == Screen.SetupSecurity,
@@ -225,6 +231,19 @@ fun AppScreen(
                 purposeSlot = { meta -> PurposeSection(meta, onSavePurpose) },
             )
         }
+        if (state.screen == Screen.Edit) {
+            EditPane(
+                isNew = state.editingId == null,
+                initialName = editItem?.name.orEmpty(),
+                initialPurpose = editItem?.let { ItemMeta.of(it).purpose }.orEmpty(),
+                initialSecret = editItem?.secret.orEmpty(),
+                initialNote = editItem?.note.orEmpty(),
+                error = state.formError,
+                onChange = onClearFormError,
+                onCancel = { onGo(if (state.editingId != null) Screen.Item else Screen.Vault) },
+                onSave = onSaveItem,
+            )
+        }
         if (!fullBleed) Column(
             Modifier
                 .fillMaxSize()
@@ -264,16 +283,7 @@ fun AppScreen(
                 Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
                 Screen.Vault -> {}
                 Screen.Item -> {}
-                Screen.Edit -> EditPane(
-                    isNew = state.editingId == null,
-                    initialName = editItem?.name.orEmpty(),
-                    initialSecret = editItem?.secret.orEmpty(),
-                    initialNote = editItem?.note.orEmpty(),
-                    error = state.formError,
-                    onChange = onClearFormError,
-                    onCancel = { onGo(if (state.editingId != null) Screen.Item else Screen.Vault) },
-                    onSave = onSaveItem,
-                )
+                Screen.Edit -> {}
                 Screen.Pending -> PendingPane(
                     state = state,
                     onPick = { req -> sheet = Sheet.Picker(req.request_id, req.item, req.mode == "sign") },
@@ -434,16 +444,39 @@ fun AppScreen(
                                 else onSavePendingAdd(reqId, name, secret, note)
                             },
                         )
-                        is Sheet.Menu -> ItemMenuSheet(
-                            onEdit = {
-                                sheet = Sheet.None
-                                onStartEdit(s.id)
-                            },
-                            onDelete = {
-                                val item = state.items.firstOrNull { it.id == s.id }
-                                sheet = if (item != null) Sheet.Confirm(item.id, item.name) else Sheet.None
-                            },
-                        )
+                        is Sheet.Menu -> {
+                            val item = state.items.firstOrNull { it.id == s.id }
+                            val meta = item?.let { ItemMeta.of(it) }
+                            val current = if (item != null && meta != null) {
+                                SortLetters.letterFor(ItemMeta.displayName(item), meta.sortLetter, IcuRomanizer)
+                            } else {
+                                SortLetters.OTHER
+                            }
+                            ItemMenuSheet(
+                                sortSub = if (meta != null) sortLetterSub(meta, current) else "",
+                                onEdit = {
+                                    sheet = Sheet.None
+                                    onStartEdit(s.id)
+                                },
+                                onSort = { sheet = if (item != null) Sheet.Sort(item.id) else Sheet.None },
+                                onDelete = {
+                                    sheet = if (item != null) Sheet.Confirm(item.id, ItemMeta.displayName(item)) else Sheet.None
+                                },
+                            )
+                        }
+                        is Sheet.Sort -> {
+                            val item = state.items.firstOrNull { it.id == s.id }
+                            if (item != null) {
+                                SortLetterSheet(
+                                    manual = ItemMeta.of(item).sortLetter,
+                                    auto = SortLetters.autoLetter(ItemMeta.displayName(item), IcuRomanizer),
+                                    onPick = { letter ->
+                                        sheet = Sheet.None
+                                        onSetSortLetter(item.id, letter)
+                                    },
+                                )
+                            }
+                        }
                         Sheet.AutoClose -> AutoCloseSheet(state.autoCloseSeconds) { sec ->
                             onAutoClose(sec)
                             sheet = Sheet.None

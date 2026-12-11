@@ -130,6 +130,27 @@ class VaultSyncTest {
     }
 
     @Test
+    fun editWithPurposeChangesValueAndPurposeInOneWriteAndAddCarriesPurpose() {
+        val phone = phone()
+        phone.add("github", "gh-1", extra = ItemMeta.withPurpose(emptyMap(), "代码仓库"))
+        val id = phone.items().single().id
+        assertEquals("代码仓库", ItemMeta.of(phone.items().single()).purpose)
+        clock = 2_000
+
+        phone.update(id, "github", "gh-2") { ItemMeta.withPurpose(it, "代码仓库和 CI") }
+        val afterEdit = phone.items().single()
+        assertEquals("gh-2", afterEdit.secret)
+        assertEquals("代码仓库和 CI", ItemMeta.of(afterEdit).purpose)
+
+        clock = 3_000
+        phone.update(id, "github", "gh-3")
+        assertEquals("代码仓库和 CI", ItemMeta.of(phone.items().single()).purpose)
+        phone.updateExtra(id) { ItemMeta.withSortLetter(it, 'Z') }
+        assertEquals('Z', ItemMeta.of(phone.items().single()).sortLetter)
+        assertEquals("gh-3", phone.items().single().secret)
+    }
+
+    @Test
     fun newerPhoneEditIsNotSilentlyOverwrittenByOlderRemote() {
         val phone = phone()
         phone.add("github", "gh-1")

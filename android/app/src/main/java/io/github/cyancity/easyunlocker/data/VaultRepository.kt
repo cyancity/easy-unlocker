@@ -288,7 +288,7 @@ class VaultRepository internal constructor(
     }
 
     @Synchronized
-    fun add(name: String, secret: String, note: String = "", aliases: List<String> = emptyList()) {
+    fun add(name: String, secret: String, note: String = "", aliases: List<String> = emptyList(), extra: Map<String, String> = emptyMap()) {
         val vault = cache ?: error("locked")
         val trimmed = name.trim()
         require(trimmed.isNotBlank()) { "名称不能为空" }
@@ -299,12 +299,13 @@ class VaultRepository internal constructor(
         require(trimmed.lowercase() !in names) { "名称或别名重复" }
         aliases.forEach { require(it.lowercase() !in names) { "名称或别名重复" } }
         val id = UUID.randomUUID().toString()
-        val next = vault.copy(items = vault.items + VaultItem(id, trimmed, aliases.map { it.trim() }.filter { it.isNotEmpty() }, secret, note, nextStamp(vault, id)))
+        val next = vault.copy(items = vault.items + VaultItem(id, trimmed, aliases.map { it.trim() }.filter { it.isNotEmpty() }, secret, note, nextStamp(vault, id), extra = extra))
         save(next)
     }
 
     @Synchronized
-    fun update(id: String, name: String, secret: String, note: String = "") {
+    /** [extra] 不为空时连 extra 一起换（编辑页改用途）；null = extra 原样。 */
+    fun update(id: String, name: String, secret: String, note: String = "", extra: ((Map<String, String>) -> Map<String, String>)? = null) {
         val vault = cache ?: error("locked")
         val trimmed = name.trim()
         require(trimmed.isNotBlank()) { "名称不能为空" }
@@ -313,7 +314,11 @@ class VaultRepository internal constructor(
         val taken = vault.items.filter { it.id != id }.flatMap { listOf(it.name) + it.aliases }.map { it.lowercase() }
         require(trimmed.lowercase() !in taken) { "名称或别名重复" }
         save(vault.copy(items = vault.items.map {
-            if (it.id == id) it.copy(name = trimmed, secret = secret, note = note, updatedAt = nextStamp(vault, id)) else it
+            if (it.id == id) {
+                it.copy(name = trimmed, secret = secret, note = note, extra = extra?.invoke(it.extra) ?: it.extra, updatedAt = nextStamp(vault, id))
+            } else {
+                it
+            }
         }))
     }
 
