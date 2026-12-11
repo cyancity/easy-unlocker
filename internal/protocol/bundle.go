@@ -23,10 +23,11 @@ type BundleItem struct {
 
 // BundlePayloadItem is one approved entry inside the sealed bundle payload returned by the approver.
 type BundlePayloadItem struct {
-	Env   string `json:"env"`
-	Item  string `json:"item"`
-	Field string `json:"field,omitempty"`
-	Value string `json:"value"`
+	Env     string `json:"env"`
+	Item    string `json:"item"`
+	Field   string `json:"field,omitempty"`
+	Value   string `json:"value"`
+	LeaseID string `json:"lease_id,omitempty"`
 }
 
 // BundlePayload is the JSON envelope sealed with v2 boxpayload for #bundle or leased single-item responses.
@@ -137,12 +138,8 @@ func (p BundlePayload) Validate(requestedLeaseTTL int) error {
 	if len(p.Items) > MaxBundleItems {
 		return fmt.Errorf("bundle payload exceeds %d items", MaxBundleItems)
 	}
-	if p.LeaseTTL < 0 || p.LeaseTTL > MaxLeaseTTLSeconds {
-		return fmt.Errorf("bundle payload lease_ttl out of range: %d", p.LeaseTTL)
-	}
-	if requestedLeaseTTL >= 0 && p.LeaseTTL > requestedLeaseTTL {
-		return fmt.Errorf("bundle payload lease_ttl %d exceeds requested %d", p.LeaseTTL, requestedLeaseTTL)
-	}
+	hasLeaseID := false
+	seenLeaseIDs := make(map[string]struct{}, len(p.Items))
 	seen := make(map[string]struct{}, len(p.Items))
 	for i, it := range p.Items {
 		if err := ValidateEnvName(it.Env); err != nil {
@@ -160,6 +157,29 @@ func (p BundlePayload) Validate(requestedLeaseTTL int) error {
 		if it.Field != "" && it.Field != FieldPassword && it.Field != FieldNote {
 			return fmt.Errorf("bundle items[%d]: invalid field %q", i, it.Field)
 		}
+		if it.LeaseID != "" {
+			if !IsValidLeaseID(it.LeaseID) {
+				return fmt.Errorf("bundle items[%d]: invalid lease_id", i)
+			}
+			if _, dup := seenLeaseIDs[it.LeaseID]; dup {
+				return fmt.Errorf("bundle items[%d]: duplicate lease_id", i)
+			}
+			seenLeaseIDs[it.LeaseID] = struct{}{}
+			hasLeaseID = true
+		}
+	}
+	maxLeaseTTL := MaxLeaseTTLSeconds
+	if hasLeaseID {
+		if p.LeaseTTL == 0 {
+			return errors.New("bundle payload lease_id requires positive lease_ttl")
+		}
+		maxLeaseTTL = MaxRevocableLeaseTTLSeconds
+	}
+	if p.LeaseTTL < 0 || p.LeaseTTL > maxLeaseTTL {
+		return fmt.Errorf("bundle payload lease_ttl out of range: %d", p.LeaseTTL)
+	}
+	if requestedLeaseTTL >= 0 && p.LeaseTTL > requestedLeaseTTL {
+		return fmt.Errorf("bundle payload lease_ttl %d exceeds requested %d", p.LeaseTTL, requestedLeaseTTL)
 	}
 	return nil
 }

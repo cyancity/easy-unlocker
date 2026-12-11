@@ -82,8 +82,12 @@ type Request struct {
 	// Items 仅在 item == "#bundle" 时非空，携带批量请求的变量与条目映射。
 	Items []BundleItem `json:"items,omitempty"`
 
-	// LeaseTTL 请求的本机内存租约时长（秒）；0 表示仅这次，上限 28800（8 小时）。
+	// LeaseTTL 请求的租约时长（秒）；0 表示仅这次。
+	// 未指定 lease_mode 时上限 28800（8 小时）；lease_mode="revocable" 时上限 2592000（30 天）。
 	LeaseTTL int `json:"lease_ttl,omitempty"`
+
+	// LeaseMode 可选，仅允许 "revocable"（2-of-2 可吊销租约）。
+	LeaseMode string `json:"lease_mode,omitempty"`
 }
 
 func (r Request) Validate(maxTTL int) error {
@@ -135,11 +139,24 @@ func (r Request) Validate(maxTTL int) error {
 	if r.CertTTL < 0 || r.CertTTL > maxCertTTLSeconds {
 		return fmt.Errorf("cert_ttl must be at most %d seconds", maxCertTTLSeconds)
 	}
-	if r.LeaseTTL < 0 || r.LeaseTTL > MaxLeaseTTLSeconds {
-		return fmt.Errorf("lease_ttl must be between 0 and %d seconds", MaxLeaseTTLSeconds)
+	if r.LeaseMode != "" && r.LeaseMode != LeaseModeRevocable {
+		return fmt.Errorf("lease_mode must be %q", LeaseModeRevocable)
 	}
-	if r.Mode == ModeSign && r.LeaseTTL > 0 {
-		return errors.New("lease_ttl is not allowed for sign mode")
+	maxLeaseTTL := MaxLeaseTTLSeconds
+	if r.LeaseMode == LeaseModeRevocable {
+		maxLeaseTTL = MaxRevocableLeaseTTLSeconds
+	}
+	if r.LeaseTTL < 0 || r.LeaseTTL > maxLeaseTTL {
+		return fmt.Errorf("lease_ttl must be between 0 and %d seconds", maxLeaseTTL)
+	}
+	if r.Mode == ModeSign && (r.LeaseTTL > 0 || r.LeaseMode != "") {
+		return errors.New("lease is not allowed for sign mode")
+	}
+	if r.Item == ReservedListItem && (r.LeaseTTL > 0 || r.LeaseMode != "") {
+		return errors.New("lease is not allowed for #items")
+	}
+	if r.Delivery != DeliveryEphemeral && (r.LeaseTTL > 0 || r.LeaseMode != "") {
+		return errors.New("lease is only allowed for ephemeral delivery")
 	}
 	if err := validateBundleFields(r); err != nil {
 		return err
@@ -159,15 +176,17 @@ func (r Request) Validate(maxTTL int) error {
 // Response is the wire format returned by the long-poll request. payload is
 // always an application-encrypted envelope, never a plaintext credential.
 type Response struct {
-	Status    string `json:"status"`
-	Mode      string `json:"mode,omitempty"`
-	Payload   string `json:"payload,omitempty"`
-	RequestID string `json:"request_id,omitempty"`
-	Message   string `json:"message,omitempty"`
+	Status    string        `json:"status"`
+	Mode      string        `json:"mode,omitempty"`
+	Payload   string        `json:"payload,omitempty"`
+	RequestID string        `json:"request_id,omitempty"`
+	Message   string        `json:"message,omitempty"`
+	Leases    []LeaseIssued `json:"leases,omitempty"`
 }
 
 type Decision struct {
-	Decision string `json:"decision"`
-	Sig      string `json:"sig,omitempty"`
-	Payload  string `json:"payload,omitempty"`
+	Decision    string       `json:"decision"`
+	Sig         string       `json:"sig,omitempty"`
+	Payload     string       `json:"payload,omitempty"`
+	LeaseGrants []LeaseGrant `json:"lease_grants,omitempty"`
 }

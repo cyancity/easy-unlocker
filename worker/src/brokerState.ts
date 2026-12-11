@@ -1,8 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
+import { sendFcm } from "./fcm";
 import { JoinCore } from "./joinCore";
+import type { LeaseGrantInput, LeaseIssued } from "./leaseCore";
+import { LeaseCore } from "./leaseCore";
 import type { BundleItem } from "./protocol";
-import { allowsDirectSigApproval, buildPendingView } from "./protocol";
+import {
+  allowsDirectSigApproval,
+  buildPendingView,
+  checkDecisionLeaseGrantsEligibility,
+  shouldIssueDiskWriteTicket,
+  validateLeaseGrants,
+} from "./protocol";
 import { timingSafeEqual } from "./sign";
 import { sealToPublic } from "./box";
 import { vaultGet, vaultPut } from "./vault";
@@ -32,6 +41,7 @@ export interface PendingRecord {
   certTTL: number;
   items?: BundleItem[];
   leaseTTL?: number;
+  leaseMode?: string;
   deviceId: string;
   deviceName: string;
   /** 租户 = 发起方令牌绑定的 vault_id；pairing token 直发归 "default"。 */
@@ -47,6 +57,7 @@ export interface PendingRecord {
   state: PendingState;
   payload?: string;
   message?: string;
+  leases?: LeaseIssued[];
 }
 
 /** 设备令牌默认有效期：180 天；到期前 App 会提示续期（见 /renew）。 */
@@ -111,6 +122,7 @@ export interface Outcome {
   state: PendingState | "timeout";
   payload?: string;
   message?: string;
+  leases?: LeaseIssued[];
 }
 
 // /wait 挂在这里，/decide 把它唤醒：一次长轮询只花 2 个 subrequest（create + wait），
@@ -137,7 +149,7 @@ function json(status: number, body: unknown): Response {
 }
 
 function outcomeOf(record: PendingRecord): Outcome {
-  return { state: record.state, payload: record.payload, message: record.message };
+  return { state: record.state, payload: record.payload, message: record.message, leases: record.leases };
 }
 
 function pendingView(record: PendingRecord) {
@@ -220,12 +232,20 @@ export class BrokerState extends DurableObject<Env> {
         );
       case "/forget-device":
         return json(200, await this.forgetDevice(body));
+      case "/leases-list":
+      case "/leases-revoke":
+      case "/lease-unlock":
+      case "/lease-self-revoke":
+      case "/disk-write-audit":
+      case "/disk-write-events-list":
+      case "/disk-write-event-get":
+        return json(200, await this.leaseCore().dispatchDo(path, body, DEFAULT_TENANT));
       case "/device-authorized": {
         const device = await this.deviceByToken(String(body.deviceToken ?? ""));
         return json(
           200,
           device
-            ? { ok: true, id: device.id, name: device.name, tenant: tenantOf(device) }
+            ? { ok: true, id: device.id, name: device.name, role: roleOf(device), tenant: tenantOf(device) }
             : { ok: false },
         );
       }
@@ -280,7 +300,19 @@ export class BrokerState extends DurableObject<Env> {
     if (joinNext !== null && (next === null || joinNext < next)) {
       next = joinNext;
     }
+    const leasePrune = await this.leaseCore().pruneExpired(now);
+    if (leasePrune.nextDeadline !== null && (next === null || leasePrune.nextDeadline < next)) {
+      next = leasePrune.nextDeadline;
+    }
     if (next !== null) await this.ctx.storage.setAlarm(next);
+    for (const alert of leasePrune.alerts) {
+      for (const pushToken of alert.pushTokens) {
+        await sendFcm(this.env.EASY_UNLOCKER_FCM_CREDENTIALS, pushToken, "", alert.gateway, {
+          kind: "disk_write",
+          eventId: alert.eventId,
+        }).catch(() => {});
+      }
+    }
   }
 
   /** 断线标记：连接断了不取消，记 detachedAt 进宽限期，等带同 key 的重连来清。 */
@@ -361,50 +393,98 @@ export class BrokerState extends DurableObject<Env> {
     });
   }
 
-  private async decide(body: any): Promise<{ ok: boolean; reason?: string }> {
+  private async decide(body: any): Promise<{ ok: boolean; status?: number; reason?: string }> {
     const id = String(body.id ?? "");
     const decision = String(body.decision ?? "");
     const payload = typeof body.payload === "string" ? body.payload : "";
     const sig = typeof body.sig === "string" ? body.sig : "";
     const deviceToken = typeof body.deviceToken === "string" ? body.deviceToken : "";
-
-    const record = await this.ctx.storage.get<PendingRecord>(REQ_PREFIX + id);
-    if (!record || record.state !== "waiting" || record.expiresAt <= Date.now()) {
-      return { ok: false, reason: "invalid or already used decision" };
+    const gateway = typeof body.gateway === "string" ? body.gateway : "";
+    const hasLeaseGrants = body.leaseGrants !== undefined && body.leaseGrants !== null;
+    let grants: LeaseGrantInput[] | undefined;
+    if (hasLeaseGrants) {
+      if (decision !== "approve") return { ok: false, status: 400, reason: "lease_grants only allowed on approve" };
+      const parsed = validateLeaseGrants(body.leaseGrants);
+      if (!parsed.ok) return { ok: false, status: 400, reason: parsed.error };
+      grants = parsed.grants;
     }
-    const expected = decision === "deny" ? record.denySig : record.approveSig;
-    const sigOK =
-      allowsDirectSigApproval(record.item, decision) &&
-      expected !== "" &&
-      sig !== "" &&
-      timingSafeEqual(sig, expected);
-    // 设备令牌决定只能批自己租户的请求；FCM sig 绑定单个 request_id，别的租户拿不到。
-    const deviceOK =
-      deviceToken !== "" &&
-      (await this.isApproverInTenant(deviceToken, record.tenant || DEFAULT_TENANT));
-    if (!sigOK && !deviceOK) return { ok: false, reason: "invalid or already used decision" };
-    // 手机密封的请求，设备批准时必须带回 v2 box（对齐 Go 的 claimDecision）
-    if (decision === "approve" && record.sealPublicKey !== "" && payload === "" && !sigOK) {
-      return { ok: false, reason: "invalid or already used decision" };
-    }
-
-    if (decision === "deny") {
-      record.state = "denied";
-    } else if (record.sealPublicKey !== "") {
-      if (!payload.startsWith("v2.")) {
-        record.state = "failed";
-        record.message = "phone payload required";
-      } else {
-        record.state = "approved";
-        record.payload = payload;
+    const approver = deviceToken !== "" ? await this.deviceByToken(deviceToken) : null;
+    const now = Date.now();
+    const txRes = await this.ctx.storage.transaction(async (txn) => {
+      const record = await txn.get<PendingRecord>(REQ_PREFIX + id);
+      if (!record || record.state !== "waiting" || record.expiresAt <= now) {
+        return { ok: false as const, status: 403, reason: "invalid or already used decision" };
       }
-    } else {
-      // Go 版这里会从 rbw / SSH CA 取值；spike 不实现服务端取值路径
-      record.state = "failed";
-      record.message = "spike 不实现服务端取值，请让 CLI 带上 seal_public_key";
+      const tenant = record.tenant || DEFAULT_TENANT;
+      const expected = decision === "deny" ? record.denySig : record.approveSig;
+      const sigOK =
+        allowsDirectSigApproval(record.item, decision) &&
+        expected !== "" &&
+        sig !== "" &&
+        timingSafeEqual(sig, expected);
+      const deviceOK = approver !== null && roleOf(approver) === "approver" && tenantOf(approver) === tenant;
+      if (!sigOK && !deviceOK) return { ok: false as const, status: 403, reason: "invalid or already used decision" };
+      if (hasLeaseGrants) {
+        const elig = checkDecisionLeaseGrantsEligibility({
+          decision, deviceOK, mode: record.mode, delivery: record.delivery,
+          item: record.item, deviceId: record.deviceId, sealPublicKey: record.sealPublicKey, payload,
+        });
+        if (!elig.ok) return elig;
+      }
+      // 手机密封的请求，设备批准时必须带回 v2 box（对齐 Go 的 claimDecision）
+      if (decision === "approve" && record.sealPublicKey !== "" && payload === "" && !sigOK) {
+        return { ok: false as const, status: 403, reason: "invalid or already used decision" };
+      }
+
+      let alarmAt: number | null = null;
+      if (decision === "deny") {
+        record.state = "denied";
+      } else if (record.sealPublicKey !== "") {
+        if (!payload.startsWith("v2.")) {
+          record.state = "failed";
+          record.message = "phone payload required";
+        } else {
+          if (grants) {
+            const issued = await this.leaseCore().issueGrantsInTxn(txn, {
+              tenant,
+              deviceId: record.deviceId,
+              deviceName: record.deviceName,
+              grants,
+              now,
+            });
+            if (!issued.ok) return { ok: false as const, status: issued.status, reason: issued.reason };
+            record.leases = issued.issued;
+            alarmAt = Math.min(issued.earliestExpiry, now + 60_000);
+          } else if (shouldIssueDiskWriteTicket(record.mode, record.delivery, record.item)) {
+            const ticket = await this.leaseCore().createDiskWriteTicketInTxn(txn, {
+              requestId: record.id,
+              tenant,
+              deviceId: record.deviceId,
+              deviceName: record.deviceName || record.requester,
+              item: record.item,
+              target: record.target,
+              gateway,
+              now,
+            });
+            alarmAt = ticket.unconfirmedAt;
+          }
+          record.state = "approved";
+          record.payload = payload;
+        }
+      } else {
+        // Go 版这里会从 rbw / SSH CA 取值；spike 不实现服务端取值路径
+        record.state = "failed";
+        record.message = "spike 不实现服务端取值，请让 CLI 带上 seal_public_key";
+      }
+      await txn.put(REQ_PREFIX + id, record);
+      return { ok: true as const, record, alarmAt };
+    });
+    if (!txRes.ok) return { ok: false, status: txRes.status, reason: txRes.reason };
+    if (txRes.alarmAt !== null) {
+      const current = await this.ctx.storage.getAlarm();
+      if (current === null || txRes.alarmAt < current) await this.ctx.storage.setAlarm(txRes.alarmAt);
     }
-    await this.ctx.storage.put(REQ_PREFIX + id, record);
-    this.wake(record);
+    this.wake(txRes.record);
     return { ok: true };
   }
 
@@ -606,9 +686,12 @@ export class BrokerState extends DurableObject<Env> {
     if (id === "") return { removed: 0 };
     const list = await this.ctx.storage.list<DeviceRecord>({ prefix: DEV_PREFIX });
     for (const [key, device] of list) {
-      // 只能撤自己租户的设备；别的租户的 id 存在也当不存在。
+      // 只能撤自己租户的设备；别的租户的 id 存在也当不存在。撤销时原子级联销毁该设备全部租约。
       if (device.id === id && tenantOf(device) === tenantOf(caller)) {
-        await this.ctx.storage.delete(key);
+        await this.ctx.storage.transaction(async (txn) => {
+          await txn.delete(key);
+          await this.leaseCore().revokeDeviceLeasesInTxn(txn, tenantOf(caller), id);
+        });
         return { removed: 1 };
       }
     }
@@ -662,14 +745,21 @@ export class BrokerState extends DurableObject<Env> {
    */
   private async forgetDevice(body: any): Promise<{ removed: number }> {
     if (body.all === true) {
-      const devices = await this.ctx.storage.list<DeviceRecord>({ prefix: DEV_PREFIX });
-      const keys = [...devices.keys()];
-      if (keys.length > 0) await this.ctx.storage.delete(keys);
-      return { removed: keys.length };
+      return await this.ctx.storage.transaction(async (txn) => {
+        const devices = await txn.list<DeviceRecord>({ prefix: DEV_PREFIX });
+        const keys = [...devices.keys()];
+        if (keys.length > 0) await txn.delete(keys);
+        await this.leaseCore().clearAllLeasesInTxn(txn);
+        return { removed: keys.length };
+      });
     }
     const token = String(body.deviceToken ?? "");
-    if (token === "" || !(await this.isDevice(token))) return { removed: 0 };
-    await this.ctx.storage.delete(DEV_PREFIX + token);
+    const device = await this.deviceByToken(token);
+    if (token === "" || device === null) return { removed: 0 };
+    await this.ctx.storage.transaction(async (txn) => {
+      await txn.delete(DEV_PREFIX + token);
+      await this.leaseCore().revokeDeviceLeasesInTxn(txn, tenantOf(device), device.id);
+    });
     return { removed: 1 };
   }
 
@@ -717,6 +807,24 @@ export class BrokerState extends DurableObject<Env> {
         device.tenant = tenant;
         return { token, name: device.name, storageKey: DEV_PREFIX + token, record: device };
       },
+      approverPushTokens: async (tenant) => {
+        const devices = await this.ctx.storage.list<DeviceRecord>({ prefix: DEV_PREFIX });
+        return [...devices.values()]
+          .filter((device) => roleOf(device) === "approver" && tenantOf(device) === tenant)
+          .map((device) => (device.pushToken ?? "").trim())
+          .filter((token) => token !== "");
+      },
+      scheduleAlarm: async (deadline) => {
+        const current = await this.ctx.storage.getAlarm();
+        if (current === null || deadline < current) {
+          await this.ctx.storage.setAlarm(deadline);
+        }
+      },
+    });
+  }
+
+  private leaseCore(): LeaseCore {
+    return new LeaseCore(this.ctx.storage, {
       approverPushTokens: async (tenant) => {
         const devices = await this.ctx.storage.list<DeviceRecord>({ prefix: DEV_PREFIX });
         return [...devices.values()]

@@ -3,7 +3,9 @@ import type { Outcome, PendingRecord } from "./brokerState";
 import type { Env } from "./env";
 import { sendFcm } from "./fcm";
 import { routeJoinRequest } from "./joinHttp";
-import { isBundleItemName, normalizeBundleItems, validateRequest } from "./protocol";
+import type { RequesterAuth } from "./leaseHttp";
+import { routeLeaseRequest } from "./leaseHttp";
+import { ALLOWED_REQUEST_KEYS, isBundleItemName, normalizeBundleItems, validateRequest } from "./protocol";
 import { bearer, bearerToken, decisionSignature } from "./sign";
 import { handleVault } from "./vault";
 
@@ -16,23 +18,6 @@ const MAX_BODY = 64 * 1024;
 const DEFAULT_MAX_TTL = 3600;
 const DEFAULT_MAX_WAIT_MS = 300_000;
 const DO_NAME = "default";
-const ALLOWED_REQUEST_KEYS = [
-  "item",
-  "mode",
-  "purpose",
-  "ttl",
-  "target",
-  "requester",
-  "delivery",
-  "field",
-  "public_key",
-  "ssh_user",
-  "cert_ttl",
-  "seal_public_key",
-  "request_key",
-  "items",
-  "lease_ttl",
-];
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -158,6 +143,7 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
     certTTL: typeof body.cert_ttl === "number" ? body.cert_ttl : 0,
     items: normalizeBundleItems(body.items),
     leaseTTL: typeof body.lease_ttl === "number" ? body.lease_ttl : 0,
+    leaseMode: str(body.lease_mode).trim(),
     deviceId,
     deviceName,
     tenant,
@@ -228,27 +214,33 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
     payload: outcome.payload,
     request_id: effectiveId,
     message: outcome.message,
+    leases: outcome.leases && outcome.leases.length > 0 ? outcome.leases : undefined,
   });
 }
 
 async function handleDecision(request: Request, env: Env, id: string): Promise<Response> {
   if (request.method !== "POST") return methodNotAllowed();
-  const body = await readJson(request, ["decision", "sig", "payload"]);
+  const body = await readJson(request, ["decision", "sig", "payload", "lease_grants"]);
   if (body === null) {
     return json(400, { status: "invalid_decision", message: "invalid decision body" });
   }
   if (body.decision !== "approve" && body.decision !== "deny") {
     return json(400, { status: "invalid_decision", message: "invalid decision" });
   }
-  const result = await callDo<{ ok: boolean }>(env, "/decide", {
+  const result = await callDo<{ ok: boolean; status?: number; reason?: string }>(env, "/decide", {
     id,
     decision: body.decision,
     sig: str(body.sig),
     payload: str(body.payload),
+    leaseGrants: body.lease_grants,
+    gateway: new URL(request.url).origin,
     deviceToken: bearerToken(request.headers.get("authorization")),
   });
   if (!result.ok) {
-    return json(403, { status: "invalid_decision", message: "invalid or already used decision" });
+    return json(result.status ?? 403, {
+      status: "invalid_decision",
+      message: result.reason ?? "invalid or already used decision",
+    });
   }
   return json(200, { status: "accepted" });
 }
@@ -487,6 +479,18 @@ async function requireApproverTenant(request: Request, env: Env): Promise<string
   return authz.ok ? (authz.tenant ?? "default") : null;
 }
 
+async function requireRequesterDevice(request: Request, env: Env): Promise<RequesterAuth | null> {
+  const deviceToken = bearerToken(request.headers.get("authorization"));
+  if (deviceToken === "") return null;
+  const authz = await callDo<{ ok: boolean; id?: string; name?: string; role?: string; tenant?: string }>(
+    env,
+    "/device-authorized",
+    { deviceToken },
+  );
+  if (!authz.ok || !authz.id || authz.role !== "requester") return null;
+  return { id: authz.id, name: authz.name ?? "", tenant: authz.tenant || "default" };
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
@@ -518,6 +522,17 @@ export default {
           }),
       });
       if (joinResp !== null) return joinResp;
+      const leaseResp = await routeLeaseRequest(request, path, {
+        requireApproverTenant: (req) => requireApproverTenant(req, env),
+        requireRequesterDevice: (req) => requireRequesterDevice(req, env),
+        callDo: <T>(doPath: string, body: unknown) => callDo<T>(env, doPath, body),
+        sendDiskWritePush: (pushToken, gateway, eventId) =>
+          sendFcm(env.EASY_UNLOCKER_FCM_CREDENTIALS, pushToken, "", gateway, {
+            kind: "disk_write",
+            eventId,
+          }),
+      });
+      if (leaseResp !== null) return leaseResp;
       if (path === "/v1/device/pair-code") return await handlePairCode(request, env);
       if (path === "/v1/device/devices") return await handleDevices(request, env);
       if (path === "/v1/device/revoke") return await handleRevoke(request, env);

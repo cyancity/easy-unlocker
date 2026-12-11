@@ -13,7 +13,17 @@
     },
     {
       "name": "valid_single_write_max_lease",
-      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "lease_ttl": 28800 },
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "delivery": "ephemeral", "lease_ttl": 28800 },
+      "expect_ok": true
+    },
+    {
+      "name": "valid_single_write_revocable_30d_lease",
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "delivery": "ephemeral", "lease_mode": "revocable", "lease_ttl": 2592000 },
+      "expect_ok": true
+    },
+    {
+      "name": "valid_single_write_revocable_zero_ttl",
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "delivery": "ephemeral", "lease_mode": "revocable", "lease_ttl": 0 },
       "expect_ok": true
     },
     {
@@ -177,12 +187,71 @@
     },
     {
       "name": "reject_negative_lease_ttl",
-      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "lease_ttl": -1 },
+      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "delivery": "ephemeral", "lease_ttl": -1 },
       "expect_ok": false
     },
     {
       "name": "reject_excessive_lease_ttl",
-      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "lease_ttl": 28801 },
+      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "delivery": "ephemeral", "lease_ttl": 28801 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_excessive_revocable_lease_ttl",
+      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "delivery": "ephemeral", "lease_mode": "revocable", "lease_ttl": 2592001 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_invalid_lease_mode",
+      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "delivery": "ephemeral", "lease_mode": "permanent" },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_non_string_lease_mode",
+      "body": { "item": "openai", "mode": "write", "purpose": "test", "ttl": 60, "delivery": "ephemeral", "lease_mode": 123 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_default_delivery_with_lease_ttl",
+      "body": { "item": "openai", "mode": "write", "purpose": "disk write", "ttl": 60, "lease_ttl": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_file_delivery_with_lease_ttl",
+      "body": { "item": "openai", "mode": "write", "purpose": "disk write", "ttl": 60, "delivery": "file", "lease_ttl": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_default_delivery_with_lease_mode",
+      "body": { "item": "openai", "mode": "write", "purpose": "disk write", "ttl": 60, "lease_mode": "revocable" },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_file_delivery_with_lease_mode",
+      "body": { "item": "openai", "mode": "write", "purpose": "disk write", "ttl": 60, "delivery": "file", "lease_mode": "revocable" },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_list_items_with_lease_mode",
+      "body": { "item": "#items", "mode": "write", "purpose": "list", "ttl": 60, "delivery": "ephemeral", "lease_mode": "revocable" },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_list_items_with_lease_ttl",
+      "body": { "item": "#items", "mode": "write", "purpose": "list", "ttl": 60, "delivery": "ephemeral", "lease_ttl": 60 },
+      "expect_ok": false
+    },
+    {
+      "name": "reject_sign_with_lease_mode",
+      "body": {
+        "item": "ssh-ca",
+        "mode": "sign",
+        "purpose": "ssh",
+        "ttl": 60,
+        "delivery": "ephemeral",
+        "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test",
+        "seal_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "lease_mode": "revocable"
+      },
       "expect_ok": false
     },
     {
@@ -241,17 +310,17 @@
     },
     {
       "name": "accept_lease_ttl_integral_float_7200_0",
-      "body": { "item": "openai", "mode": "write", "purpose": "float int", "ttl": 60, "lease_ttl": 7200.0 },
+      "body": { "item": "openai", "mode": "write", "purpose": "float int", "ttl": 60, "delivery": "ephemeral", "lease_ttl": 7200.0 },
       "expect_ok": true
     },
     {
       "name": "accept_lease_ttl_integral_exponent_1e2",
-      "body": { "item": "openai", "mode": "write", "purpose": "exp int", "ttl": 60, "lease_ttl": 1e2 },
+      "body": { "item": "openai", "mode": "write", "purpose": "exp int", "ttl": 60, "delivery": "ephemeral", "lease_ttl": 1e2 },
       "expect_ok": true
     },
     {
       "name": "reject_lease_ttl_fractional_float",
-      "body": { "item": "openai", "mode": "write", "purpose": "frac float", "ttl": 60, "lease_ttl": 7200.5 },
+      "body": { "item": "openai", "mode": "write", "purpose": "frac float", "ttl": 60, "delivery": "ephemeral", "lease_ttl": 7200.5 },
       "expect_ok": false
     },
     {

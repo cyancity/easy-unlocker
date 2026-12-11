@@ -8,11 +8,19 @@ export const RESERVED_LIST_ITEM = "#items";
 export const RESERVED_BUNDLE_ITEM = "#bundle";
 export const MAX_BUNDLE_ITEMS = 16;
 export const MAX_LEASE_TTL_SECONDS = 28800;
+export const MAX_REVOCABLE_LEASE_TTL_SECONDS = 2592000;
+export const LEASE_MODE_REVOCABLE = "revocable";
+export const LEASE_MODE_NO_DISK = "no_disk";
+export const MAX_LEASE_GRANTS = MAX_BUNDLE_ITEMS;
+export const MAX_DISK_WRITE_PATH_BYTES = 4096;
 export const MAX_ENV_NAME_LEN = 128;
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const LEASE_ID_RE = /^[0-9a-f]{32}$/;
+const CTRL_RE = /\p{Cc}+/gu;
+const ALLOWED_GRANT_KEYS = new Set(["id", "item", "vault_item", "vault_item_id", "field", "requested_field", "ttl"]);
 const SPACE_OR_FORMAT_EDGE_RE = /^[\s\p{Cf}\p{Cc}\u0085\uFEFF]+|[\s\p{Cf}\p{Cc}\u0085\uFEFF]+$/gu;
-const ALLOWED_REQUEST_KEY_SET = new Set([
+export const ALLOWED_REQUEST_KEYS = [
   "item",
   "mode",
   "purpose",
@@ -28,7 +36,9 @@ const ALLOWED_REQUEST_KEY_SET = new Set([
   "request_key",
   "items",
   "lease_ttl",
-]);
+  "lease_mode",
+];
+const ALLOWED_REQUEST_KEY_SET = new Set(ALLOWED_REQUEST_KEYS);
 const utf8Encoder = new TextEncoder();
 
 function utf8Bytes(s: string): number {
@@ -46,6 +56,10 @@ export function isReservedItemName(name: string): boolean {
 
 export function isBundleItemName(name: string): boolean {
   return trimSpaceOrFormat(name).toLowerCase() === RESERVED_BUNDLE_ITEM;
+}
+
+export function isValidLeaseId(id: string): boolean {
+  return LEASE_ID_RE.test(id);
 }
 
 export function validateEnvName(name: string): string {
@@ -133,12 +147,25 @@ export function validateRequest(body: unknown, maxTTL: number): string {
     return "cert_ttl is invalid";
   }
 
+  const leaseModeF = optStr(obj.lease_mode);
+  if (!leaseModeF.ok || (leaseModeF.value !== "" && leaseModeF.value !== LEASE_MODE_REVOCABLE)) {
+    return "lease_mode is invalid";
+  }
+
+  const maxLeaseTtl =
+    leaseModeF.value === LEASE_MODE_REVOCABLE ? MAX_REVOCABLE_LEASE_TTL_SECONDS : MAX_LEASE_TTL_SECONDS;
   const leaseTtlF = optInt(obj.lease_ttl);
-  if (!leaseTtlF.ok || leaseTtlF.value < 0 || leaseTtlF.value > MAX_LEASE_TTL_SECONDS) {
+  if (!leaseTtlF.ok || leaseTtlF.value < 0 || leaseTtlF.value > maxLeaseTtl) {
     return "lease_ttl is invalid";
   }
-  if (modeF.value === "sign" && leaseTtlF.value > 0) {
-    return "lease_ttl is not allowed for sign mode";
+  if (modeF.value === "sign" && (leaseTtlF.value > 0 || leaseModeF.value !== "")) {
+    return "lease is not allowed for sign mode";
+  }
+  if (rawItem === RESERVED_LIST_ITEM && (leaseTtlF.value > 0 || leaseModeF.value !== "")) {
+    return "lease is not allowed for #items";
+  }
+  if (deliveryF.value !== "ephemeral" && (leaseTtlF.value > 0 || leaseModeF.value !== "")) {
+    return "lease is only allowed for ephemeral delivery";
   }
 
   const isBundle = rawItem === RESERVED_BUNDLE_ITEM;
@@ -227,6 +254,7 @@ export interface PendingViewInput {
   certTTL: number;
   items?: BundleItem[];
   leaseTTL?: number;
+  leaseMode?: string;
   deviceId: string;
   deviceName: string;
 }
@@ -251,7 +279,128 @@ export function buildPendingView(record: PendingViewInput) {
     cert_ttl: record.certTTL || undefined,
     items: record.items && record.items.length > 0 ? record.items : undefined,
     lease_ttl: record.leaseTTL || undefined,
+    lease_mode: record.leaseMode || undefined,
     device_id: record.deviceId || undefined,
     device_name: record.deviceName || undefined,
   };
+}
+
+export interface LeaseGrantInput {
+  id: string;
+  item: string;
+  vault_item?: string;
+  vault_item_id?: string;
+  field?: string;
+  requested_field?: string;
+  ttl: number;
+}
+
+export interface LeaseIssued {
+  id: string;
+  item: string;
+  field?: string;
+  broker_share: string;
+  expires_at: string;
+}
+
+export interface LeaseView {
+  id: string;
+  device_id: string;
+  device_name?: string;
+  item: string;
+  vault_item?: string;
+  vault_item_id?: string;
+  field?: string;
+  requested_field?: string;
+  mode: "no_disk";
+  created_at: string;
+  expires_at: string;
+  last_used_at?: string;
+  use_count: number;
+}
+
+export interface DiskWriteEventView {
+  id: string;
+  request_id: string;
+  device_id?: string;
+  device_name?: string;
+  item: string;
+  path: string;
+  env_key?: string;
+  status: "confirmed" | "unconfirmed";
+  approved_at: string;
+  written_at?: string;
+  created_at: string;
+}
+
+export function sanitizeDiskWritePath(raw: string): string {
+  const cleaned = raw.replace(CTRL_RE, "").trim();
+  return cleaned === "" || utf8Bytes(cleaned) > MAX_DISK_WRITE_PATH_BYTES ? "" : cleaned;
+}
+
+export function validateLeaseGrants(raw: unknown): { ok: true; grants: LeaseGrantInput[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_LEASE_GRANTS) {
+    return { ok: false, error: "lease_grants must have 1..16 entries" };
+  }
+  const seen = new Set<string>();
+  const grants: LeaseGrantInput[] = [];
+  for (const elem of raw) {
+    if (elem === null || typeof elem !== "object" || Array.isArray(elem)) return { ok: false, error: "invalid lease grant" };
+    const obj = elem as Record<string, unknown>;
+    for (const k of Object.keys(obj)) if (!ALLOWED_GRANT_KEYS.has(k)) return { ok: false, error: "unknown lease grant field" };
+    const [id, item, vaultItem, vaultItemId, field, reqField] = [
+      optStr(obj.id), optStr(obj.item), optStr(obj.vault_item), optStr(obj.vault_item_id), optStr(obj.field), optStr(obj.requested_field),
+    ];
+    if (!id.ok || !isValidLeaseId(id.value) || seen.has(id.value)) return { ok: false, error: "invalid lease id" };
+    seen.add(id.value);
+    if (!item.ok || trimSpaceOrFormat(item.value) === "" || utf8Bytes(item.value) > 256 || isReservedItemName(item.value)) {
+      return { ok: false, error: "invalid lease item" };
+    }
+    if (!vaultItem.ok || utf8Bytes(vaultItem.value) > 256 || !vaultItemId.ok || utf8Bytes(vaultItemId.value) > 128) {
+      return { ok: false, error: "invalid vault metadata" };
+    }
+    const isField = (s: string) => s === "" || s === "password" || s === "note";
+    if (!field.ok || !isField(field.value) || !reqField.ok || !isField(reqField.value)) {
+      return { ok: false, error: "invalid lease field" };
+    }
+    if (typeof obj.ttl !== "number" || !Number.isInteger(obj.ttl) || obj.ttl < 1 || obj.ttl > MAX_REVOCABLE_LEASE_TTL_SECONDS) {
+      return { ok: false, error: "invalid lease ttl" };
+    }
+    grants.push({
+      id: id.value,
+      item: item.value,
+      vault_item: vaultItem.value || undefined,
+      vault_item_id: vaultItemId.value || undefined,
+      field: field.value || undefined,
+      requested_field: reqField.value || undefined,
+      ttl: obj.ttl,
+    });
+  }
+  return { ok: true, grants };
+}
+
+export function checkDecisionLeaseGrantsEligibility(p: {
+  decision: string;
+  deviceOK: boolean;
+  mode: string;
+  delivery: string;
+  item: string;
+  deviceId: string;
+  sealPublicKey: string;
+  payload: string;
+}): { ok: true } | { ok: false; status: number; reason: string } {
+  if (p.decision !== "approve") return { ok: false, status: 400, reason: "lease_grants only allowed on approve" };
+  if (!p.deviceOK) return { ok: false, status: 403, reason: "approver device token required for lease_grants" };
+  if (p.mode !== "write" || p.delivery !== "ephemeral" || p.item === RESERVED_LIST_ITEM || p.deviceId === "") {
+    return { ok: false, status: 400, reason: "request not eligible for lease_grants" };
+  }
+  if (p.sealPublicKey === "" || !p.payload.startsWith("v2.")) {
+    return { ok: false, status: 400, reason: "sealed v2 payload required for lease_grants" };
+  }
+  return { ok: true };
+}
+
+/** 仅对真正的持久落盘写入（write + 非 ephemeral + 非 #items 列表握手）签发落盘审计票据。 */
+export function shouldIssueDiskWriteTicket(mode: string, delivery: string, item: string): boolean {
+  return mode === "write" && delivery !== "ephemeral" && item !== RESERVED_LIST_ITEM;
 }
