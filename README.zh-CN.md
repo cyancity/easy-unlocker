@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo/easy-unlocker-mark.svg" alt="easy-unlocker" width="140">
+  <img src="assets/logo/easy-unlocker-icon.png" alt="easy-unlocker" width="140">
 </p>
 
 <h1 align="center">easy-unlocker</h1>

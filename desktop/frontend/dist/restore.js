@@ -116,7 +116,7 @@ function renderRestore() {
   const inApp = state.status?.paired && !gated();
   const back = inApp && step !== 6 ? `<button type="button" class="btn btn-text" data-act="r-leave" aria-label="回到凭据库">${ic("left")}<span class="lbl">回到凭据库</span></button>` : "";
   root.innerHTML = `<div class="onb"><section class="onb-card glass thick float" aria-label="换机恢复">
-    <div class="onb-top"><span class="brand-mark">${ic("lock")}</span><span class="grow brand-name">Easy Unlocker</span>${back}${step <= R_TOTAL ? `<span class="onb-progress">第 ${step} 步，共 ${R_TOTAL} 步</span>` : ""}</div>
+    <div class="onb-top">${BRAND_MARK}<span class="grow brand-name">Easy Unlocker</span>${back}${step <= R_TOTAL ? `<span class="onb-progress">第 ${step} 步，共 ${R_TOTAL} 步</span>` : ""}</div>
     <div class="bar" aria-hidden="true"><i style="transform:scaleX(${step / 6})"></i></div>${body}<div class="onb-foot">${foot}</div></section></div>`;
   const pw = $("r-pw");
   if (pw) pw.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); rUnlock(); } });

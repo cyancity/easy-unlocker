@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标底层：和前景 3D 图标本体同一道上浅下深的蓝紫渐变，方形遮罩露出的四角不跳色。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient android:angle="270" android:startColor="#FF606FF0" android:endColor="#FF414CCC" />
+</shape>

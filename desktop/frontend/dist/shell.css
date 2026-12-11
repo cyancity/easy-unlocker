@@ -33,8 +33,7 @@ body.bare .sidebar, body.bare .tabbar { display: none; }
 /* 侧栏 */
 .sidebar { border-radius: var(--r-big); padding: 10px 8px; display: flex; flex-direction: column; min-height: 0; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 2px 8px 12px; }
-.brand-mark { width: 28px; height: 28px; border-radius: var(--r-tile); display: grid; place-items: center; background: var(--accent); color: var(--on-accent); flex: none; }
-.brand-mark .ic { width: 18px; height: 18px; }
+.brand-mark { width: 28px; height: 28px; display: block; flex: none; }
 .brand-name { font-size: var(--fs-read); font-weight: var(--fw-strong); white-space: nowrap; }
 .nav { position: relative; flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 2px; padding-bottom: 6px; }
 .nav .lens { border-radius: var(--r-ctrl); }

@@ -1,35 +1,35 @@
 # easy-unlocker — 品牌标志
 
-## 体积纪律
+## 当前图标：指纹手机（2026-12-11 定稿）
 
-这个目录只放 **SVG 源 + 确实需要的位图**。不要提交打包 zip、同一图形的多尺寸位图副本、以及已有 SVG 对应的大 PNG——它们撑大的是 `.git` 历史，事后删掉当前文件也回收不了。
-
-需要多尺寸位图时从 SVG 现场渲染（已删的 `easy-unlocker-icon-{48,192,512,1024}.png` 就是这么来的），不要入库。
-
-## 文件
+电脑前一台手机，手机屏幕上一个指纹：手机上按一下，电脑这边解开。负责人从设计师用 Gemini 网页（Nano Banana）出的 4 个变体里选的变体 1。负责人明确要保留 3D 质感，**不要改画成矢量**，各尺寸都从 Gemini 原图缩放得到。
 
 | 文件 | 用途 |
 |---|---|
-| `easy-unlocker-icon.svg` / `-light.svg` | 方形图标源，深色 / 浅色。Android adaptive 前景与各密度 PNG 的渲染来源 |
-| `easy-unlocker-mark.svg` | 透明标志，锁梁内部与双眼为透明负形，深浅背景通用。README 用它 |
-| `easy-unlocker-logo.svg` / `-dark.svg` | 横版字标，浅底 / 深底 |
-| `easy-unlocker-logo.png` / `-dark.png` | 横版位图 1600 px，给不吃 SVG 的场合（OG / 社交预览） |
-| `easy-unlocker-mark-512.png` | 透明标志位图 512 px，需要 PNG 头像时用 |
-| `easy-unlocker-approved-dark.jpg` | 定稿设计原图（图像模型输出，1254 px）。SVG 是按它做的几何重建，原图保留作视觉真源 |
-| `easy-unlocker-preview.jpg` | 深 / 浅 / 圆形裁切三态预览，1290×540 |
+| `easy-unlocker-icon.png` | 主图标，1024 px，透明底，3D。README 用它；各平台 64 px 以上的位图都从它缩放 |
+| `easy-unlocker-icon-flat.png` | 扁平版，512 px，Gemini 按主图出的简化图。托盘和 32 px 以下的应用图标用它 |
+| `easy-unlocker-logo.png` / `-dark.png` | 横版字标 1600×410，浅底（透明）/ 深底，给 OG、社交预览这类不吃 SVG 的场合 |
 
-配色：深色版 `#22d3ee` / `#0f172a`；浅色版 `#0891b2` / `#f1f5f9`。
+Gemini 原图（2048 px，白底和透明底各一份）不进仓库，放在交接目录 `eu-ui-1211/icons-gemini-v2/原图/`。
 
-`approved-dark` 与 `preview` 原为 PNG（856 KB / 216 KB），2026-09-15 转 JPEG q85（137 KB / 63 KB）给仓库减重，观感无损。同时删掉了打包 zip（3.4 MB，仓库内文件的副本）、浅色版原图（776 KB，浅色 SVG 已是其干净重建，提示词见下）与各尺寸图标 PNG 副本。目录从 6.9 MB 降到 288 KB。
+## 各平台怎么来的
 
-## Android 集成
+生成脚本不进仓库（`build.py`，交接目录 `eu-ui-1211/icons-final/`），规则：
 
-Adaptive icon 用独立矢量前景 + 深蓝背景，前景缩放 0.82 以在各 launcher 遮罩下保住图形；API 33 资源额外带 monochrome 层；旧式密度 PNG 一并放进 app 资源。FCM 默认通知图标与创建库页面用透明单色标志。功能按钮图标保留各自语义。
+- **Windows 应用图标** `desktop/resources/app.ico`：16、20、24 用扁平版；32、40、48、64、128、256 用 3D 原图缩放，64 以下轻度锐化。48 及以下存 32 位位图，64 起存 PNG。改完用 `rsrc` 重生成 `desktop/rsrc_windows_{amd64,arm64}.syso`。
+- **托盘** `desktop/resources/tray.ico`：16 到 64 七档全用扁平版。缩小后把白色图形的覆盖率拉陡，细线不发灰；32 及以下手机画成实白，不画指纹，因为指纹线这时细到半个像素，只会变成噪点。
+- **Android**：
+  - 自适应图标前景是 3D 原图，本体占 108dp 画布里的 74dp，按各密度存 PNG（`drawable-*dpi/ic_launcher_foreground.png`）。
+  - 背景是同色上浅下深渐变（`drawable/ic_launcher_background.xml`）。
+  - API 33 单色层取扁平版的白色图形（`drawable-*dpi/ic_launcher_monochrome.png`）。
+  - 旧式 `mipmap-*dpi/ic_launcher.png` 也换成 3D 版，留作兜底。
+  - 通知小图标 `ic_unlocker` 是功能图标，没动。
+- **iOS** `AppIcon.png`：1024 不透明满版，3D 本体放大 4% 裁掉外沿斜面，四角垫同色渐变，系统再切圆角。
 
-minSdk 28 ≥ 26，`mipmap-anydpi-v26` 恒定命中，`android:roundIcon` 不需要 pre-26 的 PNG 兜底。
+## 体积纪律
 
-`scripts/release.sh` 无需改动：图标随 APK 资源自动打包。
+只放上表这几张。不要提交同一图形的多尺寸副本和打包 zip；要别的尺寸时从 `easy-unlocker-icon.png` 现场缩放。
 
-## 浅色版生成提示词（存档）
+## 旧标志（青色开锁「Agent 脸」）
 
-Strict color-only alternate of the approved Agent-face open lock: preserve geometry, eyes, placement and proportions; deep teal symbol on pale cool white background. Single square icon, no text or extra elements. A follow-up removed the generated checkerboard corners in favor of an opaque pale background.
+2026-12-11 整体换掉。旧的 SVG、PNG、定稿原图和预览图都从这个目录删了，需要时到 git 历史里取。
