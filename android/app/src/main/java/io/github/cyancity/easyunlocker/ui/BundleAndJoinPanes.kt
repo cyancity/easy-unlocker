@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -114,6 +116,7 @@ fun BundleBody(
             LeaseSelectorBlock(
                 choices = leaseChoices,
                 selectedTtl = req.selectedLeaseTtl,
+                revocable = ApprovalPolicy.isRevocableLease(req),
                 onSelect = { ttl -> onSelectLease(req.request_id, ttl) },
             )
         }
@@ -227,23 +230,26 @@ private fun FieldPill(label: String, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LeaseSelectorBlock(
     choices: List<Pair<Int, String>>,
     selectedTtl: Int,
+    revocable: Boolean = false,
     onSelect: (Int) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
         Text(
-            "本机内存租约（可缩短，不能延长）",
+            if (revocable) "免认证租约（仅不落盘 · 手机可随时吊销）" else "本机内存租约（可缩短，不能延长）",
             color = Tokens.muted,
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
             modifier = Modifier.padding(bottom = 8.dp),
         )
-        Row(
+        FlowRow(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             choices.forEach { (ttl, label) ->
                 FieldPill(label, selected = selectedTtl == ttl) { onSelect(ttl) }

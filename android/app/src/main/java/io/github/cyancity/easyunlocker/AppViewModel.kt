@@ -8,14 +8,16 @@ import io.github.cyancity.easyunlocker.crypto.BoxPayload
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
 import io.github.cyancity.easyunlocker.crypto.SshCert
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
+import io.github.cyancity.easyunlocker.data.ActiveLease
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.ApprovalValidation
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
-import io.github.cyancity.easyunlocker.data.BundleApprovedItem
+import io.github.cyancity.easyunlocker.data.BundleGrantInput
 import io.github.cyancity.easyunlocker.data.BundleRowState
 import io.github.cyancity.easyunlocker.data.BundleWire
+import io.github.cyancity.easyunlocker.data.DiskWriteEvent
 import io.github.cyancity.easyunlocker.data.HistoryEntry
 import io.github.cyancity.easyunlocker.data.HistoryStore
 import io.github.cyancity.easyunlocker.data.ImportCandidate
@@ -53,7 +55,18 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
-enum class Screen { Setup, SetupSecurity, Unlock, Vault, Item, Edit, Pair, Pairings, Settings, Pending, Approved, History, HistoryDetail, Import, Devices, Scan }
+enum class Screen {
+    Setup, SetupSecurity, Unlock, Vault, Item, Edit, Pair, Pairings, Settings, Pending, Approved,
+    History, HistoryDetail, Import, Devices, Scan, Leases, DiskWrites, DiskWriteDetail,
+}
+
+/** 改密或删条目后，提示用户一键吊销该条目关联的活跃租约。 */
+data class ItemLeasePrompt(
+    val vaultItemId: String,
+    val itemName: String,
+    val actionLabel: String,
+    val activeCount: Int,
+)
 
 /** 别的网关上有几条待批准。只报数量——批准必须在收到请求的那台网关上做，所以按钮是「切过去」。 */
 data class OtherPending(val pairingId: String, val count: Int)
@@ -118,8 +131,19 @@ data class UiState(
     val pairCodeExpiresAt: Long = 0,
     /** 这张配对码换出来的角色：requester（取凭据）/ approver（桌面批准端）。 */
     val pairCodeRole: String = "",
-    /** 每 +1 表示「把过期的推送通知收掉」；MainActivity 监听它调 Notifications.clearAll。 */
+    /** 每 +1 表示「把过期的推送通知收掉」；MainActivity 监听它调 Notifications.clearApprovalNotifications。 */
     val clearNotifications: Int = 0,
+    val leases: List<ActiveLease> = emptyList(),
+    val leasesLoading: Boolean = false,
+    val leasesError: String = "",
+    val diskWriteEvents: List<DiskWriteEvent> = emptyList(),
+    val diskWritesLoading: Boolean = false,
+    val diskWritesError: String = "",
+    val openDiskWriteEventId: String = "",
+    val openDiskWriteEvent: DiskWriteEvent? = null,
+    val pendingDiskWriteEventId: String = "",
+    val pendingOpenDiskWrites: Boolean = false,
+    val itemLeasePrompt: ItemLeasePrompt? = null,
 ) {
     /** 当前网关；空 = 未配对。UI 只关心这个，不关心列表本身。 */
     val activePairing: Pairing? get() = pairings.firstOrNull { it.id == activePairingId }
@@ -351,7 +375,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 通知点进来。推送里带了 gateway（网关公网地址）时先切到对应网关，
      * 否则保留当前；旧 Broker 不带这个字段，行为不变。
      */
-    fun markFromNotification(gateway: String? = null, kind: String? = null, joinRequestId: String? = null) {
+    fun markFromNotification(
+        gateway: String? = null,
+        kind: String? = null,
+        joinRequestId: String? = null,
+        diskWriteEventId: String? = null,
+    ) {
         val target = gateway?.takeIf { it.isNotBlank() }?.let { g ->
             _state.value.pairings.firstOrNull { normalizeGatewayUrl(it.url) == normalizeGatewayUrl(g) }
         }
@@ -359,6 +388,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (switched && target != null) {
             prefs.activePairingId = target.id
         }
+        val isDiskWrite = kind == Notifications.KIND_DISK_WRITE
+        val cleanEventId = diskWriteEventId?.trim().orEmpty()
         _state.value = _state.value.copy(
             fromNotification = true,
             activePairingId = target?.id ?: _state.value.activePairingId,
@@ -366,8 +397,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             selectedPending = if (switched) null else _state.value.selectedPending,
             joinRequests = if (switched) emptyList() else _state.value.joinRequests,
             focusJoinRequestId = if (kind == "join") joinRequestId.orEmpty() else "",
+            leases = if (switched) emptyList() else _state.value.leases,
+            diskWriteEvents = if (switched) emptyList() else _state.value.diskWriteEvents,
+            openDiskWriteEvent = if (switched || isDiskWrite) null else _state.value.openDiskWriteEvent,
+            pendingDiskWriteEventId = if (isDiskWrite) cleanEventId else _state.value.pendingDiskWriteEventId,
+            pendingOpenDiskWrites = if (isDiskWrite) true else _state.value.pendingOpenDiskWrites,
         )
         if (switched) onActiveChanged()
+        if (isDiskWrite && repo.isUnlocked()) {
+            _state.value = _state.value.copy(pendingDiskWriteEventId = "", pendingOpenDiskWrites = false, fromNotification = false)
+            if (cleanEventId.isNotBlank()) openDiskWriteDetail(cleanEventId) else openDiskWrites()
+        }
     }
 
     fun lock() {
@@ -383,7 +423,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             editingId = null,
             formError = "",
             loading = false,
-            message = if (_state.value.pending.isNotEmpty() || _state.value.fromNotification) "有请求待批准" else "",
+            itemLeasePrompt = null,
+            openDiskWriteEvent = null,
+            message = when {
+                _state.value.pendingOpenDiskWrites -> "有落盘审计通知待查看"
+                _state.value.pending.isNotEmpty() || _state.value.fromNotification -> "有请求待批准"
+                else -> ""
+            },
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
             biometricSealError = "",
@@ -675,20 +721,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!repo.isUnlocked()) return
         // 开库即同步一次：先拉网关上的库按条目合并，再把本地有而网关没有的推上去。
         syncVault()
+        val pendingDw = _state.value.pendingOpenDiskWrites
+        val pendingDwId = _state.value.pendingDiskWriteEventId
         val wantPending = preferred == Screen.Pending ||
-            _state.value.fromNotification ||
+            (!pendingDw && _state.value.fromNotification) ||
             _state.value.pending.isNotEmpty()
         val screen = when {
+            pendingDw && pendingDwId.isNotBlank() -> Screen.DiskWriteDetail
+            pendingDw -> Screen.DiskWrites
             preferred == Screen.Pair || preferred == Screen.Pairings || preferred == Screen.Settings ||
-                preferred == Screen.Edit || preferred == Screen.Item -> preferred
+                preferred == Screen.Edit || preferred == Screen.Item ||
+                preferred == Screen.Leases || preferred == Screen.DiskWrites || preferred == Screen.DiskWriteDetail -> preferred
             wantPending -> Screen.Pending
-        else -> Screen.Vault
+            else -> Screen.Vault
         }
         _state.value = _state.value.copy(
             screen = screen,
             items = repo.items(),
             message = "",
             fromNotification = false,
+            pendingOpenDiskWrites = false,
+            pendingDiskWriteEventId = "",
+            openDiskWriteEventId = if (pendingDw && pendingDwId.isNotBlank()) pendingDwId else _state.value.openDiskWriteEventId,
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
             biometricSealError = "",
@@ -696,10 +750,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             legacyRecoveryFiles = repo.inspectLegacyRecoveryFiles().displayPaths,
             recoveryPreview = "",
         )
-        if (screen == Screen.Pending) silentRefresh(forceOpen = true, showLoading = _state.value.pending.isEmpty())
-        else if (_state.value.pending.isEmpty() && _state.value.activePairing != null) {
-            // 解锁进来时没有待批准：通知栏里那条多半已经过期了，顺手收掉
-            dropStaleNotifications()
+        when {
+            screen == Screen.DiskWriteDetail && pendingDwId.isNotBlank() -> {
+                loadDiskWriteDetail(pendingDwId)
+                loadLeases(silent = true)
+            }
+            screen == Screen.DiskWrites -> {
+                loadDiskWriteEvents(silent = false)
+                loadLeases(silent = true)
+            }
+            screen == Screen.Pending -> silentRefresh(forceOpen = true, showLoading = _state.value.pending.isEmpty())
+            _state.value.pending.isEmpty() && _state.value.activePairing != null -> {
+                // 解锁进来时没有待批准：通知栏里那条审批通知多半已经过期了，顺手收掉（不碰落盘通知）
+                dropStaleNotifications()
+            }
         }
     }
 
@@ -747,6 +811,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(formError = it)
             return
         }
+        val prev = editing?.let { id -> _state.value.items.firstOrNull { it.id == id } }
         runCatching {
             if (editing == null) {
                 repo.add(trimmed, secret, note)
@@ -765,6 +830,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     formError = "",
                     toast = "已保存",
                 )
+                if (prev != null && (prev.secret != secret || prev.note != note)) {
+                    checkItemActiveLeases(editing, trimmed, "已修改")
+                }
             }
         }.onFailure { _state.value = _state.value.copy(formError = it.message ?: "无法保存") }
     }
@@ -778,6 +846,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteItem(id: String) {
+        val prev = _state.value.items.firstOrNull { it.id == id }
         runCatching {
             repo.delete(id)
             _state.value = _state.value.copy(
@@ -786,6 +855,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 openItemId = if (_state.value.openItemId == id) null else _state.value.openItemId,
                 toast = "已删除",
             )
+            if (prev != null) {
+                checkItemActiveLeases(id, prev.name, "已删除")
+            }
         }.onFailure { _state.value = _state.value.copy(toast = it.message ?: "无法删除") }
     }
 
@@ -1049,6 +1121,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             joinRequests = emptyList(),
             joinLinkUrl = "",
             focusJoinRequestId = "",
+            leases = emptyList(),
+            leasesError = "",
+            diskWriteEvents = emptyList(),
+            diskWritesError = "",
+            openDiskWriteEvent = null,
+            openDiskWriteEventId = "",
+            itemLeasePrompt = null,
             incoming = false,
             timedOut = false,
             offline = false,
@@ -1070,6 +1149,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
         devicesLoadedFor = _state.value.activePairingId
         loadDevices()
+        loadLeases(silent = true)
     }
 
     /** 冷启动/回前台补一次设备表：设置页「设备」那行不该等到点进设备页才有内容。 */
@@ -1106,6 +1186,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             joinRequests = if (wasActive) emptyList() else _state.value.joinRequests,
             joinLinkUrl = if (wasActive) "" else _state.value.joinLinkUrl,
             focusJoinRequestId = if (wasActive) "" else _state.value.focusJoinRequestId,
+            leases = if (wasActive) emptyList() else _state.value.leases,
+            leasesError = if (wasActive) "" else _state.value.leasesError,
+            diskWriteEvents = if (wasActive) emptyList() else _state.value.diskWriteEvents,
+            diskWritesError = if (wasActive) "" else _state.value.diskWritesError,
+            openDiskWriteEvent = if (wasActive) null else _state.value.openDiskWriteEvent,
+            openDiskWriteEventId = if (wasActive) "" else _state.value.openDiskWriteEventId,
+            itemLeasePrompt = if (wasActive) null else _state.value.itemLeasePrompt,
             devicesByPairing = _state.value.devicesByPairing - id,
             devicesErrorByPairing = _state.value.devicesErrorByPairing - id,
             otherPending = _state.value.otherPending.filterNot { it.pairingId == id },
@@ -1335,6 +1422,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             )
                         } else {
                             loadDevices()
+                            loadLeases(silent = true)
                             _state.value = _state.value.copy(toast = "已撤销")
                         }
                     },
@@ -1872,23 +1960,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val maxLease = ApprovalPolicy.effectiveMaxLeaseTtl(pending)
                 val approvedLease = ApprovalPolicy.resolveApprovedLeaseTtl(pending, pending.selectedLeaseTtl)
-                val payloadBytes = if (maxLease > 0) {
-                    BundleWire.encode(
-                        listOf(
-                            BundleApprovedItem(
+                val prepared = if (maxLease > 0) {
+                    BundleWire.prepareLeaseBundle(
+                        req = pending,
+                        entries = listOf(
+                            BundleGrantInput(
                                 env = BundleWire.safeSingleEnvName(pending.item),
-                                item = item.name,
-                                field = field,
+                                requestedItem = pending.item,
+                                requestedField = pending.field,
+                                vaultItem = item,
+                                releasedField = field,
                                 value = value,
-                            )
+                            ),
                         ),
-                        approvedLease,
+                        approvedLeaseTtl = approvedLease,
                     )
                 } else {
-                    value.toByteArray(Charsets.UTF_8)
+                    null
                 }
+                val payloadBytes = prepared?.payloadBytes ?: value.toByteArray(Charsets.UTF_8)
+                val leaseGrants = prepared?.grants.orEmpty()
                 val envelope = BoxPayload.seal(pending.seal_public_key, pending.request_id, payloadBytes)
-                broker.decide(pending.request_id, "approve", envelope)
+                broker.decide(pending.request_id, "approve", envelope, leaseGrants)
                 if (_state.value.rememberAlias && pending.item.isNotBlank() &&
                     pending.item.lowercase() != item.name.lowercase() &&
                     pending.item.lowercase() !in item.aliases.map { it.lowercase() }
@@ -1915,6 +2008,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         toast = "",
                     )
                     dropStaleNotifications()
+                    if (leaseGrants.isNotEmpty()) loadLeases(silent = true)
                     releaseVault()
                 }
             } catch (e: Exception) {
@@ -1950,7 +2044,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(toast = "请至少勾选一项")
             return
         }
-        val approvedEntries = mutableListOf<BundleApprovedItem>()
+        val grantInputs = mutableListOf<BundleGrantInput>()
         for (row in checkedRows) {
             val item = vaultItems.firstOrNull { it.id == row.selectedItemId } ?: run {
                 _state.value = _state.value.copy(toast = "${row.env} 尚未选择条目")
@@ -1961,23 +2055,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = _state.value.copy(toast = "${row.env} 对应栏为空")
                 return
             }
-            approvedEntries.add(BundleApprovedItem(env = row.env, item = item.name, field = row.selectedField, value = v))
+            grantInputs.add(
+                BundleGrantInput(
+                    env = row.env,
+                    requestedItem = row.item,
+                    requestedField = row.requestedField,
+                    vaultItem = item,
+                    releasedField = row.selectedField,
+                    value = v,
+                ),
+            )
         }
         val approvedLease = ApprovalPolicy.resolveApprovedLeaseTtl(pending, pending.selectedLeaseTtl)
         holdVault()
         bg {
             try {
                 require(pending.seal_public_key.isNotBlank()) { "这次批量请求缺少传输公钥" }
-                val raw = BundleWire.encode(approvedEntries, approvedLease)
-                val envelope = BoxPayload.seal(pending.seal_public_key, pending.request_id, raw)
-                broker.decide(pending.request_id, "approve", envelope)
-                val summary = approvedEntries.joinToString(", ") { it.env }
+                val prepared = BundleWire.prepareLeaseBundle(pending, grantInputs, approvedLease)
+                val envelope = BoxPayload.seal(pending.seal_public_key, pending.request_id, prepared.payloadBytes)
+                broker.decide(pending.request_id, "approve", envelope, prepared.grants)
+                val summary = prepared.items.joinToString(", ") { it.env }
                 val leaseLabel = if (approvedLease > 0) " · 租约 ${BundleWire.formatLeaseDuration(approvedLease)}" else ""
                 main.post {
                     rememberDecision(
                         pending,
                         "approved",
-                        itemName = "批量（${approvedEntries.size} 项）：$summary",
+                        itemName = "批量（${prepared.items.size} 项）：$summary",
                         via = via,
                         field = "批量$leaseLabel",
                         kind = "bundle",
@@ -1987,13 +2090,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         selectedPending = null,
                         pending = _state.value.pending.filterNot { it.request_id == pending.request_id },
                         items = repo.items(),
-                        lastApprovedItem = "批量 ${approvedEntries.size} 项",
+                        lastApprovedItem = "批量 ${prepared.items.size} 项",
                         lastApprovedRequester = pending.requester,
                         screen = Screen.Approved,
                         timedOut = false,
                         toast = "",
                     )
                     dropStaleNotifications()
+                    if (prepared.grants.isNotEmpty()) loadLeases(silent = true)
                     releaseVault()
                 }
             } catch (e: Exception) {
@@ -2143,6 +2247,215 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 dropStaleNotifications()
             }
         }
+    }
+
+    // ---------- 已授权租约与落盘审计记录 ----------
+
+    fun openLeases() {
+        _state.value = _state.value.copy(screen = Screen.Leases, leasesError = "")
+        loadLeases(silent = false)
+    }
+
+    fun loadLeases(silent: Boolean = false) {
+        val pairing = _state.value.activePairing
+        if (pairing == null || pairing.deviceToken.isBlank()) {
+            _state.value = _state.value.copy(leases = emptyList(), leasesLoading = false, leasesError = if (silent) "" else "请先配对网关")
+            return
+        }
+        val pairingId = pairing.id
+        if (!silent) _state.value = _state.value.copy(leasesLoading = true, leasesError = "")
+        Thread {
+            val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).leases() }
+            main.post {
+                if (_state.value.activePairingId != pairingId) return@post
+                result.fold(
+                    onSuccess = { list ->
+                        _state.value = _state.value.copy(leases = list, leasesLoading = false, leasesError = "")
+                    },
+                    onFailure = { e ->
+                        _state.value = _state.value.copy(
+                            leasesLoading = false,
+                            leasesError = if (silent) _state.value.leasesError else (e.message ?: "加载租约失败"),
+                        )
+                    },
+                )
+            }
+        }.start()
+    }
+
+    fun revokeSingleLease(id: String) = revokeLeasesWith(id = id, successText = { "已吊销该租约" })
+
+    fun revokeDeviceLeases(deviceId: String) =
+        revokeLeasesWith(deviceId = deviceId, successText = { n -> if (n > 0) "已吊销该设备 $n 条租约" else "该设备当前无活跃租约" })
+
+    fun revokeAllLeases() =
+        revokeLeasesWith(all = true, successText = { n -> "已吊销全部 $n 条租约" })
+
+    fun revokeItemLeases(vaultItemId: String) =
+        revokeLeasesWith(
+            vaultItemId = vaultItemId,
+            clearPrompt = true,
+            successText = { n -> if (n > 0) "已吊销该条目 $n 条关联租约" else "该条目当前无活跃租约" },
+        )
+
+    fun dismissItemLeasePrompt() {
+        _state.value = _state.value.copy(itemLeasePrompt = null)
+    }
+
+    private fun revokeLeasesWith(
+        id: String? = null,
+        deviceId: String? = null,
+        vaultItemId: String? = null,
+        all: Boolean = false,
+        clearPrompt: Boolean = false,
+        successText: (Int) -> String,
+    ) {
+        val pairing = _state.value.activePairing ?: return
+        val pairingId = pairing.id
+        Thread {
+            val result = runCatching {
+                val c = BrokerClient(pairing.url, pairing.deviceToken)
+                val count = c.revokeLease(id = id, deviceId = deviceId, vaultItemId = vaultItemId, all = all)
+                val refreshed = runCatching { c.leases() }.getOrNull()
+                count to refreshed
+            }
+            main.post {
+                if (_state.value.activePairingId != pairingId) return@post
+                result.fold(
+                    onSuccess = { (count, refreshed) ->
+                        _state.value = _state.value.copy(
+                            leases = refreshed ?: _state.value.leases.filterNot { lease ->
+                                all ||
+                                    (!id.isNullOrBlank() && lease.id == id) ||
+                                    (!deviceId.isNullOrBlank() && lease.deviceId == deviceId) ||
+                                    (!vaultItemId.isNullOrBlank() && lease.vaultItemId == vaultItemId)
+                            },
+                            itemLeasePrompt = if (clearPrompt) null else _state.value.itemLeasePrompt,
+                            toast = successText(count),
+                        )
+                    },
+                    onFailure = { e ->
+                        _state.value = _state.value.copy(
+                            itemLeasePrompt = if (clearPrompt) null else _state.value.itemLeasePrompt,
+                            toast = e.message ?: "吊销租约失败",
+                        )
+                    },
+                )
+            }
+        }.start()
+    }
+
+    private fun checkItemActiveLeases(vaultItemId: String, itemName: String, actionLabel: String) {
+        val pairing = _state.value.activePairing ?: return
+        if (pairing.deviceToken.isBlank() || vaultItemId.isBlank()) return
+        val pairingId = pairing.id
+        val gen = lockGen.get()
+        Thread {
+            val list = runCatching { BrokerClient(pairing.url, pairing.deviceToken).leases() }.getOrNull() ?: return@Thread
+            val count = list.count { it.vaultItemId == vaultItemId }
+            if (count <= 0) return@Thread
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                if (_state.value.activePairingId != pairingId) return@post
+                _state.value = _state.value.copy(
+                    leases = list,
+                    itemLeasePrompt = ItemLeasePrompt(
+                        vaultItemId = vaultItemId,
+                        itemName = itemName,
+                        actionLabel = actionLabel,
+                        activeCount = count,
+                    ),
+                )
+            }
+        }.start()
+    }
+
+    fun openDiskWrites() {
+        _state.value = _state.value.copy(screen = Screen.DiskWrites, diskWritesError = "")
+        loadDiskWriteEvents(silent = false)
+    }
+
+    fun loadDiskWriteEvents(silent: Boolean = false) {
+        val pairing = _state.value.activePairing
+        if (pairing == null || pairing.deviceToken.isBlank()) {
+            _state.value = _state.value.copy(
+                diskWriteEvents = emptyList(),
+                diskWritesLoading = false,
+                diskWritesError = if (silent) "" else "请先配对网关",
+            )
+            return
+        }
+        val pairingId = pairing.id
+        if (!silent) _state.value = _state.value.copy(diskWritesLoading = true, diskWritesError = "")
+        Thread {
+            val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).diskWriteEvents() }
+            main.post {
+                if (_state.value.activePairingId != pairingId) return@post
+                result.fold(
+                    onSuccess = { list ->
+                        _state.value = _state.value.copy(
+                            diskWriteEvents = list,
+                            diskWritesLoading = false,
+                            diskWritesError = "",
+                        )
+                    },
+                    onFailure = { e ->
+                        _state.value = _state.value.copy(
+                            diskWritesLoading = false,
+                            diskWritesError = if (silent) _state.value.diskWritesError else (e.message ?: "加载落盘记录失败"),
+                        )
+                    },
+                )
+            }
+        }.start()
+    }
+
+    fun openDiskWriteDetail(eventId: String) {
+        val clean = eventId.trim()
+        if (clean.isEmpty()) {
+            openDiskWrites()
+            return
+        }
+        val cached = _state.value.diskWriteEvents.firstOrNull { it.id == clean }
+        _state.value = _state.value.copy(
+            screen = Screen.DiskWriteDetail,
+            openDiskWriteEventId = clean,
+            openDiskWriteEvent = cached,
+            diskWritesError = "",
+        )
+        loadDiskWriteDetail(clean)
+        loadLeases(silent = true)
+    }
+
+    private fun loadDiskWriteDetail(eventId: String) {
+        val pairing = _state.value.activePairing
+        if (pairing == null || pairing.deviceToken.isBlank()) {
+            _state.value = _state.value.copy(diskWritesLoading = false, diskWritesError = "当前未配对网关")
+            return
+        }
+        val pairingId = pairing.id
+        _state.value = _state.value.copy(diskWritesLoading = true, diskWritesError = "")
+        Thread {
+            val result = runCatching { BrokerClient(pairing.url, pairing.deviceToken).diskWriteEvent(eventId) }
+            main.post {
+                if (_state.value.activePairingId != pairingId) return@post
+                result.fold(
+                    onSuccess = { ev ->
+                        _state.value = _state.value.copy(
+                            openDiskWriteEvent = ev ?: _state.value.openDiskWriteEvent,
+                            diskWritesLoading = false,
+                            diskWritesError = if (ev == null && _state.value.openDiskWriteEvent == null) "该落盘记录不存在或已超过 7 天保留期" else "",
+                        )
+                    },
+                    onFailure = { e ->
+                        _state.value = _state.value.copy(
+                            diskWritesLoading = false,
+                            diskWritesError = e.message ?: "拉取落盘详情失败",
+                        )
+                    },
+                )
+            }
+        }.start()
     }
 
     override fun onCleared() {
