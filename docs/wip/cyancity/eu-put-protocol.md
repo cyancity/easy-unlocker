@@ -18,7 +18,7 @@
 - [x] Go broker 与 worker 单测/parity fixture；worker typecheck。
 - [x] 已 rebase 到含 57dca03 的当前 main。
 - [x] 第二轮审查修复：`DecodeDecisionJSON` 对嵌套 `lease_grants` 严格键名/大小写一致；显式空串/null/非字符串 `decision_kind` 双端 fail-closed；补 Go broker 跨设备重放、嵌套键与 decision_kind 回归。
-- [ ] 待办：最终测试、推送安全修复提交并盯 CI。
+- [x] 第二轮修复已推送；相关 Go/worker 本地测试通过，Windows CI 已在修复 head 通过。
 
 ## 下一步（接手指南）
 先跑 `git status` 确认分支；Go 测试用 docker 镜像 `eu-go-test:local`，重命令套 `/home/ubuntu/handoff-files/heavy.sh`；worker 测试在 `worker/` 下 `npm test` 与 `npm run typecheck`（本机 npm remote tarball 被禁时可临时 symlink 其它 worktree 的相同 lockfile node_modules，勿提交）。
