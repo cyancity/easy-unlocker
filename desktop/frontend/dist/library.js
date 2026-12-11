@@ -229,7 +229,7 @@ function bindLibrary() {
     if (!t || t.disabled) return;
     const d = t.dataset;
     if (d.sel) {
-      lib.adding = null;
+      if (lib.adding) dropAdd();
       selectItem(d.sel, true);
       if (isNarrow()) lib.mDetail = true;
       renderLibPanes();

@@ -10,7 +10,7 @@ let reqTtl = 900;
 
 function goto(p) {
   if (page === "restore" && p !== "restore") stopQr();
-  if (p !== "library") lib.flash = "";
+  if (p !== "library") { lib.flash = ""; if (lib.adding) dropAdd(); }
   page = p;
   document.body.classList.toggle("bare", p === "restore" || p === "lock");
   document.body.style.overflow = "";
@@ -89,9 +89,10 @@ async function doSync() {
 // 锁库时先把明文和条目从界面拿掉，没到点的剪贴板也马上清。
 function wipeVaultUi() {
   releaseHolds();
-  lib.detail = null; lib.sel = ""; lib.editNote = false; lib.fresh = null; lib.adding = null; lib.added.clear();
+  lib.detail = null; lib.sel = ""; lib.editNote = false; lib.fresh = null;
   ["lib-detail", "lib-list", "device-list"].forEach((id) => { const el = $(id); if (el) el.innerHTML = ""; });
   wipeLeasePanels();
+  dropAdd(); lib.added.clear();
   return B.flushClipClear();
 }
 

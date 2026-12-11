@@ -178,3 +178,84 @@ test("智能导入：单栏向导，账本默认收起成一行，点开是抽�
   assert.deepEqual(errors, []);
   await context.close();
 });
+
+// 后端照常收下 AddItem，但结果扣住，直到测试调 window.__releaseAdd()（模拟慢同步）；记下调用次数。
+const holdAdd = (page) => page.evaluate(() => {
+  const app = window.go.main.App;
+  const orig = app.AddItem.bind(app);
+  window.__addCalls = 0;
+  app.AddItem = (...a) => { window.__addCalls++; const p = orig(...a); return new Promise((res, rej) => { window.__releaseAdd = () => p.then(res, rej); }); };
+});
+
+test("添加面板：保存在途时改窗口大小或改类型，不能再提交第二次（F1）", async () => {
+  const { page, errors, context } = await openApp(browser, { width: 1280, height: 820 });
+  await nav(page, "library");
+  await holdAdd(page);
+  await page.click('.lib-top [data-act="add"]');
+  await page.selectOption("#add-cat", "api");
+  await page.fill("#add-name", "RACE_ONE");
+  await page.fill("#add-secret", "demo-typed-value");
+  await page.click("#add-save");
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await page.waitForTimeout(200);
+  assert.ok(await page.locator("#add-save").isDisabled(), "改窗口大小后保存按钮又能点了");
+  assert.ok(await page.locator("#add-cat").isDisabled(), "保存在途时还能改类型");
+  await page.locator("#add-save").click({ force: true });
+  await page.evaluate(() => document.getElementById("add-form").requestSubmit());
+  assert.equal(await page.evaluate(() => window.__addCalls), 1);
+  await page.evaluate(() => window.__releaseAdd());
+  await page.waitForSelector('[data-sel="RACE_ONE"] .chip.ok');
+  assert.equal(await page.evaluate(() => window.__addCalls), 1);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("添加面板：保存在途时锁库，迟到的结果不回写凭据库、不弹成功提示（F2）", async () => {
+  const { page, errors, context } = await openApp(browser, {});
+  await nav(page, "library");
+  await holdAdd(page);
+  await page.click('.lib-top [data-act="add"]');
+  await page.selectOption("#add-cat", "api");
+  await page.fill("#add-name", "RACE_LOCK");
+  await page.fill("#add-secret", "demo-typed-value");
+  await page.click("#add-save");
+  await page.evaluate(() => doLock());
+  await page.waitForSelector("#page-lock.active");
+  await page.evaluate(() => window.__releaseAdd());
+  await page.waitForTimeout(300);
+  const st = await page.evaluate(() => ({
+    page: document.querySelector(".page.active").id,
+    added: [...lib.added], sel: lib.sel,
+    toasts: [...document.querySelectorAll("#toast-root .toast")].map((t) => t.textContent).filter((t) => /已添加/.test(t)),
+  }));
+  assert.deepEqual(st, { page: "page-lock", added: [], sel: "", toasts: [] });
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("添加面板：切到别的页面（含新审批自动跳转）就关掉，输入的值不留在隐藏的 DOM 里（F3）", async () => {
+  const { page, errors, context } = await openApp(browser, {});
+  await nav(page, "library");
+  await page.click('.lib-top [data-act="add"]');
+  await page.fill("#add-secret", "demo-typed-value");
+  await page.evaluate(() => goto("approve"));
+  const st = await page.evaluate(() => ({
+    adding: lib.adding, panel: !!document.querySelector(".add-panel"),
+    leaked: [...document.querySelectorAll("input, textarea")].some((el) => el.value === "demo-typed-value"),
+  }));
+  assert.deepEqual(st, { adding: null, panel: false, leaked: false });
+  await nav(page, "library");
+  assert.equal(await page.locator('.lib-top [data-act="add"]').getAttribute("aria-pressed"), "false");
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test("添加面板：点列表行关面板时，「添加」按钮不再是按下态（F4）", async () => {
+  const { page, context } = await openApp(browser, {});
+  await nav(page, "library");
+  await page.click('.lib-top [data-act="add"]');
+  assert.equal(await page.locator('.lib-top [data-act="add"]').getAttribute("aria-pressed"), "true");
+  await page.click("#lib-list .row");
+  assert.equal(await page.locator('.lib-top [data-act="add"]').getAttribute("aria-pressed"), "false");
+  await context.close();
+});

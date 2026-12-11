@@ -88,7 +88,12 @@
 .af .opt-tag { margin-left: 6px; color: var(--muted); }
 .add-panel .input { height: var(--h-ctrl); font-size: var(--fs-body); padding: 0 10px; }
 .add-panel .input.area { height: auto; min-height: 96px; padding: 8px 10px; resize: vertical; line-height: var(--lh-body); }
-.add-panel select.input { appearance: auto; cursor: pointer; }
+.add-panel .sel { position: relative; }
+.add-panel select.input { appearance: none; -webkit-appearance: none; width: 100%; padding-right: 36px; cursor: pointer; }
+.add-panel .sel > .ic { position: absolute; right: 10px; top: 50%; width: 16px; height: 16px; margin-top: -8px; color: var(--muted); pointer-events: none; }
+.add-panel select.input:disabled { cursor: not-allowed; }
+/* 添加面板开着时，工具条上的「添加」是按下态 */
+.lib-top .btn-primary[aria-pressed="true"] { background: var(--accent-h); }
 .add-panel .pw .input { padding-right: 44px; }
 .add-panel .pw .icon-btn { top: 2px; right: 2px; }
 .add-foot { display: flex; align-items: center; gap: 8px; padding: 20px 24px 0; }
