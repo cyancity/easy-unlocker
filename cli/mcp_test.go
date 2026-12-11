@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -365,5 +366,52 @@ func TestServeMCPDeepValidNonObjectDoesNotCrashOrHang(t *testing.T) {
 	responses := decodeMCPResponses(t, output)
 	if len(responses) != 1 || responses[0].Error == nil || (responses[0].Error.Code != -32700 && responses[0].Error.Code != -32600) || string(responses[0].ID) != "null" {
 		t.Fatalf("deep non-object response=%+v, want parse/invalid error id null", responses)
+	}
+}
+
+func TestServeMCPCancellationAndDeadlineReturnPromptlyWithOpenInput(t *testing.T) {
+	for name, tc := range map[string]struct {
+		newCtx func() (context.Context, context.CancelFunc)
+		wait   time.Duration
+		want   error
+	}{
+		"canceled": {
+			newCtx: func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
+			wait:   0,
+			want:   context.Canceled,
+		},
+		"deadline exceeded": {
+			newCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 30*time.Millisecond)
+			},
+			wait: 40 * time.Millisecond,
+			want: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			ctx, cancel := tc.newCtx()
+			defer cancel()
+			var out bytes.Buffer
+			done := make(chan error, 1)
+			go func() {
+				done <- ServeMCP(ctx, reader, &out, &mcpTestHandler{}, "easyGet-test", "test-version")
+			}()
+			if tc.wait == 0 {
+				cancel()
+			} else {
+				time.Sleep(tc.wait)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("ServeMCP err=%v, want %v", err, tc.want)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("ServeMCP did not return promptly after context cancellation/deadline")
+			}
+		})
 	}
 }

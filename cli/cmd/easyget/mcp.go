@@ -43,8 +43,6 @@ func runMCP(settings cli.Settings, configPath string, args []string) error {
 	}
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	stopStdin := context.AfterFunc(sigCtx, func() { _ = os.Stdin.Close() })
-	defer stopStdin()
 	return cli.ServeMCP(sigCtx, os.Stdin, os.Stdout, handler, "easyGet", version)
 }
 

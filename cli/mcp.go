@@ -40,6 +40,11 @@ type MCPHandler interface {
 	CallTool(ctx context.Context, name string, arguments json.RawMessage) (any, error)
 }
 
+type mcpReadItem struct {
+	line []byte
+	err  error
+}
+
 // ServeMCP speaks newline-delimited JSON-RPC 2.0 over stdio. Only MCP messages may
 // go to out; diagnostics belong on stderr in the caller.
 func ServeMCP(ctx context.Context, in io.Reader, out io.Writer, handler MCPHandler, serverName, serverVersion string) error {
@@ -48,36 +53,86 @@ func ServeMCP(ctx context.Context, in io.Reader, out io.Writer, handler MCPHandl
 	}
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 64*1024), mcpMaxMessageBytes)
+	readCh := make(chan mcpReadItem)
+	ackCh := make(chan struct{})
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		defer close(readCh)
+		for scanner.Scan() {
+			line := append([]byte(nil), scanner.Bytes()...)
+			select {
+			case readCh <- mcpReadItem{line: line}:
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			}
+			select {
+			case <-ackCh:
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			select {
+			case readCh <- mcpReadItem{err: err}:
+			case <-ctx.Done():
+			case <-done:
+			}
+		}
+	}()
+
+	ack := func() error {
+		select {
+		case ackCh <- struct{}{}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	initialized := false
-	for scanner.Scan() {
+	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
-		}
-		line := scanner.Bytes()
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		resp, respond := handleMCPMessage(ctx, line, handler, serverName, serverVersion, &initialized)
-		if !respond {
-			continue
-		}
-		encoded, err := json.Marshal(resp)
-		if err != nil {
-			return errors.New("cannot encode MCP response")
-		}
-		if _, err := out.Write(append(encoded, '\n')); err != nil {
-			return err
+		case item, ok := <-readCh:
+			if !ok {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return nil
+			}
+			if item.err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("cannot read MCP message: %w", item.err)
+			}
+			line := item.line
+			if len(bytes.TrimSpace(line)) == 0 {
+				if err := ack(); err != nil {
+					return err
+				}
+				continue
+			}
+			resp, respond := handleMCPMessage(ctx, line, handler, serverName, serverVersion, &initialized)
+			if respond {
+				encoded, err := json.Marshal(resp)
+				if err != nil {
+					return errors.New("cannot encode MCP response")
+				}
+				if _, err := out.Write(append(encoded, '\n')); err != nil {
+					return err
+				}
+			}
+			if err := ack(); err != nil {
+				return err
+			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return ctx.Err()
-		}
-		return fmt.Errorf("cannot read MCP message: %w", err)
-	}
-	return nil
 }
 
 func handleMCPMessage(ctx context.Context, line []byte, handler MCPHandler, serverName, serverVersion string, initialized *bool) (map[string]any, bool) {

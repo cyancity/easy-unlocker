@@ -10,7 +10,7 @@
 - [x] 返回结构只含元数据：items、aliases、fetched_at、cache_missing/cache_age/stale/refreshed、active_leases（id/item/field/scope_dir/expires_at/remaining_seconds）。测试断言不含租约明文或 broker_share。
 - [x] 单元/集成测试覆盖初始化、工具列表/调用、notification framing、工具错误映射、坏 JSON/超大帧、cache missing/stale、refresh 成功写缓存、错误载荷零回显、stdout 只含 JSON-RPC 帧。
 - [x] `docs/PARITY.md` CLI 表已登记为 🚧 首切片。
-- [x] 第一轮安全审查修复：非法/null JSON-RPC id 一律拒绝且错误帧只回 `id:null`；顶层信封和 `tools/call` params 改严格大小写/未知键解析；`refresh=true` 保留调用方 ctx 可被 signal/cancel 打断；未知工具与本地缓存文件系统错误使用固定文案。
+- [x] 第一轮安全审查修复：非法/null JSON-RPC id 一律拒绝且错误帧只回 `id:null`；顶层信封和 `tools/call` params 改严格大小写/未知键解析；`refresh=true` 保留调用方 ctx 可被 signal/cancel 打断；ServeMCP 扫描循环改为读 goroutine + 逐帧确认通道，SIGTERM/SIGINT/DeadlineExceeded 在 stdin 保持打开时也能立即返回；未知工具与本地缓存文件系统错误使用固定文案。
 
 ## 关键取舍
 - 这是「核心 + list」切片，不假装已经完成方案中的六个工具；help 与 tool description 都明确当前边界，避免 agent 误以为能执行或写入。

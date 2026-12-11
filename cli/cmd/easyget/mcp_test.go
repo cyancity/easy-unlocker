@@ -1,14 +1,20 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -330,5 +336,102 @@ func TestMCPCredentialsListRefreshHonorsContextCancellation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("refresh ignored context cancellation")
+	}
+}
+
+func TestMCPSignalChildHelper(t *testing.T) {
+	if os.Getenv("EASYGET_MCP_SIGNAL_CHILD") != "1" {
+		t.Skip("MCP signal child helper")
+	}
+	err := runMCP(cli.Settings{BrokerURL: "http://127.0.0.1:1", PairingToken: "tok", NoProxy: true}, filepath.Join(os.TempDir(), "easyget-mcp-signal-config"), nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func TestMCPSigtermExitsWhileStdinStaysOpen(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SIGTERM subprocess test; context cancellation is covered by ServeMCP unit tests")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMCPSignalChildHelper$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "EASYGET_MCP_SIGNAL_CHILD=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	initLine := `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}` + "\n"
+	if _, err := stdin.Write([]byte(initLine)); err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("write initialize: %v", err)
+	}
+	reader := bufio.NewReader(stdout)
+	type readResult struct {
+		line string
+		err  error
+	}
+	lineCh := make(chan readResult, 1)
+	go func() {
+		line, err := reader.ReadString('\n')
+		lineCh <- readResult{line: line, err: err}
+	}()
+	var first string
+	select {
+	case got := <-lineCh:
+		if got.err != nil {
+			_ = cmd.Process.Kill()
+			t.Fatalf("read initialize response: %v stderr=%q", got.err, stderr.String())
+		}
+		first = got.line
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("child did not answer initialize; stderr=%q", stderr.String())
+	}
+	var frame struct {
+		JSONRPC string          `json:"jsonrpc"`
+		Result  json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(first)), &frame); err != nil || frame.JSONRPC != "2.0" || len(frame.Result) == 0 {
+		_ = cmd.Process.Kill()
+		t.Fatalf("initialize stdout frame invalid: %q err=%v", first, err)
+	}
+
+	// Deliberately keep stdin open: SIGTERM must cancel the MCP context rather than
+	// relying on EOF or closing fd 0.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	select {
+	case <-waitCh:
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("easyGet mcp still running 2s after SIGTERM with stdin open; stderr=%q", stderr.String())
+	}
+	_ = stdin.Close()
+	rest, _ := io.ReadAll(reader)
+	allOut := first + string(rest)
+	for _, line := range strings.Split(strings.TrimSpace(allOut), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var frame struct {
+			JSONRPC string `json:"jsonrpc"`
+		}
+		if err := json.Unmarshal([]byte(line), &frame); err != nil || frame.JSONRPC != "2.0" {
+			t.Fatalf("stdout contains non-JSON-RPC text %q (all=%q)", line, allOut)
+		}
 	}
 }
