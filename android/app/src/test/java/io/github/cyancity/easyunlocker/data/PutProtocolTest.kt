@@ -78,7 +78,7 @@ class PutProtocolTest {
     fun integralJsonNumbersMatchGoStrictLexicalSemantics() {
         listOf("1.0", "1e0", "1.5", "\"1\"", "true", "null").forEach { replacement ->
             assertThrows("v=$replacement accepted", IllegalArgumentException::class.java) {
-                PutProtocol.decodePayload(payloadJson().replace("\"v\":1", "\"v\":$replacement").toByteArray(Charsets.UTF_8))
+                PutProtocol.decodePayload(payloadJson().replace("\"v\":2", "\"v\":$replacement").toByteArray(Charsets.UTF_8))
             }
         }
         assertThrows(IllegalArgumentException::class.java) {
