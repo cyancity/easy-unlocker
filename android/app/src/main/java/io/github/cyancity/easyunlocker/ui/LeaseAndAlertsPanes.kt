@@ -7,12 +7,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,6 +39,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.vector.ImageVector
 import io.github.cyancity.easyunlocker.ItemLeasePrompt
 import io.github.cyancity.easyunlocker.UiState
 import io.github.cyancity.easyunlocker.data.ActiveLease
@@ -87,13 +90,15 @@ private fun leaseFieldLabel(lease: ActiveLease): String = when (lease.field.ifBl
     else -> "默认栏"
 }
 
-/** 子页面骨架：玻璃返回栏（返回 [back]）+ 滚动内容，底部留出手势条。 */
+/** 子页面骨架（7.6 末尾的子页写法）：玻璃返回栏（返回 [back]）+ 滚动内容，底部留出手势条和键盘。 */
 @Composable
 internal fun SubPage(
     back: String,
     title: String,
     onBack: () -> Unit,
     onRefresh: (() -> Unit)? = null,
+    backIcon: ImageVector = EuIcons.Left,
+    actions: (@Composable RowScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     var barH by remember { mutableStateOf(0.dp) }
@@ -102,6 +107,7 @@ internal fun SubPage(
         Column(
             Modifier
                 .fillMaxSize()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(top = barH + 12.dp, bottom = navBottom + 24.dp)
                 .padding(horizontal = EuDimens.page),
@@ -113,7 +119,8 @@ internal fun SubPage(
             onBack,
             title = title,
             onHeight = { barH = it },
-            actions = onRefresh?.let { r -> { EuIconButton(EuIcons.Refresh, "刷新", r) } },
+            backIcon = backIcon,
+            actions = actions ?: onRefresh?.let { r -> { EuIconButton(EuIcons.Refresh, "刷新", r) } },
         )
     }
 }

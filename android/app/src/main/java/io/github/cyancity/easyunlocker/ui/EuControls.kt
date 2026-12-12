@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -97,6 +98,7 @@ fun EuButton(
     done: Boolean? = null,
     doneText: String = "已复制",
     height: Dp? = null,
+    busy: Boolean = false,
 ) {
     val c = Eu.c
     val isDone = done == true
@@ -125,13 +127,20 @@ fun EuButton(
             .pressScale(interaction)
             .clip(shape)
             .background(bgA)
-            .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(interaction, indication = null, enabled = enabled && !busy, role = Role.Button, onClick = onClick)
             .alpha(if (enabled) 1f else 0.5f)
             .padding(horizontal = if (style == BtnStyle.Text || style == BtnStyle.TextDanger) 12.dp else 18.dp),
         contentAlignment = Alignment.Center,
     ) {
         // 两个文案叠在同一格，宽度按长的那个，切换时按钮不跳宽。
         Box(contentAlignment = Alignment.Center) {
+            if (busy) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(Modifier.size(18.dp), color = fgA, strokeWidth = 2.dp)
+                    Text(text, style = Eu.t.name.copy(fontWeight = weight), color = fgA, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                return@Box
+            }
             BtnLabel(text, icon, fgA, weight, Modifier.alpha(if (isDone) 0f else 1f).then(if (isDone) Modifier.clearAndSetSemantics { } else Modifier))
             if (done != null) {
                 BtnLabel(doneText, EuIcons.Check, fgA, weight, Modifier.alpha(if (isDone) 1f else 0f).then(if (isDone) Modifier else Modifier.clearAndSetSemantics { }))
