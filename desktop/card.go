@@ -129,6 +129,12 @@ func classifyPending(p pendingView) approvalCard {
 		}
 		card.Highlights = append(card.Highlights, fmt.Sprintf("批量 %d 条变量：%s", len(p.Items), strings.Join(envs, ", ")))
 	}
+	if strings.TrimSpace(p.CommandDisplay) != "" {
+		card.Highlights = append(card.Highlights,
+			"MCP exec 命令："+strings.TrimSpace(p.CommandDisplay),
+			"批准即允许该命令读取凭据值（无沙箱，脱敏只防意外回显）",
+		)
+	}
 	if card.Delivery == deliveryDisk && card.Kind != kindItemList {
 		if card.Target != "" {
 			card.Highlights = append(card.Highlights, "落盘写入：值会写到本机磁盘 "+card.Target)
