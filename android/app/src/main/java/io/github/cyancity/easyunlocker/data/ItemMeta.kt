@@ -119,15 +119,15 @@ data class ItemMeta(
         /**
          * 写用途：purpose 全文、purpose_short 第一句、purpose_source = user。其他键原样。
          *
-         * 清空时原来有的键写成空串（""），不删键：同步合并是 `旧 extra + 新 extra`，删掉的键会被
-         * 远端旧值补回来（审查 P1-4）。原来就没有的键不用补。空串在两端读出来都是「没写用途」。
+         * 清空时三个用途键作为一个逻辑字段组都写成空串（""），不删键：同步合并是 `旧 extra + 新 extra`，
+         * 删掉的键或本地没见过的键都会被分叉副本的旧值补回来。空串在两端读出来都是「没写用途」。
          */
         fun withPurpose(extra: Map<String, String>, purpose: String): Map<String, String> {
             val text = purpose.trim()
             val out = extra.toMutableMap()
             if (text.isEmpty()) {
                 for (k in listOf(KEY_PURPOSE, KEY_PURPOSE_SHORT, KEY_PURPOSE_SOURCE)) {
-                    if (k in out) out[k] = EMPTY
+                    out[k] = EMPTY
                 }
             } else {
                 out[KEY_PURPOSE] = JSONObject.quote(text)
