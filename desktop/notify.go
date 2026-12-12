@@ -22,35 +22,48 @@ func (a *App) watchPending() {
 		if token == "" || url == "" {
 			continue
 		}
-		list, err := newBrokerClient(url, token).pending()
+		client := newBrokerClient(url, token)
+		list, err := client.pending()
 		if err != nil {
 			continue
 		}
+		a.processPutRequests(client, list)
 		a.mu.Lock()
 		if a.seenReqs == nil {
 			a.seenReqs = map[string]struct{}{}
 		}
 		now := map[string]struct{}{}
+		manualNow := map[string]struct{}{}
 		var fresh []pendingView
 		for _, p := range list {
 			if p.State != "waiting" {
 				continue
 			}
 			now[p.RequestID] = struct{}{}
+			if !isPutPendingView(p) {
+				manualNow[p.RequestID] = struct{}{}
+			}
 			if _, ok := a.seenReqs[p.RequestID]; !ok {
 				fresh = append(fresh, p)
 			}
 		}
 		a.seenReqs = now
 		a.mu.Unlock()
+		manualFresh := make([]pendingView, 0, len(fresh))
 		for _, p := range fresh {
+			if isPutPendingView(p) {
+				continue
+			}
+			manualFresh = append(manualFresh, p)
 			a.notifyNewRequest(classifyPending(p).summary(), p.Requester, p.Purpose)
 		}
 		// 前端跳到批准页并立即拉一次列表；窗口可能藏在托盘，事件照发不误。
-		if len(fresh) > 0 {
+		if len(manualFresh) > 0 {
 			wailsRuntime.EventsEmit(a.ctx, "pending:new")
 		}
-		if len(now) == 0 {
+		// settle is driven by manual approvals only: a lingering put (auto
+		// processing or waiting for the phone) must not pin the window.
+		if len(manualNow) == 0 {
 			a.settleAfterDecide()
 		}
 	}
