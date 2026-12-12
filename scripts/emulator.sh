@@ -81,6 +81,25 @@ emulator_status() {
 	"$ADB" shell dumpsys SurfaceFlinger 2>/dev/null | grep -m1 '^GLES:' || true
 }
 
+# Windows 上起 / 停转交 PowerShell 脚本（android/scripts/emu-start.ps1 / emu-stop.ps1）。
+# 原因：emulator.exe 是控制台程序，这里 nohup 从没有控制台的上下文（agent 工具）拉起时
+# Windows 会给它新建一个控制台窗口，默认终端是 Windows Terminal 就把终端拽到前台——
+# -no-window 只管模拟器画面，管不了控制台。PS 脚本用 CREATE_NO_WINDOW 起，连控制台都不分配。
+case "$(uname -s 2>/dev/null)" in
+	MSYS*|MINGW*|CYGWIN*)
+		EU_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+		EU_PS_DIR="$(cd "$EU_SCRIPT_DIR/../android/scripts" && { pwd -W 2>/dev/null || pwd; })"
+		if command -v powershell >/dev/null 2>&1; then
+			emulator_start() {
+				powershell -NoProfile -ExecutionPolicy Bypass -File "$EU_PS_DIR/emu-start.ps1" -Avd "$EU_AVD" -Port "$EU_PORT"
+			}
+			emulator_stop() {
+				powershell -NoProfile -ExecutionPolicy Bypass -File "$EU_PS_DIR/emu-stop.ps1" -Port "$EU_PORT"
+			}
+		fi
+		;;
+esac
+
 case "${1:-start}" in
 	start) emulator_start ;;
 	stop) emulator_stop ;;

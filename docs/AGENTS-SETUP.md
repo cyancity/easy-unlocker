@@ -296,13 +296,21 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 覆盖安装后请用户杀掉再打开一次。APK 和 `dist/` 都不入库。
 
-**模拟器（Windows 宿主）**：用 [`scripts/emulator.sh`](../scripts/emulator.sh)，别手敲 emulator 命令。
+**模拟器（Windows 宿主）**：主机 YOLO 上**不许**起模拟器（负责人 2026-12-13 定：只在测试虚拟机 `testvm-win11` 或 `omini` 上跑）；本机 SDK 里的 `emulator` 已改名 `emulator.blocked-on-host`，从机制上禁止——别改回来，`emu-start.ps1` 会直接报错提醒。在允许的 Windows 机器上用 [`android/scripts/emu-start.ps1`](../android/scripts/emu-start.ps1)，别手敲 emulator 命令，也别用 `nohup`。
 
-```bash
-source scripts/emulator.sh start     # 起（GPU 走宿主，2 核）
-source scripts/emulator.sh status    # 看状态 + 确认渲染后端
-source scripts/emulator.sh stop      # 停
+```powershell
+# 起（先 adb devices 看哪些端口有人用；5554 / 5556 常是别人起的）
+powershell -NoProfile -ExecutionPolicy Bypass -File android/scripts/emu-start.ps1 -Avd eu_test -Port 5558
+# 停（只停自己的 PID 文件，不误伤别人）
+powershell -NoProfile -ExecutionPolicy Bypass -File android/scripts/emu-stop.ps1 -Port 5558
 ```
+
+为什么不再 `nohup emulator ...`：`emulator.exe` / `adb.exe` 是控制台程序，从没有控制台的
+上下文（Git Bash 的 nohup、agent 的命令工具）拉起时 Windows 会为它新建一个控制台窗口，
+默认终端是 Windows Terminal 的话就会把终端（哪怕最小化着）拽到前台。`-no-window` 只关
+模拟器自己的画面，关不掉这个控制台。脚本用 `CreateProcess` + `CREATE_NO_WINDOW` 起进程，
+连控制台都不分配；PID 写在 `%TEMP%\easy-unlocker-emu-<port>.pid`，日志写在
+`%TEMP%\easy-unlocker-emu-<port>.log`。`scripts/emulator.sh` 在 Windows 上也已转交给这套脚本。
 
 必须带 `-gpu host`：SwiftShader 是 CPU 软渲染，冷启动能把宿主 CPU 打满
 （实测峰值 421% 单核）。`-cores 2` 把峰值压到 240% 单核。起来后确认一行：

@@ -9,4 +9,5 @@
 - 双端规则：功能/协议改动必须同步 [`docs/PARITY.md`](docs/PARITY.md)（双端需求树）。
 - Broker 双实现（Go + CF worker）必须同改，见 `docs/PLAN.md` 坑16。
 - 分支开发维护 `docs/wip/` 交接文档。
-- 跑安卓模拟器用 [`scripts/emulator.sh`](scripts/emulator.sh)：必须 `-gpu host`（SwiftShader 是 CPU 软渲染，会把宿主 CPU 打满）；起模拟器前先跟用户说一声，用户机器上还有别的活。
+- 安卓模拟器和 UI 验收不许在主机 YOLO 上跑（负责人 2026-12-13 定：只在测试虚拟机 `testvm-win11` 或 `omini` 上跑）。本机 SDK 里的 `emulator` 已改名 `emulator.blocked-on-host`，从机制上禁止在这里起模拟器，别改回来；要恢复得负责人或豆包同意。
+- 在允许的 Windows 机器上起模拟器（[`android/scripts/emu-start.ps1`](android/scripts/emu-start.ps1)，`-Avd`/`-Port`；必带 `-gpu host`，SwiftShader 是 CPU 软渲染会把宿主 CPU 打满）——不准 `nohup`、不准直接调 `emulator.exe`：emulator.exe / adb.exe 是控制台程序，从没有控制台的上下文（Git Bash 的 nohup、agent 工具）拉起时 Windows 会新建一个控制台窗口，默认终端是 Windows Terminal 就把终端从后台拽到前台——`-no-window` 只管模拟器画面，管不了控制台。用完 `emu-stop.ps1 -Port <同一端口>` 按自己的 PID 文件停；别人的模拟器不许停（先 `adb devices` 看 5554 / 5556 是不是有人在用）。
