@@ -1,25 +1,36 @@
 package io.github.cyancity.easyunlocker.data
 
-/** 切到后台多久后锁库。key 存进 SharedPreferences，别改已有的值。 */
+/**
+ * 切到后台多久后锁库。key 存进 SharedPreferences，别改已有的值；改的只是显示文字。
+ * 顺序就是设置里的顺序，最松的「直到关闭 App」放最后。
+ */
 enum class AutoLockTimeout(val key: String, val millis: Long?, val label: String) {
     IMMEDIATE("immediate", 0L, "立即"),
     ONE_MINUTE("1m", 60_000L, "1 分钟"),
     FIVE_MINUTES("5m", 5 * 60_000L, "5 分钟"),
     FIFTEEN_MINUTES("15m", 15 * 60_000L, "15 分钟"),
-    NEVER("never", null, "永不");
+    NEVER("never", null, "直到关闭 App");
 
     /** 设置页那一行右边的值。 */
-    val summary: String get() = if (this == NEVER) "直到关闭 App" else label
+    val summary: String get() = label
 
     /** 条目详情页底部那句。 */
     val hint: String get() = when (this) {
         IMMEDIATE -> "切到后台立即上锁"
-        NEVER -> "关闭 App 前保持解锁"
+        NEVER -> "关掉 App 才会上锁"
         else -> "切到后台 ${label}后上锁"
     }
 
+    /** 比 [other] 更宽松（在后台留得更久），直到关闭 App 最松。改宽松之前要先验一次指纹。 */
+    fun isLooserThan(other: AutoLockTimeout): Boolean = (millis ?: Long.MAX_VALUE) > (other.millis ?: Long.MAX_VALUE)
+
     companion object {
-        val DEFAULT = FIVE_MINUTES
+        /**
+         * 默认：关掉 App 前不用再验证，不做「手机锁屏就上锁」。没存过值的老用户读到 null 后自然跟新默认走；
+         * 主动选过的（包括选过 5 分钟）原样保留。升级后第一次进来的默认值不算「改宽松」，不弹指纹验证
+         * （此时选中的就是 DEFAULT 本身，isLooserThan(DEFAULT) 为 false）。
+         */
+        val DEFAULT = NEVER
 
         fun fromKey(key: String?): AutoLockTimeout = entries.firstOrNull { it.key == key } ?: DEFAULT
     }

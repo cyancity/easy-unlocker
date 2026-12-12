@@ -92,8 +92,8 @@ class ControlShotsTest {
                     EuSwitch(true)
                     EuSwitch(false)
                 }
-                RadioRow("立即", true, {}, note = "最安全，默认")
-                RadioRow("永不", false, {})
+                RadioRow("立即", true, {}, note = "最安全")
+                RadioRow("直到关闭 App", false, {})
                 CheckRow("我已抄下或导出这份恢复码", true, {})
                 MonoBlock("easyGet OPENAI_API_KEY", onCopy = {})
                 Spacer(Modifier.height(EuDimens.contentBottom))

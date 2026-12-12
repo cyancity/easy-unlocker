@@ -1996,8 +1996,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(sound = value)
     }
 
-    fun setAutoLock(value: AutoLockTimeout) {
+    /** 改严随时可以；改宽松（含改回直到关闭 App）必须刚按过指纹，[via] 由界面在指纹通过后传进来。 */
+    fun setAutoLock(value: AutoLockTimeout, via: String = ApprovalPolicy.VIA_NONE) {
         if (!repo.isUnlocked()) return
+        if (value.isLooserThan(_state.value.autoLock) && via != ApprovalPolicy.VIA_BIOMETRIC) {
+            _state.value = _state.value.copy(toast = "放宽自动上锁要先验一次指纹")
+            return
+        }
         VaultSession.autoLock.timeout = value
         prefs.autoLock = value
         _state.value = _state.value.copy(autoLock = value)
@@ -2040,7 +2045,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 远端解绑 / 换密钥：「永不上锁」也不能让一台已被撤掉的手机一直开着库。
+     * 远端解绑 / 换密钥：「直到关闭 App 不上锁」也不能让一台已被撤掉的手机一直开着库。
      * 同一信号只锁一次，重新解锁后不会被下一轮轮询再锁。
      */
     private fun remoteLock(reason: String, dropNotifications: Boolean = true) {
