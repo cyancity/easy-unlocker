@@ -207,7 +207,7 @@ func (c *browserBridgeCore) writeAndShutdown(w http.ResponseWriter, status int, 
 		// and server.Close() would truncate the chunked tail of a response
 		// that already committed. A stalled client delays only this
 		// goroutine (bounded by the deadline), never the caller.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 		if c.server != nil {
 			_ = c.server.Shutdown(ctx)
