@@ -238,6 +238,35 @@ class VaultMergerTest {
         assertEquals(MergeStats(3, 2, 1, 1), MergeStats(added = 1, updated = 2) + MergeStats(added = 2, removed = 1, renamed = 1))
     }
 
+    @Test
+    fun divergentPurposeClearCoversWholeGroupBothDirections() {
+        val desktopBase = item("a", "github", at = 100).copy(
+            extra = mapOf(
+                "vendor" to "\"OpenAI\"",
+                "purpose" to "\"旧桌面用途\"",
+                "purpose_source" to "\"user\"",
+            ),
+        )
+        assertFalse(desktopBase.extra.containsKey(ItemMeta.KEY_PURPOSE_SHORT))
+        val androidCopy = desktopBase.copy(
+            updatedAt = 150,
+            extra = ItemMeta.withPurpose(desktopBase.extra, "安卓新用途。第二句"),
+        )
+        assertEquals("\"安卓新用途\"", androidCopy.extra[ItemMeta.KEY_PURPOSE_SHORT])
+        val cleared = desktopBase.copy(
+            updatedAt = 200,
+            extra = ItemMeta.withPurpose(desktopBase.extra, ""),
+        )
+
+        for (merged in listOf(VaultMerger.merge(vault(cleared), vault(androidCopy)), VaultMerger.merge(vault(androidCopy), vault(cleared)))) {
+            val extra = merged.byId("a")!!.extra
+            for (key in listOf(ItemMeta.KEY_PURPOSE, ItemMeta.KEY_PURPOSE_SHORT, ItemMeta.KEY_PURPOSE_SOURCE)) {
+                assertEquals("merged $key", "\"\"", extra[key])
+            }
+            assertEquals("\"OpenAI\"", extra["vendor"])
+        }
+    }
+
     /** 审查 P1-4：手机上清空用途、把排序首字母改回自动，远端还是旧值，合并后不会复活。 */
     @Test
     fun clearedPurposeAndSortLetterStayClearedAfterMerge() {
