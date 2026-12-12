@@ -27,11 +27,14 @@ object SortLetters {
         return if (c in 'A'..'Z' || c == OTHER) c else null
     }
 
+    /** 每个线程复用一个切字器：整库重建时不用每条都新建（审查 P1-6）。 */
+    private val breaker = ThreadLocal.withInitial { BreakIterator.getCharacterInstance() }
+
     /** 第一个字形（emoji 组合算一个）。用 ICU 的切法：JDK 自带的会把 🧑‍💻 这种 ZWJ 组合切开。 */
     fun firstGlyph(text: String): String {
         val t = text.trim()
         if (t.isEmpty()) return ""
-        val it = BreakIterator.getCharacterInstance()
+        val it = breaker.get()!!
         it.setText(t)
         val end = it.next()
         return if (end == BreakIterator.DONE) t else t.substring(0, end)
@@ -59,31 +62,40 @@ object SortLetters {
     private fun leadingReading(text: String): Pair<String, String>? =
         LEADING_READINGS.firstOrNull { text.startsWith(it.first) }?.let { (word, reading) -> reading to text.substring(word.length) }
 
-    fun autoLetter(display: String, romanizer: Romanizer): Char {
-        leadingReading(display.trim())?.let { return it.first.first().uppercaseChar() }
-        val glyph = firstGlyph(display)
+    /** 一条的排序首字母和组内排序键。 */
+    data class Key(val letter: Char, val sortKey: String)
+
+    /**
+     * 首字母和排序键一起算，整条只转一次拼音（审查 P1-6：500 条以上时转写是重建列表的大头）。
+     * 首字母取转写结果的第一个字母，和单独转第一个字形结果一样（ICU 的汉字转拼音是逐字的）。
+     */
+    fun key(display: String, manual: Char?, romanizer: Romanizer): Key {
+        val t = display.trim()
+        val lead = leadingReading(t)
+        val latin = if (lead != null) lead.first + " " + romanizer.latin(lead.second) else romanizer.latin(t)
+        return Key(manual ?: autoLetterOf(t, lead, latin), latin.lowercase(Locale.ROOT))
+    }
+
+    private fun autoLetterOf(t: String, lead: Pair<String, String>?, latin: String): Char {
+        if (lead != null) return lead.first.first().uppercaseChar()
+        val glyph = firstGlyph(t)
         if (glyph.isEmpty()) return OTHER
         val cp = glyph.codePointAt(0)
-        if (glyph.length == Character.charCount(cp)) {
-            val ch = cp.toChar()
-            if (ch in 'a'..'z' || ch in 'A'..'Z') return ch.uppercaseChar()
-        }
+        // 只认单个 BMP 字符的 ASCII 字母；补充平面的字不能截成 16 位来比（U+20041 截断后是 'A'）。
+        if (glyph.length == 1 && (cp in 'a'.code..'z'.code || cp in 'A'.code..'Z'.code)) return cp.toChar().uppercaseChar()
         val isHan = Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN
         val isLetter = Character.isLetter(cp)
         if (!isHan && !isLetter) return OTHER
-        val first = romanizer.latin(glyph).trim().firstOrNull()?.uppercaseChar() ?: return OTHER
+        val first = latin.trim().firstOrNull()?.uppercaseChar() ?: return OTHER
         return if (first in 'A'..'Z') first else OTHER
     }
+
+    fun autoLetter(display: String, romanizer: Romanizer): Char = key(display, null, romanizer).letter
 
     fun letterFor(display: String, manual: Char?, romanizer: Romanizer): Char = manual ?: autoLetter(display, romanizer)
 
     /** 组内排序用的键：完整拼音，小写，只留字母数字和空格。 */
-    fun sortKey(display: String, romanizer: Romanizer): String {
-        val t = display.trim()
-        val lead = leadingReading(t)
-        val latin = if (lead != null) lead.first + " " + romanizer.latin(lead.second) else romanizer.latin(t)
-        return latin.lowercase(Locale.ROOT)
-    }
+    fun sortKey(display: String, romanizer: Romanizer): String = key(display, null, romanizer).sortKey
 }
 
 /** 一条要放进分组列表的条目。 */
@@ -109,8 +121,9 @@ object LetterGrouping {
 /**
  * 索引条的字母、格子和按住拖动的逻辑（纯计算，界面只管画和震）。
  * [letters]：平时 A 到 Z 加 #；搜索时只给有结果的字母。[counts]：当前筛选下每个字母的条数，0 = 灰字母。
+ * data class：内容一样就相等，后台刷新重建出同样的索引时不会打断正在拖的手势（审查 P1-5）。
  */
-class IndexBarModel(val letters: List<Char>, val counts: Map<Char, Int>) {
+data class IndexBarModel(val letters: List<Char>, val counts: Map<Char, Int>) {
     fun enabled(c: Char): Boolean = (counts[c] ?: 0) > 0
 
     /** 每格高：min(最大格高, 可用高 / 字母数)。 */
