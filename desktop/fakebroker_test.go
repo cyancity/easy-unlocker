@@ -39,6 +39,8 @@ type fakeBroker struct {
 	conflictsLeft int
 	onConflict    func(f *fakeBroker)
 	failPut       bool
+	failAudits    int
+	failDecisions int
 	// omitPutUpdatedAt mimics PR #31's POST reply {status, rev} without updated_at.
 	omitPutUpdatedAt bool
 	puts             []map[string]any
@@ -157,11 +159,21 @@ func (f *fakeBroker) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	case strings.HasPrefix(r.URL.Path, "/v1/decision/"):
+		if f.failDecisions > 0 {
+			f.failDecisions--
+			http.Error(w, `{"message":"decision temporarily unavailable"}`, http.StatusInternalServerError)
+			return
+		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.decisions = append(f.decisions, recordedDecision{ID: strings.TrimPrefix(r.URL.Path, "/v1/decision/"), Body: body})
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "accepted"})
 	case r.URL.Path == "/v1/audit/vault-write":
+		if f.failAudits > 0 {
+			f.failAudits--
+			http.Error(w, `{"message":"audit temporarily unavailable"}`, http.StatusInternalServerError)
+			return
+		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.vaultAudits = append(f.vaultAudits, body)

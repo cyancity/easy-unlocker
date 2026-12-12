@@ -39,7 +39,8 @@ type App struct {
 	openDirDialog  func(context.Context, wailsRuntime.OpenDialogOptions) (string, error)
 	syncMu         sync.Mutex // 串行化 /v1/vault 往返，见 vaultsync.go
 	putMu          sync.Mutex
-	putInflight    map[string]bool // mode=put 自动入库中的 request_id，防 3 秒轮询重入
+	putInflight    map[string]bool          // mode=put 自动入库中的 request_id，防 3 秒轮询重入
+	putCompleted   map[string]putCompletion // 已入库但 receipt/audit 可能还没完成的内存幂等记录
 
 	clipMu       sync.Mutex
 	lastClipHash [32]byte

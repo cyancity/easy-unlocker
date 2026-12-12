@@ -91,6 +91,47 @@ func (a *App) unmarkPutInflight(requestID string) {
 	a.putMu.Unlock()
 }
 
+// putCompletion is the in-memory idempotency record for the narrow window
+// after a vault commit succeeds but before audit/receipt confirmation. It is
+// intentionally metadata-only and never contains the put value.
+type putCompletion struct {
+	VaultItemID   string
+	VaultRev      int64
+	WrittenAt     string
+	AuditReported bool
+}
+
+func (a *App) putCompletionFor(requestID string) (putCompletion, bool) {
+	a.putMu.Lock()
+	defer a.putMu.Unlock()
+	completion, ok := a.putCompleted[requestID]
+	return completion, ok
+}
+
+func (a *App) storePutCompletion(requestID string, completion putCompletion) {
+	a.putMu.Lock()
+	if a.putCompleted == nil {
+		a.putCompleted = map[string]putCompletion{}
+	}
+	a.putCompleted[requestID] = completion
+	a.putMu.Unlock()
+}
+
+func (a *App) markPutAuditReported(requestID string) {
+	a.putMu.Lock()
+	if completion, ok := a.putCompleted[requestID]; ok {
+		completion.AuditReported = true
+		a.putCompleted[requestID] = completion
+	}
+	a.putMu.Unlock()
+}
+
+func (a *App) clearPutCompletion(requestID string) {
+	a.putMu.Lock()
+	delete(a.putCompleted, requestID)
+	a.putMu.Unlock()
+}
+
 // processPutRequests starts independent workers for put requests. Normal read
 // approvals keep their existing manual card flow; put is the only mode that can
 // be automatic because a brand-new item does not release or overwrite a secret.
@@ -119,7 +160,7 @@ type putExecution struct {
 // openPutPayload decrypts and validates the intake-sealed payload. The opened
 // bytes are zeroed before return; only the typed payload (whose Value stays in
 // process memory) is passed to the vault mutation.
-func openPutPayload(key []byte, vaultID string, view pendingView) (protocol.PutPayload, error) {
+func openPutPayload(key []byte, vaultID string, view pendingView, requireFresh bool) (protocol.PutPayload, error) {
 	if strings.TrimSpace(view.RequestKey) == "" || strings.TrimSpace(view.PutPayload) == "" {
 		return protocol.PutPayload{}, errPutInvalid
 	}
@@ -137,8 +178,10 @@ func openPutPayload(key []byte, vaultID string, view pendingView) (protocol.PutP
 	if err != nil {
 		return protocol.PutPayload{}, fmt.Errorf("%w: %v", errPutInvalid, err)
 	}
-	if err := protocol.ValidatePutPayloadFreshness(payload, time.Now().Unix()); err != nil {
-		return protocol.PutPayload{}, fmt.Errorf("%w: %v", errPutInvalid, err)
+	if requireFresh {
+		if err := protocol.ValidatePutPayloadFreshness(payload, time.Now().Unix()); err != nil {
+			return protocol.PutPayload{}, fmt.Errorf("%w: %v", errPutInvalid, err)
+		}
 	}
 	req := protocol.Request{Mode: protocol.ModePut, Item: view.Item}
 	if err := protocol.ValidatePutPayloadForRequest(req, payload); err != nil {
@@ -235,11 +278,27 @@ func (a *App) executePutRequest(client *brokerClient, view pendingView) (putExec
 	a.mu.Unlock()
 	defer cli.ClearBytes(key)
 
-	payload, err := openPutPayload(key, vaultID, view)
+	completion, hasCompletion := a.putCompletionFor(view.RequestID)
+	// Freshness is an acceptance-time anti-replay check. Once this device has
+	// committed the write, its in-memory completion is the idempotency proof;
+	// a long audit/receipt network outage must not turn that committed write into a denial.
+	payload, err := openPutPayload(key, vaultID, view, !hasCompletion)
 	if err != nil {
 		return putExecution{}, err
 	}
 	out := putExecution{payload: payload}
+	if hasCompletion {
+		// A previous attempt committed the vault write but may have failed before
+		// audit/receipt confirmation. Do not treat the now-existing item as a
+		// conflict: reuse the exact committed metadata and finish the protocol.
+		out.action = protocol.PutActionAdded
+		out.vaultItemID = completion.VaultItemID
+		out.vaultRev = completion.VaultRev
+		if err := a.reportPutAudit(client, view, payload, completion); err != nil {
+			return putExecution{}, err
+		}
+		return out, nil
+	}
 	if exists {
 		switch payload.OnConflict {
 		case protocol.PutConflictSkip:
@@ -268,24 +327,42 @@ func (a *App) executePutRequest(client *brokerClient, view pendingView) (putExec
 	out.action = protocol.PutActionAdded
 	out.vaultItemID = written.ID
 	out.vaultRev = res.Rev
+	completion = putCompletion{
+		VaultItemID: written.ID,
+		VaultRev:    res.Rev,
+		WrittenAt:   time.Now().UTC().Format(time.RFC3339),
+	}
+	a.storePutCompletion(view.RequestID, completion)
+	if err := a.reportPutAudit(client, view, payload, completion); err != nil {
+		return putExecution{}, err
+	}
+	return out, nil
+}
 
+// reportPutAudit makes the phone-visible audit at-least-once before the put
+// receipt is sent. Broker request_id idempotency suppresses duplicate events
+// and duplicate pushes when a retry occurs after a partial network failure.
+func (a *App) reportPutAudit(client *brokerClient, view pendingView, payload protocol.PutPayload, completion putCompletion) error {
+	if completion.AuditReported {
+		return nil
+	}
 	audit := protocol.VaultWriteAuditRequest{
 		RequestID:           view.RequestID,
 		Item:                payload.Item,
 		Field:               payload.Field,
 		Action:              protocol.VaultWriteActionAdded,
-		VaultItemID:         written.ID,
-		VaultRev:            res.Rev,
+		VaultItemID:         completion.VaultItemID,
+		VaultRev:            completion.VaultRev,
 		RequesterDeviceID:   strings.TrimSpace(view.DeviceID),
 		RequesterDeviceName: strings.TrimSpace(view.DeviceName),
-		WrittenAt:           time.Now().UTC().Format(time.RFC3339),
+		WrittenAt:           completion.WrittenAt,
 	}
 	if err := client.reportVaultWrite(audit); err != nil {
-		// 入库已经成功，不能因为审计通道失败而把值回滚或重复写入。Broker 侧的
-		// request_id 幂等会吸收正常重试；这里只记录无敏感信息的失败事实。
 		log.Println("vault-write audit report failed")
+		return fmt.Errorf("%w: audit report: %v", errPutTransientSend, err)
 	}
-	return out, nil
+	a.markPutAuditReported(view.RequestID)
+	return nil
 }
 
 func deterministicPutRejection(err error) bool {
@@ -340,10 +417,18 @@ func (a *App) handlePutRequest(client *brokerClient, view pendingView) error {
 		return err
 	}
 	if out.action == protocol.PutActionSkipped {
-		return sendPutReceipt(client, view, out)
+		if err := sendPutReceipt(client, view, out); err != nil {
+			return err
+		}
+		a.clearPutCompletion(view.RequestID)
+		return nil
 	}
 	if out.action != protocol.PutActionAdded || out.vaultItemID == "" || out.vaultRev <= 0 {
 		return errPutInvalid
 	}
-	return sendPutReceipt(client, view, out)
+	if err := sendPutReceipt(client, view, out); err != nil {
+		return err
+	}
+	a.clearPutCompletion(view.RequestID)
+	return nil
 }

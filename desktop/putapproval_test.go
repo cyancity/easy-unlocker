@@ -237,6 +237,119 @@ func TestDesktopPutRejectsStaleOrMismatchedPayload(t *testing.T) {
 	}
 }
 
+func TestDesktopPutRetriesAuditAndReceiptWithoutSecondWrite(t *testing.T) {
+	t.Run("audit failure", func(t *testing.T) {
+		fb, app, client := preparePutApp(t)
+		fb.failAudits = 1
+		view, receiptKey, _ := sealedPutView(t, "retry-audit-item", protocol.PutConflictFail, protocol.FieldPassword, "retry-secret")
+		defer receiptKey.Clear()
+
+		if err := app.handlePutRequest(client, view); !errors.Is(err, errPutTransientSend) {
+			t.Fatalf("first attempt err=%v, want transient send", err)
+		}
+		if got := len(fb.putBodies()); got != 1 {
+			t.Fatalf("vault writes after first attempt=%d, want 1", got)
+		}
+		if got := len(fb.vaultAuditBodies()); got != 0 {
+			t.Fatalf("failed audit was recorded %d times", got)
+		}
+		if err := app.handlePutRequest(client, view); err != nil {
+			t.Fatalf("retry after audit failure: %v", err)
+		}
+		if got := len(fb.putBodies()); got != 1 {
+			t.Fatalf("retry wrote vault again, writes=%d", got)
+		}
+		if got := len(fb.vaultAuditBodies()); got != 1 {
+			t.Fatalf("audit count after retry=%d, want 1", got)
+		}
+		decisions := fb.decisionBodies()
+		if len(decisions) != 1 {
+			t.Fatalf("decision count=%d, want 1", len(decisions))
+		}
+		envelope, _ := decisions[0].Body["payload"].(string)
+		receipt := openDecisionPutReceipt(t, receiptKey, view.RequestID, envelope)
+		if receipt.Action != protocol.PutActionAdded || receipt.VaultRev != 2 {
+			t.Fatalf("receipt after retry mismatch: %+v", receipt)
+		}
+	})
+
+	t.Run("receipt decision failure", func(t *testing.T) {
+		fb, app, client := preparePutApp(t)
+		fb.failDecisions = 1
+		view, receiptKey, _ := sealedPutView(t, "retry-decision-item", protocol.PutConflictFail, protocol.FieldPassword, "retry-secret")
+		defer receiptKey.Clear()
+
+		if err := app.handlePutRequest(client, view); !errors.Is(err, errPutTransientSend) {
+			t.Fatalf("first attempt err=%v, want transient send", err)
+		}
+		if got := len(fb.vaultAuditBodies()); got != 1 {
+			t.Fatalf("audit count after first attempt=%d, want 1", got)
+		}
+		if err := app.handlePutRequest(client, view); err != nil {
+			t.Fatalf("retry after decision failure: %v", err)
+		}
+		if got := len(fb.putBodies()); got != 1 {
+			t.Fatalf("retry wrote vault again, writes=%d", got)
+		}
+		if got := len(fb.vaultAuditBodies()); got != 1 {
+			t.Fatalf("retry duplicated audit, count=%d", got)
+		}
+		decisions := fb.decisionBodies()
+		if len(decisions) != 1 {
+			t.Fatalf("successful decision count=%d, want 1", len(decisions))
+		}
+		envelope, _ := decisions[0].Body["payload"].(string)
+		receipt := openDecisionPutReceipt(t, receiptKey, view.RequestID, envelope)
+		if receipt.Action != protocol.PutActionAdded || receipt.VaultRev != 2 {
+			t.Fatalf("receipt after decision retry mismatch: %+v", receipt)
+		}
+	})
+}
+
+func TestDesktopPutCommittedCompletionSurvivesAuditReceiptRetryBeyondFreshnessWindow(t *testing.T) {
+	fb, app, client := preparePutApp(t)
+	view, receiptKey, payload := sealedPutView(t, "stale-committed-item", protocol.PutConflictFail, protocol.FieldPassword, "already-written")
+	defer receiptKey.Clear()
+	payload.CreatedAt = time.Now().Unix() - protocol.PutPayloadMaxClockSkewSeconds - 10
+	raw, err := protocol.EncodePutPayload(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intake, err := vaultfile.DeriveIntakeKey(testVaultKey, "vault-test-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := boxpayload.Seal(intake.Public, protocol.PutBinding(view.RequestKey), raw)
+	cli.ClearBytes(raw)
+	intake.Clear()
+	if err != nil {
+		t.Fatal(err)
+	}
+	view.PutPayload = sealed
+	app.storePutCompletion(view.RequestID, putCompletion{
+		VaultItemID:   "item-already-committed",
+		VaultRev:      2,
+		WrittenAt:     time.Now().UTC().Format(time.RFC3339),
+		AuditReported: true,
+	})
+
+	if err := app.handlePutRequest(client, view); err != nil {
+		t.Fatalf("committed retry must not become a stale denial: %v", err)
+	}
+	decisions := fb.decisionBodies()
+	if len(decisions) != 1 || decisions[0].Body["decision"] != "approve" {
+		t.Fatalf("committed retry should finish approval receipt, decisions=%v", decisions)
+	}
+	envelope, _ := decisions[0].Body["payload"].(string)
+	receipt := openDecisionPutReceipt(t, receiptKey, view.RequestID, envelope)
+	if receipt.Action != protocol.PutActionAdded || receipt.VaultRev != 2 {
+		t.Fatalf("unexpected completion receipt: %+v", receipt)
+	}
+	if len(fb.putBodies()) != 0 || len(fb.vaultAuditBodies()) != 0 {
+		t.Fatal("completion retry must not write vault or duplicate an already reported audit")
+	}
+}
+
 func TestEnsureIntakeKeyRegistersAndRotatesDeterministicPublicKey(t *testing.T) {
 	fb, app, _ := preparePutApp(t)
 	if err := app.ensureIntakeKey(); err != nil {
