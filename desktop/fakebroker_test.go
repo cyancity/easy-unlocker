@@ -23,6 +23,11 @@ const (
 
 // fakeBroker mimics the broker endpoints the desktop calls. revMode picks the vault
 // contract: "" = legacy broker (no rev, strict JSON body), "json" or "header" = rev aware.
+type recordedDecision struct {
+	ID   string
+	Body map[string]any
+}
+
 type fakeBroker struct {
 	t   *testing.T
 	srv *httptest.Server
@@ -34,6 +39,8 @@ type fakeBroker struct {
 	conflictsLeft int
 	onConflict    func(f *fakeBroker)
 	failPut       bool
+	failAudits    int
+	failDecisions int
 	// omitPutUpdatedAt mimics PR #31's POST reply {status, rev} without updated_at.
 	omitPutUpdatedAt bool
 	puts             []map[string]any
@@ -45,6 +52,12 @@ type fakeBroker struct {
 	// hooks run before the handler takes f.mu, so they may call back into the App.
 	beforeClaim    func()
 	beforeVaultGet func()
+	pendingList    []pendingView
+	decisions      []recordedDecision
+	vaultAudits    []map[string]any
+	intakePub      string
+	intakePuts     []map[string]any
+	leaseRevokes   []map[string]any
 }
 
 func newFakeBroker(t *testing.T) *fakeBroker {
@@ -140,7 +153,38 @@ func (f *fakeBroker) serve(w http.ResponseWriter, r *http.Request) {
 		f.revoked = append(f.revoked, body.ID)
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	case r.URL.Path == "/v1/device/pending":
-		_ = json.NewEncoder(w).Encode([]pendingView{})
+		out := append([]pendingView(nil), f.pendingList...)
+		if out == nil {
+			out = []pendingView{}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case strings.HasPrefix(r.URL.Path, "/v1/decision/"):
+		if f.failDecisions > 0 {
+			f.failDecisions--
+			http.Error(w, `{"message":"decision temporarily unavailable"}`, http.StatusInternalServerError)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.decisions = append(f.decisions, recordedDecision{ID: strings.TrimPrefix(r.URL.Path, "/v1/decision/"), Body: body})
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "accepted"})
+	case r.URL.Path == "/v1/audit/vault-write":
+		if f.failAudits > 0 {
+			f.failAudits--
+			http.Error(w, `{"message":"audit temporarily unavailable"}`, http.StatusInternalServerError)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.vaultAudits = append(f.vaultAudits, body)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "event_id": "ev-vault-write-test"})
+	case r.URL.Path == "/v1/leases/revoke":
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.leaseRevokes = append(f.leaseRevokes, body)
+		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": 1})
+	case r.URL.Path == "/v1/vault/intake-key":
+		f.serveIntakeKey(w, r, tok)
 	case r.URL.Path == "/v1/request":
 		f.requestAuth = append(f.requestAuth, tok)
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "denied"})
@@ -149,6 +193,41 @@ func (f *fakeBroker) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (f *fakeBroker) serveIntakeKey(w http.ResponseWriter, r *http.Request, tok string) {
+	if r.Method == http.MethodGet {
+		if tok == "" {
+			http.Error(w, `{"message":"paired device required"}`, http.StatusUnauthorized)
+			return
+		}
+		if f.intakePub == "" {
+			http.Error(w, `{"message":"no intake key registered"}`, http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"intake_pub": f.intakePub, "updated_at": "2026-12-10T00:00:00Z"})
+		return
+	}
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	if tok != fbApproverToken {
+		http.Error(w, `{"message":"approver required"}`, http.StatusUnauthorized)
+		return
+	}
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	f.intakePuts = append(f.intakePuts, body)
+	pub, _ := body["intake_pub"].(string)
+	replace, _ := body["replace"].(bool)
+	if f.intakePub != "" && f.intakePub != pub && !replace {
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "conflict"})
+		return
+	}
+	f.intakePub = pub
+	_ = json.NewEncoder(w).Encode(map[string]string{"intake_pub": pub, "updated_at": "2026-12-11T00:00:00Z"})
 }
 
 func (f *fakeBroker) writeConflict(w http.ResponseWriter) {
@@ -338,4 +417,28 @@ func (f *fakeBroker) getQueries() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.gets...)
+}
+
+func (f *fakeBroker) decisionBodies() []recordedDecision {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]recordedDecision(nil), f.decisions...)
+}
+
+func (f *fakeBroker) vaultAuditBodies() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]map[string]any(nil), f.vaultAudits...)
+}
+
+func (f *fakeBroker) intakePutBodies() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]map[string]any(nil), f.intakePuts...)
+}
+
+func (f *fakeBroker) leaseRevokeBodies() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]map[string]any(nil), f.leaseRevokes...)
 }
