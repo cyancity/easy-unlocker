@@ -173,6 +173,9 @@ class PutApprovalProcessor(
             val payload = PutProtocol.decodePayload(raw)
             if (requireFresh) PutProtocol.validateFreshness(payload, nowSec)
             PutProtocol.validateForRequest(payload, req.item)
+            // Receipt key is bound into the sealed payload; a broker-swapped
+            // outer seal_public_key must fail closed before any write.
+            if (payload.sealPublicKey.isBlank() || payload.sealPublicKey != req.seal_public_key.trim()) throw InvalidPut()
             payload
         } catch (e: Exception) {
             throw InvalidPut()
