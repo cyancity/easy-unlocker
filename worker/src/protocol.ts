@@ -177,7 +177,7 @@ export function validateRequest(body: unknown, maxTTL: number): string {
   }
 
   const commandDisplayF = optStr(obj.command_display);
-  if (!commandDisplayF.ok || utf8Bytes(commandDisplayF.value) > 4096 || /[\u0000-\u001f\u007f]/.test(commandDisplayF.value)) return "command_display is invalid";
+  if (!commandDisplayF.ok || utf8Bytes(commandDisplayF.value) > 4096 || hasControlOrFormat(commandDisplayF.value)) return "command_display is invalid";
 
   const leaseModeF = optStr(obj.lease_mode);
   if (!leaseModeF.ok || (leaseModeF.value !== "" && leaseModeF.value !== LEASE_MODE_REVOCABLE)) {
