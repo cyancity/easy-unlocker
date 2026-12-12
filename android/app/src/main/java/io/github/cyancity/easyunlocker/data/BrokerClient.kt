@@ -479,6 +479,7 @@ class BrokerClient(
                             deviceName = optStringStrict(o, "device_name"),
                             put_payload = optStringStrict(o, "put_payload"),
                             request_key = optStringStrict(o, "request_key"),
+                            commandDisplay = optStringStrict(o, "command_display"),
                         )
                     )
                 }

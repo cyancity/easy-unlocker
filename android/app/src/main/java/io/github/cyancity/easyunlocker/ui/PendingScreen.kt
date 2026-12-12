@@ -372,6 +372,13 @@ private fun SingleCard(
     val ready = chosen != null && if (field == VaultField.NOTE) chosen.note.isNotBlank() else chosen.secret.isNotBlank()
     RequestCardFrame {
         CardHead("${who(req)} 想取走", req.item, req.remainingSeconds(p.now), req.ttl)
+        if (req.commandDisplay.isNotBlank()) {
+            Notice(
+                Tone.Warn,
+                "批准即允许下面这条命令读取凭据值（无沙箱，脱敏只防意外回显）：${req.commandDisplay}",
+                Modifier.padding(top = 4.dp),
+            )
+        }
         InfoList(
             buildList {
                 if (req.purpose.isNotBlank()) add("用途" to { Text(req.purpose, style = Eu.t.body, color = c.fg) })
@@ -705,6 +712,13 @@ private fun BundleCard(
             )
         }
         CardHead("${who(req)} 想一起要", "${req.bundleRows.size} 个条目一起要", req.remainingSeconds(p.now), req.ttl, monoTitle = false)
+        if (req.commandDisplay.isNotBlank()) {
+            Notice(
+                Tone.Warn,
+                "批准即允许下面这条命令读取凭据值（无沙箱，脱敏只防意外回显）：${req.commandDisplay}",
+                Modifier.padding(top = 4.dp),
+            )
+        }
         InfoList(
             buildList {
                 if (req.purpose.isNotBlank()) add("用途" to { Text(req.purpose, style = Eu.t.body, color = c.fg) })
