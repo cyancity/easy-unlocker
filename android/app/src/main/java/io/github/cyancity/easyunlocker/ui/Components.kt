@@ -430,19 +430,6 @@ fun OfflineBanner(lastSync: String, onRetry: () -> Unit) {
 }
 
 @Composable
-fun ToastChip(text: String) {
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(Tokens.raised)
-            .border(1.dp, Tokens.border, RoundedCornerShape(999.dp))
-            .padding(horizontal = 18.dp, vertical = 11.dp),
-    ) {
-        Text(text, color = Tokens.fg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-    }
-}
-
-@Composable
 fun HairList(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     Column(modifier.fillMaxWidth().border(width = 0.dp, color = Color.Transparent)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(Tokens.border))
@@ -532,94 +519,10 @@ fun SettingRow(
     if (!last) Box(Modifier.fillMaxWidth().height(1.dp).background(Tokens.border))
 }
 
-@Composable
-fun PillNav(active: Screen, pendingCount: Int, onTab: (Screen) -> Unit) {
-    Row(
-        Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(Tokens.surface.copy(alpha = 0.92f))
-            .border(1.dp, Tokens.border, RoundedCornerShape(999.dp))
-            .padding(7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PillItem("条目", UnlockerIcons.Key, active == Screen.Vault, pending = 0) { onTab(Screen.Vault) }
-        PillItem("待批准", UnlockerIcons.Bell, active == Screen.Pending, pending = pendingCount) { onTab(Screen.Pending) }
-        PillItem("设置", UnlockerIcons.Gear, active == Screen.Settings, pending = 0) { onTab(Screen.Settings) }
-    }
-}
-
-@Composable
-private fun PillItem(label: String, icon: ImageVector, on: Boolean, pending: Int, onClick: () -> Unit) {
-    Box {
-        Row(
-            Modifier
-                .height(Dimens.touch)
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (on) Tokens.raised else Color.Transparent)
-                .clickable(role = Role.Button, onClick = onClick)
-                .padding(horizontal = 15.dp)
-                .focusRing(24.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            Icon(icon, contentDescription = null, tint = if (on) Tokens.fg else Tokens.muted, modifier = Modifier.size(15.dp))
-            Text(label, color = if (on) Tokens.fg else Tokens.muted, fontSize = 12.sp, fontWeight = W650, letterSpacing = 0.12.sp)
-        }
-        if (pending > 0) {
-            Box(
-                Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 2.dp, end = 8.dp)
-                    .height(16.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Tokens.warn)
-                    .border(2.dp, Tokens.surface, RoundedCornerShape(999.dp))
-                    .padding(horizontal = 4.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    pending.toString(),
-                    color = Tokens.onWarn,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-    }
-}
-
+/** 旧弹层入口：底座换成 v2 的厚玻璃弹层（EuSheetHost），里面的内容各页改版时再换。 */
 @Composable
 fun SheetScrim(onDismiss: () -> Unit, content: @Composable () -> Unit) {
-    Box(Modifier.fillMaxSize().semantics { contentDescription = "弹层" }) {
-        Box(
-            Modifier
-                .matchParentSize()
-                .background(Tokens.bg.copy(alpha = 0.68f))
-                .clickable(role = Role.Button, onClick = onDismiss),
-        )
-        Column(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.78f)
-                .clip(RoundedCornerShape(topStart = Dimens.rSheet, topEnd = Dimens.rSheet))
-                .background(Tokens.surface)
-                .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 30.dp),
-        ) {
-            Box(
-                Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .width(34.dp)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Tokens.borderStrong),
-            )
-            Spacer(Modifier.height(16.dp))
-            content()
-        }
-    }
+    EuSheetHost(onDismiss) { content() }
 }
 
 /** .req-cmd — 深色命令块：待批准请求卡与记录详情共用，展示近似还原的那条 CLI。 */
