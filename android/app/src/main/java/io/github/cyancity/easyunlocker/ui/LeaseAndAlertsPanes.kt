@@ -362,13 +362,13 @@ private fun DetailLine(label: String, value: String) {
 
 @Composable
 fun RevokeItemLeasesSheet(prompt: ItemLeasePrompt, onRevoke: () -> Unit, onDismiss: () -> Unit) {
-    Text("吊销关联租约？", color = Tokens.fg, fontSize = 17.sp, fontWeight = W650, lineHeight = 24.sp, modifier = Modifier.padding(horizontal = 6.dp))
-    Text(
-        "「${prompt.itemName}」${prompt.actionLabel}，当前仍有 ${prompt.activeCount} 条免认证租约关联此条目。立即吊销可避免相关设备继续使用旧凭据。",
-        color = Tokens.muted, fontSize = 13.sp, lineHeight = 19.sp,
-        modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 18.dp),
+    val what = if (prompt.actionLabel == "已删除") "删掉了" else "改过了"
+    SheetTitle(
+        "吊销关联租约？",
+        "“${prompt.itemName}”$what，还有 ${prompt.activeCount} 条免批租约在用它。吊销后，那些机器不能再用旧值。",
     )
-    DangerButton("一键吊销关联租约（${prompt.activeCount} 条）", onClick = onRevoke)
-    Spacer(Modifier.height(10.dp))
-    QuietButton("暂不吊销", onClick = onDismiss)
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        EuButton("吊销关联租约（${prompt.activeCount} 条）", onRevoke, style = BtnStyle.Danger, wide = true, height = EuDimens.mainButton)
+        EuButton("先不吊销", onDismiss, wide = true, height = EuDimens.mainButton)
+    }
 }

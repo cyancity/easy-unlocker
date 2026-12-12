@@ -130,6 +130,27 @@ class VaultSyncTest {
     }
 
     @Test
+    fun editWithPurposeChangesValueAndPurposeInOneWriteAndAddCarriesPurpose() {
+        val phone = phone()
+        phone.add("github", "gh-1", extra = ItemMeta.withPurpose(emptyMap(), "代码仓库"))
+        val id = phone.items().single().id
+        assertEquals("代码仓库", ItemMeta.of(phone.items().single()).purpose)
+        clock = 2_000
+
+        phone.update(id, "github", "gh-2") { ItemMeta.withPurpose(it, "代码仓库和 CI") }
+        val afterEdit = phone.items().single()
+        assertEquals("gh-2", afterEdit.secret)
+        assertEquals("代码仓库和 CI", ItemMeta.of(afterEdit).purpose)
+
+        clock = 3_000
+        phone.update(id, "github", "gh-3")
+        assertEquals("代码仓库和 CI", ItemMeta.of(phone.items().single()).purpose)
+        phone.updateExtra(id) { ItemMeta.withSortLetter(it, 'Z') }
+        assertEquals('Z', ItemMeta.of(phone.items().single()).sortLetter)
+        assertEquals("gh-3", phone.items().single().secret)
+    }
+
+    @Test
     fun newerPhoneEditIsNotSilentlyOverwrittenByOlderRemote() {
         val phone = phone()
         phone.add("github", "gh-1")
@@ -145,6 +166,26 @@ class VaultSyncTest {
 
         assertEquals("phone", phone.items().single().secret)
         assertEquals(mapOf("github" to "phone"), namesIn(broker.blob!!))
+    }
+
+    /** 审查 P1-4：手机上清空用途、排序首字母改回自动，同步一轮后两端都还是清空的。 */
+    @Test
+    fun clearedPurposeAndSortLetterAreNotResurrectedBySync() {
+        val phone = phone()
+        phone.add("github", "gh-1", extra = ItemMeta.withSortLetter(ItemMeta.withPurpose(emptyMap(), "发版用。"), 'G'))
+        val broker = FakeBroker(blobOf(phone))
+        clock = 2_000
+        val id = phone.items().single().id
+        phone.updateExtra(id) { ItemMeta.withPurpose(it, "") }
+        phone.updateExtra(id) { ItemMeta.withSortLetter(it, null) }
+
+        VaultSyncer(phone).pull("gw", broker)
+
+        for (item in listOf(phone.items().single(), desk(broker.blob!!).items().single())) {
+            val meta = ItemMeta.of(item)
+            assertEquals("", meta.purpose)
+            assertEquals(null, meta.sortLetter)
+        }
     }
 
     @Test

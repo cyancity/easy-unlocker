@@ -11,6 +11,7 @@ import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.data.ActiveLease
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.ItemMeta
+import io.github.cyancity.easyunlocker.data.SortLetters
 import io.github.cyancity.easyunlocker.data.ApprovalValidation
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
@@ -909,6 +910,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun validateItem(editingId: String?, name: String, secret: String, note: String): String? {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return "给它一个名称。"
+        if (ReservedItem.isReserved(trimmed)) return "${ReservedItem.LIST} 和 ${ReservedItem.BUNDLE} 是保留名，换一个名字。"
         if (secret.isBlank() && note.isBlank()) return "密码和备注至少填一个。"
         val taken = _state.value.items
             .filter { it.id != editingId }
@@ -918,7 +920,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return null
     }
 
-    fun saveItem(name: String, secret: String, note: String = "", via: String = ApprovalPolicy.VIA_NONE) {
+    /** [purpose] 为 null = 不改用途（旧调用方）；空串 = 清空用途。 */
+    fun saveItem(name: String, secret: String, note: String = "", via: String = ApprovalPolicy.VIA_NONE, purpose: String? = null) {
         val trimmed = name.trim()
         val editing = _state.value.editingId
         if (!repo.isUnlocked()) return
@@ -933,7 +936,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prev = editing?.let { id -> _state.value.items.firstOrNull { it.id == id } }
         runCatching {
             if (editing == null) {
-                repo.add(trimmed, secret, note)
+                repo.add(trimmed, secret, note, extra = if (purpose.isNullOrBlank()) emptyMap() else ItemMeta.withPurpose(emptyMap(), purpose))
                 _state.value = _state.value.copy(
                     items = repo.items(),
                     screen = Screen.Vault,
@@ -941,7 +944,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     toast = "已添加",
                 )
             } else {
-                repo.update(editing, trimmed, secret, note)
+                // 用途没改就不碰 extra，免得把桌面写的 purpose_source = auto 改成 user。
+                val purposeChanged = purpose != null && purpose.trim() != prev?.let { ItemMeta.of(it).purpose }.orEmpty()
+                repo.update(editing, trimmed, secret, note, if (purposeChanged) { x -> ItemMeta.withPurpose(x, purpose.orEmpty()) } else null)
                 _state.value = _state.value.copy(
                     items = repo.items(),
                     openItemId = editing,
@@ -954,6 +959,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }.onFailure { _state.value = _state.value.copy(formError = it.message ?: "无法保存") }
+    }
+
+    /** 改排序首字母（null = 按读音自动）：只动 extra.sort_letter。改已有条目、要写盘，每次都要强指纹。 */
+    fun setSortLetter(id: String, letter: Char?, via: String) {
+        if (!repo.isUnlocked()) return
+        ApprovalPolicy.checkItemSave(overwriting = true, via = via)?.let {
+            _state.value = _state.value.copy(toast = it)
+            return
+        }
+        runCatching {
+            repo.updateExtra(id) { ItemMeta.withSortLetter(it, letter) }
+            _state.value = _state.value.copy(
+                items = repo.items(),
+                toast = if (letter == null) "已改回按读音排" else "已排进 ${if (letter == SortLetters.OTHER) "#" else letter.toString()} 组",
+            )
+        }.onFailure { _state.value = _state.value.copy(toast = it.message ?: "无法保存") }
     }
 
     fun clearFormError() {

@@ -234,21 +234,29 @@ class MainActivity : FragmentActivity() {
                     onGo = vm::go,
                     onOpenItem = vm::openItem,
                     onStartEdit = vm::startEdit,
-                    onSaveItem = { name, secret, note ->
+                    onSaveItem = { name, purpose, secret, note ->
                         if (vm.state.value.editingId == null) {
-                            vm.saveItem(name, secret, note)
+                            vm.saveItem(name, secret, note, purpose = purpose)
                         } else {
                             confirmBiometric(
                                 title = "指纹确认覆盖条目",
                                 subtitle = "改写已有条目的值每次都需指纹确认",
                                 requireBiometric = true,
                                 strongMissing = "覆盖已有条目必须通过指纹确认，请先在系统设置中录入指纹",
-                            ) { via -> vm.saveItem(name, secret, note, via) }
+                            ) { via -> vm.saveItem(name, secret, note, via, purpose) }
                         }
                     },
                     onClearFormError = vm::clearFormError,
                     onDelete = vm::deleteItem,
                     onCopy = { field -> copySecret(state, field) },
+                    onSetSortLetter = { id, letter ->
+                        confirmBiometric(
+                            title = "指纹确认修改条目",
+                            subtitle = "改写已有条目每次都需指纹确认",
+                            requireBiometric = true,
+                            strongMissing = "修改已有条目必须通过指纹确认，请先在系统设置中录入指纹",
+                        ) { via -> vm.setSortLetter(id, letter, via) }
+                    },
                     onSavePurpose = { text ->
                         val id = vm.state.value.openItemId
                         if (id != null) {
