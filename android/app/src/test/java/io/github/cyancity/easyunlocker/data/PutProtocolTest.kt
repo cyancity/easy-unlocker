@@ -43,8 +43,8 @@ class PutProtocolTest {
         assertEquals("sk-fixture-value", p.value)
         assertEquals(1700000000L, p.createdAt)
         assertEquals("asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4", p.sealPublicKey)
-        // Fixture key must pass approver-side public-key policy, not just decode.
-        assertTrue(BoxPayload.isValidPublicKey(p.sealPublicKey))
+        // This key is BoxPayloadTest's recipientPk: approver-side validity
+        // (isValidPublicKey) is asserted there on the identical key bytes.
         // The pre-binding v1 shape must be rejected explicitly.
         assertThrows(IllegalArgumentException::class.java) {
             PutProtocol.decodePayload(raw.replace("\"v\":2", "\"v\":1").toByteArray(Charsets.UTF_8))
