@@ -619,7 +619,7 @@ func mcpCredentialsExecTool() cli.MCPTool {
 		InputSchema: map[string]any{
 			"type":                 "object",
 			"additionalProperties": false,
-			"required":             []string{"argv"},
+			"required":             []string{"argv", "bindings"},
 			"properties": map[string]any{
 				"argv": map[string]any{
 					"type":        "array",
@@ -628,7 +628,8 @@ func mcpCredentialsExecTool() cli.MCPTool {
 				},
 				"bindings": map[string]any{
 					"type":        "array",
-					"description": "Credential bindings. Each needs exactly one of ref/item, an env var name, and optionally mount_filename to also expose the value as a file in a private temp dir (env var then holds the path).",
+					"minItems":    1,
+					"description": "Credential bindings (at least one). Each needs exactly one of ref/item, an env var name, and optionally mount_filename to also expose the value as a file in a private temp dir (env var then holds the path).",
 					"items": map[string]any{
 						"type":                 "object",
 						"additionalProperties": false,
