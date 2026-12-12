@@ -1,14 +1,26 @@
 package io.github.cyancity.easyunlocker.data
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.time.LocalDate
 
 class ItemMetaTest {
     private fun item(name: String, extra: Map<String, String> = emptyMap(), aliases: List<String> = emptyList()) =
         VaultItem(id = "1", name = name, aliases = aliases, secret = "s", extra = extra)
+
+    private fun sharedFixture(path: String): File {
+        var dir: File? = File(System.getProperty("user.dir")).absoluteFile
+        while (dir != null) {
+            val candidate = File(dir, path)
+            if (candidate.isFile) return candidate
+            dir = dir.parentFile
+        }
+        error("shared fixture not found: $path")
+    }
 
     @Test fun readsDesktopKeys() {
         val meta = ItemMeta.of(
@@ -41,6 +53,16 @@ class ItemMetaTest {
         assertEquals("Used by bot", ItemMeta.firstSentence("Used by bot. Second."))
     }
 
+    @Test fun purposeFirstSentenceParityFixture() {
+        val fixture = sharedFixture("internal/protocol/testdata/purpose_first_sentence_parity.json")
+        val cases = JSONObject(fixture.readText()).getJSONArray("cases")
+        assertTrue("purpose parity fixture must have enough cases", cases.length() >= 10)
+        for (i in 0 until cases.length()) {
+            val c = cases.getJSONObject(i)
+            assertEquals(c.getString("name"), c.getString("short"), ItemMeta.firstSentence(c.getString("input")))
+        }
+    }
+
     @Test fun guessesCategoryLikeDesktop() {
         assertEquals(CredCategory.KEY, CategoryRules.classify("id_ed25519"))
         assertEquals(CredCategory.KEY, CategoryRules.classify("deploy.pem"))
@@ -65,13 +87,13 @@ class ItemMetaTest {
         assertEquals("\"user\"", withP["purpose_source"])
         assertEquals("\"OpenAI\"", withP["vendor"])
         assertEquals("[]", withP["usages"])
-        // 清空：原来有的键写成空串，不删（删了会被同步合并从远端旧值补回来，审查 P1-4）。
+        // 清空：用途三键作为一个逻辑字段组写空串，不删（删了或漏写都会被同步合并从远端旧值补回来）。
         val cleared = ItemMeta.withPurpose(withP, "")
         assertEquals(extra + mapOf("purpose" to "\"\"", "purpose_short" to "\"\"", "purpose_source" to "\"\""), cleared)
         assertEquals("", ItemMeta.of(item("x", cleared)).purpose)
         assertEquals("", ItemMeta.of(item("x", cleared)).listPurpose)
-        // 原来就没有用途，清空不加键。
-        assertEquals(extra, ItemMeta.withPurpose(extra, ""))
+        // 原来就没有用途，清空也补整组覆盖哨兵。
+        assertEquals(extra + mapOf("purpose" to "\"\"", "purpose_short" to "\"\"", "purpose_source" to "\"\""), ItemMeta.withPurpose(extra, ""))
         val sorted = ItemMeta.withSortLetter(extra, 'C')
         assertEquals("\"C\"", sorted["sort_letter"])
         val auto = ItemMeta.withSortLetter(sorted, null)
