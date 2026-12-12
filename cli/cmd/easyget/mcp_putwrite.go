@@ -34,7 +34,8 @@ func (h *easygetMCPHandler) callCredentialsWriteFile(ctx context.Context, argume
 	// The approval card shows Target; resolve it to the absolute path that
 	// will really be written (symlinked parents followed) so the approver
 	// never sees a relative or link path that lands somewhere else.
-	targetPath, err = mcpResolveWritePath(targetPath)
+	requestedPath := targetPath
+	targetPath, err = mcpResolveWritePath(requestedPath)
 	if err != nil {
 		return mcpWriteFileResult{}, err
 	}
@@ -54,6 +55,12 @@ func (h *easygetMCPHandler) callCredentialsWriteFile(ctx context.Context, argume
 		return mcpWriteFileResult{}, err
 	}
 	defer cli.ClearBytes(value)
+	// The phone approval can take a while; if a parent directory was swapped
+	// for a symlink meanwhile, the write would land somewhere other than the
+	// approved path. Re-resolve and refuse on any difference.
+	if again, rerr := mcpResolveWritePath(requestedPath); rerr != nil || again != targetPath {
+		return mcpWriteFileResult{}, errors.New("credentials_write_file target path changed while waiting for approval; nothing was written")
+	}
 	if envKey != "" {
 		if err := cli.WriteEnvKey(targetPath, envKey, value); err != nil {
 			return mcpWriteFileResult{}, err
