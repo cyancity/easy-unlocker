@@ -168,6 +168,26 @@ class VaultSyncTest {
         assertEquals(mapOf("github" to "phone"), namesIn(broker.blob!!))
     }
 
+    /** 审查 P1-4：手机上清空用途、排序首字母改回自动，同步一轮后两端都还是清空的。 */
+    @Test
+    fun clearedPurposeAndSortLetterAreNotResurrectedBySync() {
+        val phone = phone()
+        phone.add("github", "gh-1", extra = ItemMeta.withSortLetter(ItemMeta.withPurpose(emptyMap(), "发版用。"), 'G'))
+        val broker = FakeBroker(blobOf(phone))
+        clock = 2_000
+        val id = phone.items().single().id
+        phone.updateExtra(id) { ItemMeta.withPurpose(it, "") }
+        phone.updateExtra(id) { ItemMeta.withSortLetter(it, null) }
+
+        VaultSyncer(phone).pull("gw", broker)
+
+        for (item in listOf(phone.items().single(), desk(broker.blob!!).items().single())) {
+            val meta = ItemMeta.of(item)
+            assertEquals("", meta.purpose)
+            assertEquals(null, meta.sortLetter)
+        }
+    }
+
     @Test
     fun remoteDeleteRemovesItemAndPhoneDeleteIsNotResurrected() {
         val phone = phone()

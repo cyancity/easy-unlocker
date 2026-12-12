@@ -15,9 +15,11 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -27,9 +29,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -115,6 +120,10 @@ fun ConfirmDeleteSheet(name: String, onConfirm: () -> Unit, onCancel: () -> Unit
     }
 }
 
+/** 编辑页的报错挂在哪：名称类挂名称框下；其余（密码备注都空、指纹没过、写盘失败）挂在底部主按钮上方，滚到哪都看得见。 */
+internal fun isNameError(error: String): Boolean =
+    error.startsWith("给它一个名称") || error.contains("保留名") || error.contains("名称或别名已经存在")
+
 /**
  * 编辑和添加（实现说明 7.4 编辑页）：名称 | 用途 | 密码（遮挡 + 显示切换）| 备注 + 生成 SSH CA 私钥；
  * 玻璃顶栏「取消」，底部玻璃操作栏放主按钮。名称出错在框下行内报，不弹窗。
@@ -139,8 +148,12 @@ fun EditPane(
     var note by remember(initialNote) { mutableStateOf(initialNote) }
     var showSecret by remember { mutableStateOf(false) }
     var barH by remember { mutableStateOf(0.dp) }
-    // 底部操作栏：按钮 52 + 上下留白 24 + 手势条。
-    val footH = EuDimens.mainButton + 24.dp + with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+    val nameError = error.takeIf { it.isNotBlank() && isNameError(it) }
+    val formError = error.takeIf { it.isNotBlank() && !isNameError(it) }
+    // 底部操作栏：按钮 52 + 上下留白 24 + 手势条；有报错时按实际高度量。
+    val baseFootH = EuDimens.mainButton + 24.dp + with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+    var measuredFootH by remember { mutableStateOf(0.dp) }
+    val footH = maxOf(baseFootH, measuredFootH)
     Box(Modifier.fillMaxSize().imePadding()) {
         AmbientBackdrop()
         Column(
@@ -156,13 +169,15 @@ fun EditPane(
                 label = "名称",
                 placeholder = "比如 OpenAI 接口密钥",
                 hint = "和 easyGet 里的请求名可以不同，审批时手选对齐。",
-                error = error.ifBlank { null },
+                error = nameError,
             )
             EuTextField(
                 purpose,
                 { purpose = it; onChange() },
                 label = "用途（显示在列表里，可空）",
                 placeholder = "一句话，比如：Sellerpen 发验证邮件",
+                // 和详情页原地改用途一样能写多行；列表只显示第一句。
+                multiline = true,
             )
             EuTextField(
                 secret,
@@ -217,19 +232,32 @@ fun EditPane(
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .onSizeChanged { measuredFootH = with(density) { it.height.toDp() } }
                 .euGlass(shape, GlassKind.Thick, float = true)
                 .navigationBarsPadding()
                 .padding(start = EuDimens.page, end = EuDimens.page, top = 14.dp, bottom = 10.dp),
         ) {
-            EuButton(
-                if (isNew) "保存这条凭据" else "保存修改",
-                { onSave(name, purpose, secret, note) },
-                Modifier.fillMaxWidth(),
-                style = BtnStyle.Primary,
-                icon = EuIcons.Check,
-                wide = true,
-                height = EuDimens.mainButton,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (formError != null) {
+                    Row(
+                        Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(EuIcons.Alert, null, tint = c.dangerText, modifier = Modifier.size(18.dp))
+                        Text(formError, style = Eu.t.small, color = c.dangerText)
+                    }
+                }
+                EuButton(
+                    if (isNew) "保存这条凭据" else "保存修改",
+                    { onSave(name, purpose, secret, note) },
+                    Modifier.fillMaxWidth(),
+                    style = BtnStyle.Primary,
+                    icon = EuIcons.Check,
+                    wide = true,
+                    height = EuDimens.mainButton,
+                )
+            }
         }
     }
 }

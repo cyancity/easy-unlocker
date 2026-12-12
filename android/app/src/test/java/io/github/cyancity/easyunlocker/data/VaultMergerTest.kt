@@ -237,4 +237,21 @@ class VaultMergerTest {
     fun mergeStatsAddUp() {
         assertEquals(MergeStats(3, 2, 1, 1), MergeStats(added = 1, updated = 2) + MergeStats(added = 2, removed = 1, renamed = 1))
     }
+
+    /** 审查 P1-4：手机上清空用途、把排序首字母改回自动，远端还是旧值，合并后不会复活。 */
+    @Test
+    fun clearedPurposeAndSortLetterStayClearedAfterMerge() {
+        val old = item("a", "github", at = 10).copy(
+            extra = ItemMeta.withSortLetter(ItemMeta.withPurpose(mapOf("vendor" to "\"GitHub\""), "发版用。"), 'G'),
+        )
+        val cleared = old.copy(updatedAt = 20, extra = ItemMeta.withSortLetter(ItemMeta.withPurpose(old.extra, ""), null))
+
+        for (merged in listOf(VaultMerger.merge(vault(cleared), vault(old)), VaultMerger.merge(vault(old), vault(cleared)))) {
+            val meta = ItemMeta.of(merged.byId("a")!!)
+            assertEquals("", meta.purpose)
+            assertEquals("", meta.listPurpose)
+            assertEquals(null, meta.sortLetter)
+            assertEquals("GitHub", meta.vendor)
+        }
+    }
 }

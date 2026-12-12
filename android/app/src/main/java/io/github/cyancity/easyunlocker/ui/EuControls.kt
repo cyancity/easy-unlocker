@@ -83,7 +83,8 @@ enum class BtnStyle { Primary, Ghost, Soft, Text, Danger, GhostDanger, TextDange
 
 /**
  * 按钮。Primary 是每屏唯一的实心主按钮（52 高），其余 48 高。
- * [done] = 复制后原地变「已复制」（okQuiet 底），宽度不变。
+ * [done] = 复制后原地变「已复制」（okQuiet 底），宽度不变。不传（null）就是没有复制态，
+ * 不再按「已复制」占宽；传了才把两个文案叠在一格量宽。读屏只读当前看得见的那个。
  */
 @Composable
 fun EuButton(
@@ -94,12 +95,13 @@ fun EuButton(
     icon: ImageVector? = null,
     enabled: Boolean = true,
     wide: Boolean = false,
-    done: Boolean = false,
+    done: Boolean? = null,
     doneText: String = "已复制",
     height: Dp? = null,
     busy: Boolean = false,
 ) {
     val c = Eu.c
+    val isDone = done == true
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val h = height ?: if (style == BtnStyle.Primary) EuDimens.mainButton else EuDimens.button
@@ -113,8 +115,8 @@ fun EuButton(
         BtnStyle.TextDanger -> (if (pressed) c.dangerQuiet else Color.Transparent) to c.dangerText
     }
     val reduce = LocalReduceMotion.current
-    val bgA by animateColorAsState(if (done) c.okQuiet else bg, EuMotion.spec(EuMotion.FAST, reduce), label = "btn-bg")
-    val fgA = if (done) c.okText else fg
+    val bgA by animateColorAsState(if (isDone) c.okQuiet else bg, EuMotion.spec(EuMotion.FAST, reduce), label = "btn-bg")
+    val fgA = if (isDone) c.okText else fg
     val weight = if (style == BtnStyle.Primary || style == BtnStyle.Danger) FontWeight.SemiBold else FontWeight.Medium
     val shape = RoundedCornerShape(EuDimens.rCtrl)
     Box(
@@ -139,9 +141,9 @@ fun EuButton(
                 }
                 return@Box
             }
-            BtnLabel(text, icon, fgA, weight, Modifier.alpha(if (done) 0f else 1f))
-            if (icon != null || done) {
-                BtnLabel(doneText, EuIcons.Check, fgA, weight, Modifier.alpha(if (done) 1f else 0f).clearAndSetSemantics { })
+            BtnLabel(text, icon, fgA, weight, Modifier.alpha(if (isDone) 0f else 1f).then(if (isDone) Modifier.clearAndSetSemantics { } else Modifier))
+            if (done != null) {
+                BtnLabel(doneText, EuIcons.Check, fgA, weight, Modifier.alpha(if (isDone) 1f else 0f).then(if (isDone) Modifier else Modifier.clearAndSetSemantics { }))
             }
         }
     }

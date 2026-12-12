@@ -4,11 +4,17 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onNodeWithText
 import io.github.cyancity.easyunlocker.ItemLeasePrompt
 import io.github.cyancity.easyunlocker.data.IcuRomanizer
 import io.github.cyancity.easyunlocker.data.ItemMeta
 import io.github.cyancity.easyunlocker.data.SortLetters
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,5 +67,21 @@ class EditShotsTest {
                 }
             }
         }
+    }
+
+    /** 审查 P2-3：不是名称的报错挂在底部主按钮上方，名称框不标红。 */
+    @Test fun formErrorSitsAboveSaveButton() = rule.shoot("pr3-edit-form-error", listOf(ShotVariant(360, 800, false), ShotVariant(412, 915, true))) {
+        EditPane(false, openai.name, "", "", "", "密码和备注至少填一个。", {}, {}, { _, _, _, _ -> })
+    }
+
+    @Test fun errorPlacement() {
+        assertTrue(isNameError("给它一个名称。"))
+        assertTrue(isNameError("#items 和 #bundle 是保留名，换一个名字。"))
+        assertTrue(isNameError("这个名称或别名已经存在，库内必须唯一。"))
+        assertFalse(isNameError("密码和备注至少填一个。"))
+        assertFalse(isNameError("改已有条目要先按指纹。"))
+        rule.setContent { UnlockerTheme(darkTheme = false) { EditPane(false, openai.name, "", "", "", "密码和备注至少填一个。", {}, {}, { _, _, _, _ -> }) } }
+        rule.onNodeWithText("密码和备注至少填一个。").assertExists()
+        rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error)).assertCountEquals(0)
     }
 }
