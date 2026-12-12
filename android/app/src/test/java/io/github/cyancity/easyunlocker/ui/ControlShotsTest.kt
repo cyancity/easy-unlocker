@@ -15,9 +15,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
 import io.github.cyancity.easyunlocker.data.CredCategory
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,6 +37,24 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [34], qualifiers = SHOT_QUALIFIERS)
 class ControlShotsTest {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
+
+    /** 审查 P2-6.5：没有复制态的图标按钮不再按「已复制」占宽；复制态下读屏读「已复制」。 */
+    @Test fun buttonDoneWidthAndSemantics() {
+        rule.setContent {
+            UnlockerTheme(darkTheme = false) {
+                Column {
+                    EuButton("扫", {}, Modifier.testTag("plain"), icon = EuIcons.Copy)
+                    EuButton("扫", {}, Modifier.testTag("copyable"), icon = EuIcons.Copy, done = false)
+                    EuButton("复制", {}, icon = EuIcons.Copy, done = true)
+                }
+            }
+        }
+        val plain = rule.onNodeWithTag("plain").getUnclippedBoundsInRoot().width
+        val copyable = rule.onNodeWithTag("copyable").getUnclippedBoundsInRoot().width
+        assertTrue("plain=$plain copyable=$copyable", plain < copyable)
+        rule.onAllNodesWithText("已复制").assertCountEquals(1)
+        rule.onAllNodesWithText("复制").assertCountEquals(0)
+    }
 
     @Test fun controls() = rule.shoot("pr1b-controls") {
         Box(Modifier.fillMaxSize()) {
