@@ -122,6 +122,8 @@ type pendingView struct {
 	// PutPayload/RequestKey 仅 mode=put 使用：密文与客户端幂等键绑定，Broker 只转发。
 	PutPayload string `json:"put_payload"`
 	RequestKey string `json:"request_key"`
+	// CommandDisplay 是 MCP exec 声明的完整命令展示文本，卡片须原样展示。
+	CommandDisplay string `json:"command_display,omitempty"`
 }
 
 func (c *brokerClient) pending() ([]pendingView, error) {
