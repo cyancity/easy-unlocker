@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/cyancity/easy-unlocker/internal/protocol"
 )
 
 // TestMCPExecHelperProcess is the child program for exec tests: it echoes the
@@ -119,9 +122,19 @@ func TestMCPExecApprovalThenLeaseRedactsLeakyChild(t *testing.T) {
 	}
 	mb.mu.Lock()
 	requestCalls := len(mb.requestCalls)
+	var firstReq protocol.Request
+	if requestCalls > 0 {
+		firstReq = mb.requestCalls[0]
+	}
 	mb.mu.Unlock()
 	if requestCalls != 1 {
 		t.Fatalf("broker calls=%d, want 1", requestCalls)
+	}
+	if !strings.Contains(firstReq.CommandDisplay, strconv.Quote(os.Args[0])) {
+		t.Fatalf("approval must carry the full argv display, got %q", firstReq.CommandDisplay)
+	}
+	if !strings.Contains(firstReq.Purpose, "MCP exec") || !strings.Contains(firstReq.Purpose, "无沙箱") {
+		t.Fatalf("approval purpose must state the exec threat model, got %q", firstReq.Purpose)
 	}
 
 	second, err := h.callCredentialsExec(context.Background(), args)

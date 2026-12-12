@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cyancity/easy-unlocker/cli"
 	"github.com/cyancity/easy-unlocker/internal/protocol"
@@ -238,6 +239,27 @@ func parseMCPExecArguments(raw json.RawMessage) (argv []string, bindings []mcpEx
 	return argv, bindings, purpose, cwd, scopeDir, timeoutSeconds, 0, leasePresent, leaseRaw, nil
 }
 
+// mcpExecCommandDisplay renders the full argv (each argument Go-quoted so
+// boundaries are unambiguous) for the approver card's command_display field.
+// Overlong renderings are truncated with an explicit marker at the protocol
+// limit; approvers must treat this as display text only.
+func mcpExecCommandDisplay(argv []string) string {
+	parts := make([]string, len(argv))
+	for i, arg := range argv {
+		parts[i] = strconv.Quote(arg)
+	}
+	display := strings.Join(parts, " ")
+	if len(display) <= 4096 {
+		return display
+	}
+	const marker = " …(truncated)"
+	cut := display[:4096-len(marker)]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + marker
+}
+
 func mcpExecBaseCommand(argv0 string) string {
 	base := path.Base(strings.TrimSpace(argv0))
 	if base == "." || base == "/" {
@@ -291,7 +313,9 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 		for i, b := range itemBindings {
 			reqs[i] = mcpItemRequest{Item: b.Item, Field: b.Field, Env: b.Env}
 		}
-		resolved, rerr := h.resolveMCPItems(ctx, reqs, purpose, leaseTTL, scopeDir)
+		display := mcpExecCommandDisplay(argv)
+		execPurpose := "MCP exec（批准即允许该命令读取凭据值，无沙箱）: " + purpose
+		resolved, rerr := h.resolveMCPItems(ctx, reqs, execPurpose, leaseTTL, scopeDir, display)
 		if rerr != nil {
 			clearResolved(resolved)
 			return mcpExecResult{}, rerr
