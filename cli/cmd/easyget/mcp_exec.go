@@ -336,7 +336,18 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 	// A bare name can resolve through PATHEXT to a .cmd/.bat shim (npm, npx,
 	// yarn, ...) that Windows runs through cmd.exe; refuse it before asking
 	// the phone, exactly like a literal script path.
-	if resolved, lerr := exec.LookPath(argv[0]); lerr == nil && mcpExecShellScriptTarget(resolved) {
+	// A relative path with a separator runs relative to cwd (the child's
+	// Dir), so resolve it there. An unresolvable command is refused here
+	// rather than letting the child's own lookup pick a script.
+	lookup := argv[0]
+	if !filepath.IsAbs(lookup) && strings.ContainsAny(lookup, `/\`) {
+		lookup = filepath.Join(cwd, lookup)
+	}
+	resolved, lerr := exec.LookPath(lookup)
+	if lerr != nil {
+		return mcpExecResult{}, fmt.Errorf("credentials_exec cannot find command %q", argv[0])
+	}
+	if mcpExecShellScriptTarget(resolved) {
 		return mcpExecResult{}, fmt.Errorf("credentials_exec refuses command %q: it resolves to a shell script (%s)", argv[0], filepath.Base(resolved))
 	}
 

@@ -284,4 +284,8 @@ func TestMCPExecRefusesPathResolvedScriptShim(t *testing.T) {
 	if _, err := h.callCredentialsExec(context.Background(), args); err == nil || !strings.Contains(err.Error(), "shell script") {
 		t.Fatalf("bare name resolving to a .cmd shim must be refused, got %v", err)
 	}
+	rel := json.RawMessage(`{"argv":[".\\eushimtest","x&set"],"bindings":[{"ref":"eu_ref_x","env":"X"}],"cwd":` + strconv.Quote(dir) + `}`)
+	if _, err := h.callCredentialsExec(context.Background(), rel); err == nil || !strings.Contains(err.Error(), "shell script") {
+		t.Fatalf("relative path resolving to a .cmd shim under cwd must be refused, got %v", err)
+	}
 }
