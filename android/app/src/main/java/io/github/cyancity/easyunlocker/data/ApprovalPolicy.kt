@@ -95,7 +95,9 @@ object ApprovalPolicy {
     ): String = when (authenticationType) {
         typeBiometric -> VIA_BIOMETRIC
         typeDeviceCredential -> VIA_DEVICE_CREDENTIAL
-        else -> if (requireBiometric) VIA_BIOMETRIC else VIA_DEVICE_CREDENTIAL
+        // Unknown authentication types never masquerade as biometric; when
+        // biometric is required they fail closed as VIA_NONE.
+        else -> if (requireBiometric) VIA_NONE else VIA_DEVICE_CREDENTIAL
     }
 
     /**

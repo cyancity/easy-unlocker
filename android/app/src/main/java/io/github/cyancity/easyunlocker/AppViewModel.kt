@@ -40,6 +40,7 @@ import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.PostAuthDecision
 import io.github.cyancity.easyunlocker.data.PostAuthDestination
 import io.github.cyancity.easyunlocker.data.PutApprovalProcessor
+import io.github.cyancity.easyunlocker.data.PutBiometricApproval
 import io.github.cyancity.easyunlocker.data.PutCompletionStore
 import io.github.cyancity.easyunlocker.data.PutOutcome
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
@@ -231,7 +232,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val historyStore = HistoryStore(app)
     private val pairingStore = PairingStore(app)
     private val syncer = VaultSyncer(repo)
-    private val putCompletions = PutCompletionStore()
+    private val putCompletions = PutCompletionStore(java.io.File(app.filesDir, "put-completions.json"))
     private val putInflightLock = Any()
     private val putInflight = mutableSetOf<String>()
     private val putPreviewLock = Any()
@@ -1687,15 +1688,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             completions = putCompletions,
         )
 
-    private fun markPutInflight(requestId: String): Boolean = synchronized(putInflightLock) {
-        if (requestId in putInflight) false else {
-            putInflight += requestId
+    private fun putInflightKey(pairingId: String, requestId: String): String = pairingId + "|" + requestId
+
+    private fun markPutInflight(pairingId: String, requestId: String): Boolean = synchronized(putInflightLock) {
+        val key = putInflightKey(pairingId, requestId)
+        if (key in putInflight) false else {
+            putInflight += key
             true
         }
     }
 
-    private fun unmarkPutInflight(requestId: String) = synchronized(putInflightLock) {
-        putInflight -= requestId
+    private fun unmarkPutInflight(pairingId: String, requestId: String) = synchronized(putInflightLock) {
+        putInflight -= putInflightKey(pairingId, requestId)
     }
 
     /** AutoLockController 本身不是线程安全的；后台写入线程经主线程取/放持锁。 */
@@ -1733,7 +1737,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun processPutRequests(pairing: Pairing, broker: BrokerClient, list: List<PendingRequest>) {
         if (!repo.isUnlocked()) return
         list.filter { it.mode.equals("put", ignoreCase = true) && it.state == "waiting" && it.request_id.isNotBlank() }.forEach { req ->
-            if (!markPutInflight(req.request_id)) return@forEach
+            if (!markPutInflight(pairing.id, req.request_id)) return@forEach
             Thread {
                 val held = holdVaultFromBackground()
                 val outcome = try {
@@ -1758,7 +1762,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             else -> {}
                         }
                     } finally {
-                        unmarkPutInflight(req.request_id)
+                        unmarkPutInflight(pairing.id, req.request_id)
                         if (held) releaseVault()
                     }
                 }
@@ -1766,12 +1770,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun putPreviewCacheKey(req: PendingRequest): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(req.put_payload.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return req.request_id + "|" + digest
+    }
+
     private fun cachedPutPreview(req: PendingRequest, processor: PutApprovalProcessor): io.github.cyancity.easyunlocker.data.PutPreview? {
+        val cacheKey = putPreviewCacheKey(req)
         synchronized(putPreviewLock) {
-            putPreviewCache[req.request_id]?.let { return it }
+            putPreviewCache[cacheKey]?.let { return it }
         }
         val preview = processor.preview(req) ?: return null
-        synchronized(putPreviewLock) { putPreviewCache[req.request_id] = preview }
+        synchronized(putPreviewLock) { putPreviewCache[cacheKey] = preview }
         return preview
     }
 
@@ -1850,7 +1862,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val putProcessor = putProcessor(pairing, broker)
             val livePutIds = list.filter { it.mode.equals("put", ignoreCase = true) }.map { it.request_id }.toSet()
             synchronized(putPreviewLock) {
-                putPreviewCache.keys.retainAll(livePutIds)
+                putPreviewCache.keys.removeIf { it.substringBefore("|") !in livePutIds }
             }
             val prevMap = _state.value.pending.associateBy { it.request_id }
             val items = repo.items()
@@ -2337,15 +2349,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val pairing = _state.value.activePairing ?: return
         val broker = BrokerClient(pairing.url, pairing.deviceToken)
-        if (!markPutInflight(pending.request_id)) {
+        if (!markPutInflight(pairing.id, pending.request_id)) {
             _state.value = _state.value.copy(toast = "这条写入正在后台处理，请稍等")
             return
         }
         holdVault()
         val gen = lockGen.get()
         bg {
+            // Mint the one-time biometric capability only here, after the
+            // fail-closed via check above; the processor consumes it once.
+            val approval = PutBiometricApproval(pending.request_id, System.currentTimeMillis() + 60_000)
             val outcome = try {
-                putProcessor(pairing, broker).processApproved(pending)
+                putProcessor(pairing, broker).processApproved(pending, approval)
             } catch (e: Exception) {
                 PutOutcome.Transient("写入处理中断，稍后会重试")
             }
@@ -2373,7 +2388,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         is PutOutcome.Transient -> land(gen, _state.value.copy(toast = outcome.reason))
                     }
                 } finally {
-                    unmarkPutInflight(pending.request_id)
+                    unmarkPutInflight(pairing.id, pending.request_id)
                     releaseVault()
                 }
             }

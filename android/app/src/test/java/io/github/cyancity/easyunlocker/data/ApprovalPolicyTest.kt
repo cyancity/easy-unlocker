@@ -189,8 +189,9 @@ class ApprovalPolicyTest {
             ApprovalPolicy.VIA_DEVICE_CREDENTIAL,
             ApprovalPolicy.resolveBiometricAuthVia(-1, typeBiometric = 2, typeDeviceCredential = 1, requireBiometric = false),
         )
+        // Unknown authentication types must never masquerade as biometric.
         assertEquals(
-            ApprovalPolicy.VIA_BIOMETRIC,
+            ApprovalPolicy.VIA_NONE,
             ApprovalPolicy.resolveBiometricAuthVia(-1, typeBiometric = 2, typeDeviceCredential = 1, requireBiometric = true),
         )
     }

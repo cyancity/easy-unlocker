@@ -99,8 +99,13 @@ class PutApprovalProcessorTest {
         override fun revokeLease(id: String?, deviceId: String?, vaultItemId: String?, all: Boolean): Int {
             calls += "revoke"
             vaultItemId?.let { revokedItems += it }
+            id?.let { revokedIds += it }
             return if (vaultItemId.isNullOrBlank()) 0 else 1
         }
+
+        var leasesList = mutableListOf<ActiveLease>()
+        val revokedIds = mutableListOf<String>()
+        override fun leases(deviceId: String?): List<ActiveLease> = leasesList.toList()
     }
 
     private fun repo(name: String): VaultRepository {
@@ -176,6 +181,8 @@ class PutApprovalProcessorTest {
         ) to requester
     }
 
+    private fun biometricToken(req: PendingRequest) = PutBiometricApproval(req.request_id, clock + 60_000)
+
     private fun openReceipt(requesterPriv: ByteArray, requestId: String, envelope: String): JSONObject {
         val raw = BoxPayload.open(requesterPriv, requestId, envelope)
         return try {
@@ -233,7 +240,7 @@ class PutApprovalProcessorTest {
             aliases = listOf("openai-api"),
         )
 
-        val outcome = f.processor.processApproved(req)
+        val outcome = f.processor.processApproved(req, biometricToken(req))
 
         assertEquals(PutOutcome.Completed(PutProtocol.ACTION_UPDATED, "openai", 3L), outcome)
         val item = f.repo.items().single()
@@ -347,5 +354,97 @@ class PutApprovalProcessorTest {
         val finalNames = namesIn(f.broker.blob!!)
         assertEquals(listOf("OPENAI_API_KEY"), finalNames)
         assertTrue(finalNames.none { it.contains("冲突") })
+    }
+
+    @Test
+    fun swappedPayloadUnderCommittedRequestIdIsDeniedWithoutReceipt() {
+        val f = fixture()
+        f.broker.failReceiptOnce = true
+        val (reqA, _) = putRequest(f.repo, "ITEM_A", "secret-a")
+        val first = f.processor.processAutomatic(reqA)
+        assertTrue(first is PutOutcome.Transient)
+        assertEquals(1, f.broker.uploadCount)
+
+        val (reqB0, _) = putRequest(f.repo, "ITEM_B", "secret-b")
+        val reqB = reqB0.copy(request_id = reqA.request_id)
+        val outcome = f.processor.processAutomatic(reqB)
+
+        assertTrue("expected Denied, got $outcome", outcome is PutOutcome.Denied)
+        assertEquals(1, f.broker.uploadCount)
+        assertTrue(f.broker.receipts.isEmpty())
+        assertTrue(f.repo.items().none { it.name == "ITEM_B" })
+    }
+
+    @Test
+    fun approvedOverwriteWithoutBiometricTokenIsDenied() {
+        val f = fixture()
+        f.repo.add("OPENAI_API_KEY", "old-secret")
+        val (req, _) = putRequest(f.repo, "OPENAI_API_KEY", "new-secret", conflict = PutProtocol.CONFLICT_OVERWRITE)
+
+        assertTrue(f.processor.processApproved(req, null) is PutOutcome.Denied)
+        assertTrue(f.processor.processApproved(req, PutBiometricApproval("other-req", clock + 60_000)) is PutOutcome.Denied)
+        assertTrue(f.processor.processApproved(req, PutBiometricApproval(req.request_id, clock - 1)) is PutOutcome.Denied)
+        assertEquals("old-secret", f.repo.items().single().secret)
+        assertEquals(0, f.broker.uploadCount)
+
+        val token = biometricToken(req)
+        assertTrue(f.processor.processApproved(req, token) is PutOutcome.Completed)
+        assertTrue(f.processor.processApproved(req, token) is PutOutcome.Denied)
+    }
+
+    @Test
+    fun consumedRequestKeyReplayIsDenied() {
+        val f = fixture()
+        val (reqA, _) = putRequest(f.repo, "REPLAY_A", "secret-a", requestKey = "shared-key")
+        assertTrue(f.processor.processAutomatic(reqA) is PutOutcome.Completed)
+        assertEquals(1, f.broker.uploadCount)
+
+        val (reqB, _) = putRequest(f.repo, "REPLAY_B", "secret-b", requestKey = "shared-key", requestId = "req-replay-b")
+        val outcome = f.processor.processAutomatic(reqB)
+        assertTrue("expected Denied, got $outcome", outcome is PutOutcome.Denied)
+        assertEquals(1, f.broker.uploadCount)
+    }
+
+    @Test
+    fun overwritePreservesPurposeGroupAndRevokesLegacyLeaseById() {
+        val f = fixture()
+        val purposeExtra = mapOf(
+            "purpose" to org.json.JSONObject.quote("old purpose"),
+            "purpose_short" to org.json.JSONObject.quote("old"),
+            "purpose_source" to org.json.JSONObject.quote("manual"),
+        )
+        f.repo.add("OPENAI_API_KEY", "old-secret", extra = purposeExtra)
+        val target = f.repo.items().single()
+        f.broker.leasesList += ActiveLease(id = "lease-legacy", deviceId = "dev-1", item = "OPENAI_API_KEY")
+        val (req, _) = putRequest(f.repo, "OPENAI_API_KEY", "new-secret", conflict = PutProtocol.CONFLICT_OVERWRITE)
+
+        val outcome = f.processor.processApproved(req, biometricToken(req))
+
+        assertTrue(outcome is PutOutcome.Completed)
+        val item = f.repo.items().single()
+        assertEquals("new-secret", item.secret)
+        assertEquals(purposeExtra, item.extra.filterKeys { it.startsWith("purpose") })
+        assertEquals(listOf(target.id), f.broker.revokedItems)
+        assertEquals(listOf("lease-legacy"), f.broker.revokedIds)
+    }
+
+    @Test
+    fun completionJournalSurvivesStoreRecreation() {
+        val file = File(tmp.newFolder("journal"), "put-completions.json")
+        val completion = PutCompletion(
+            action = PutProtocol.ACTION_ADDED,
+            vaultItemId = "item-1",
+            vaultRev = 2,
+            writtenAt = java.time.Instant.ofEpochSecond(clock / 1000).toString(),
+            auditReported = true,
+            requestKey = "rk-1",
+            payloadSha256 = "abc123",
+            vaultId = "vault-1",
+            item = "ITEM_A",
+            field = VaultField.PASSWORD,
+        )
+        PutCompletionStore(file).put("gw|vault-1|req-1", completion)
+        val restored = PutCompletionStore(file).get("gw|vault-1|req-1")
+        assertEquals(completion, restored)
     }
 }

@@ -2,11 +2,15 @@ package io.github.cyancity.easyunlocker.data
 
 import io.github.cyancity.easyunlocker.crypto.BoxPayload
 import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-/** Metadata-only completion marker for the narrow committed-write → audit/receipt window. */
+/** Metadata-only completion marker for the narrow committed-write → audit/receipt window.
+ *  Bound to the exact request (request_key, sealed-payload digest, vault, item/field)
+ *  so a retry can only resume with the identical request. Never contains the put value. */
 data class PutCompletion(
     val action: String,
     val vaultItemId: String,
@@ -14,36 +18,126 @@ data class PutCompletion(
     val writtenAt: String,
     val auditReported: Boolean = false,
     val leasesRevoked: Boolean = false,
+    val requestKey: String = "",
+    val payloadSha256: String = "",
+    val vaultId: String = "",
+    val item: String = "",
+    val field: String = "",
 )
 
-/** In-memory only. It never contains the put value, filename, or content. */
-class PutCompletionStore {
+/**
+ * Completion records keyed by a processor-scoped key (pairing|vault|request),
+ * optionally persisted to a private journal file so a crash between vault
+ * commit and receipt resumes instead of re-deciding by conflict policy.
+ * Null journal file = memory only (unit tests). Never contains values.
+ */
+class PutCompletionStore(private val journalFile: File? = null) {
     private val completions = ConcurrentHashMap<String, PutCompletion>()
     private val consumedKeys = ConcurrentHashMap<String, Long>()
 
-    fun get(requestId: String): PutCompletion? = completions[requestId]
-    fun put(requestId: String, completion: PutCompletion) {
-        completions[requestId] = completion
+    init {
+        loadJournal()
     }
-    fun remove(requestId: String) {
-        completions.remove(requestId)
+
+    fun get(scopedKey: String): PutCompletion? = completions[scopedKey]
+
+    fun put(scopedKey: String, completion: PutCompletion) {
+        pruneCompletions()
+        completions[scopedKey] = completion
+        pruneCompletions()
+        saveJournal()
+    }
+
+    fun remove(scopedKey: String) {
+        if (completions.remove(scopedKey) != null) saveJournal()
     }
 
     /** Terminal receipts consume request_key in memory as defense-in-depth; Broker also has tenant-level replay protection. */
-    fun consumeKey(requestKey: String, nowUnixSeconds: Long) {
+    fun consumeKey(scopedKey: String, nowUnixSeconds: Long) {
         pruneConsumed(nowUnixSeconds)
-        consumedKeys[requestKey] = nowUnixSeconds
+        consumedKeys[scopedKey] = nowUnixSeconds
     }
 
-    fun keyConsumed(requestKey: String, nowUnixSeconds: Long): Boolean {
+    fun keyConsumed(scopedKey: String, nowUnixSeconds: Long): Boolean {
         pruneConsumed(nowUnixSeconds)
-        return consumedKeys.containsKey(requestKey)
+        return consumedKeys.containsKey(scopedKey)
     }
 
     private fun pruneConsumed(nowUnixSeconds: Long) {
         val cutoff = nowUnixSeconds - PutProtocol.MAX_CLOCK_SKEW_SECONDS * 2
         consumedKeys.entries.removeIf { it.value < cutoff }
     }
+
+    private fun pruneCompletions() {
+        val cutoff = Instant.now().epochSecond - COMPLETION_TTL_SECONDS
+        completions.entries.removeIf { (_, c) ->
+            val written = runCatching { Instant.parse(c.writtenAt).epochSecond }.getOrDefault(0L)
+            written < cutoff
+        }
+        while (completions.size > COMPLETION_MAX_RECORDS) {
+            val oldest = completions.entries.minByOrNull { it.value.writtenAt }?.key ?: break
+            completions.remove(oldest)
+        }
+    }
+
+    private fun loadJournal() {
+        val file = journalFile ?: return
+        val raw = runCatching { if (file.exists()) file.readText() else null }.getOrNull() ?: return
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        val all = root.optJSONObject("completions") ?: return
+        all.keys().forEach { key ->
+            val o = all.optJSONObject(key) ?: return@forEach
+            completions[key] = PutCompletion(
+                action = o.optString("action"),
+                vaultItemId = o.optString("vault_item_id"),
+                vaultRev = o.optLong("vault_rev", 0),
+                writtenAt = o.optString("written_at"),
+                auditReported = o.optBoolean("audit_reported", false),
+                leasesRevoked = o.optBoolean("leases_revoked", false),
+                requestKey = o.optString("request_key"),
+                payloadSha256 = o.optString("payload_sha256"),
+                vaultId = o.optString("vault_id"),
+                item = o.optString("item"),
+                field = o.optString("field"),
+            )
+        }
+        pruneCompletions()
+    }
+
+    private fun saveJournal() {
+        val file = journalFile ?: return
+        runCatching {
+            val all = JSONObject()
+            for ((key, c) in completions) {
+                all.put(key, JSONObject()
+                    .put("action", c.action)
+                    .put("vault_item_id", c.vaultItemId)
+                    .put("vault_rev", c.vaultRev)
+                    .put("written_at", c.writtenAt)
+                    .put("audit_reported", c.auditReported)
+                    .put("leases_revoked", c.leasesRevoked)
+                    .put("request_key", c.requestKey)
+                    .put("payload_sha256", c.payloadSha256)
+                    .put("vault_id", c.vaultId)
+                    .put("item", c.item)
+                    .put("field", c.field))
+            }
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(JSONObject().put("completions", all).toString())
+            if (!tmp.renameTo(file)) tmp.delete()
+        }
+    }
+
+    companion object {
+        private const val COMPLETION_TTL_SECONDS = 24 * 60 * 60L
+        private const val COMPLETION_MAX_RECORDS = 128
+    }
+}
+
+/** One-time biometric capability for a single put overwrite. Minted only by
+ *  the UI after a successful BiometricPrompt; processApproved consumes it. */
+class PutBiometricApproval(val requestId: String, val expiresAtMs: Long) {
+    var consumed: Boolean = false
 }
 
 sealed interface PutOutcome {
@@ -70,6 +164,7 @@ interface PutApprovalRemote : VaultRemote {
     fun denyRequest(requestId: String)
     fun reportVaultWrite(body: VaultWriteAudit)
     fun revokeLease(id: String? = null, deviceId: String? = null, vaultItemId: String? = null, all: Boolean = false): Int
+    fun leases(deviceId: String? = null): List<ActiveLease>
 }
 
 /**
@@ -91,13 +186,24 @@ class PutApprovalProcessor(
 
     fun processAutomatic(req: PendingRequest): PutOutcome = process(req, overwriteApproved = false)
 
-    /** Must only be called after a successful fresh biometric confirmation. */
-    fun processApproved(req: PendingRequest): PutOutcome = process(req, overwriteApproved = true)
+    /** Overwrite path. Requires a fresh, unconsumed biometric capability minted
+     *  by the UI biometric callback for exactly this request; a bare call or a
+     *  reused/expired capability is denied without any network or vault write. */
+    fun processApproved(req: PendingRequest, approval: PutBiometricApproval?): PutOutcome {
+        if (approval == null || approval.requestId != req.request_id || approval.consumed || nowMs() > approval.expiresAtMs) {
+            return PutOutcome.Denied("缺少新鲜的指纹确认，已拒绝")
+        }
+        approval.consumed = true
+        return process(req, overwriteApproved = true)
+    }
 
     fun preview(req: PendingRequest): PutPreview? {
         val raw = openRaw(req) ?: return null
         return try {
-            PutProtocol.decodePayload(raw).preview()
+            val payload = PutProtocol.decodePayload(raw)
+            // Never show metadata for a payload that does not belong to this request.
+            PutProtocol.validateForRequest(payload, req.item)
+            payload.preview()
         } catch (e: Exception) {
             null
         } finally {
@@ -105,18 +211,44 @@ class PutApprovalProcessor(
         }
     }
 
+    private fun scopedCompletionKey(requestId: String): String =
+        syncKey + "|" + (repo.plaintextIfUnlocked()?.vaultId ?: "") + "|" + requestId
+
+    private fun scopedKeyKey(requestKey: String): String = syncKey + "|" + requestKey
+
+    private fun payloadDigest(req: PendingRequest): String =
+        MessageDigest.getInstance("SHA-256").digest(req.put_payload.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
     private fun process(req: PendingRequest, overwriteApproved: Boolean): PutOutcome {
         if (!repo.isUnlocked()) return PutOutcome.Locked
-        val existingCompletion = completions.get(req.request_id)
+        val scopedKey = scopedCompletionKey(req.request_id)
+        val existingCompletion = completions.get(scopedKey)
         val payload = try {
             // Freshness is an acceptance-time anti-replay check. Once this device has
-            // committed the write, the in-memory completion is the idempotency proof;
+            // committed the write, its bound completion record is the idempotency proof;
             // a long network outage must not turn that committed write into a denial.
             decodeAndValidate(req, requireFresh = existingCompletion == null)
         } catch (e: InvalidPut) {
             return deny(req, "写入请求无效，已拒绝")
         }
-        if (existingCompletion != null) return finish(req, payload, existingCompletion)
+        val digest = payloadDigest(req)
+        val vaultIdNow = repo.plaintextIfUnlocked()?.vaultId ?: ""
+        if (existingCompletion != null) {
+            // Resume only the exact request that committed. A swapped payload,
+            // request_key, vault or item/field under this request_id must never
+            // inherit the old completion's action/rev: drop it and fail closed.
+            if (existingCompletion.requestKey != req.request_key ||
+                existingCompletion.payloadSha256 != digest ||
+                existingCompletion.vaultId != vaultIdNow ||
+                existingCompletion.item != payload.item ||
+                existingCompletion.field != payload.field
+            ) {
+                completions.remove(scopedKey)
+                return deny(req, "完成记录与当前请求不匹配，已拒绝")
+            }
+            return finish(req, payload, existingCompletion)
+        }
         // Existing-item conflicts are deterministic on the currently unlocked vault.
         // Short-circuit them before any vault sync: an overwrite waiting for the phone
         // must not repeatedly upload unrelated local changes or keep the network busy.
@@ -144,16 +276,25 @@ class PutApprovalProcessor(
         return when (written) {
             is PutWriteResult.Written -> {
                 val committedRev = commit.rev
-                if (commit.result.failed || committedRev == null || committedRev <= 0) {
-                    return PutOutcome.Transient("网关没有确认保险库版本，稍后会重试")
-                }
+                // Journal the bound completion BEFORE any failure check that
+                // could return early: if the remote accepted the write (even
+                // when local adopt lagged), a retry must resume from this
+                // record instead of re-deciding by conflict policy.
                 val completion = PutCompletion(
                     action = written.action,
                     vaultItemId = written.vaultItemId,
-                    vaultRev = committedRev,
+                    vaultRev = committedRev ?: 0,
                     writtenAt = writtenAtNow(),
+                    requestKey = req.request_key,
+                    payloadSha256 = digest,
+                    vaultId = vaultIdNow,
+                    item = payload.item,
+                    field = payload.field,
                 )
-                completions.put(req.request_id, completion)
+                completions.put(scopedKey, completion)
+                if (commit.result.failed || committedRev == null || committedRev <= 0) {
+                    return PutOutcome.Transient("网关没有确认保险库版本，稍后会重试")
+                }
                 finish(req, payload, completion)
             }
             else -> finishNoWrite(req, payload, written)
@@ -166,7 +307,7 @@ class PutApprovalProcessor(
         if (req.request_key.isBlank() || req.put_payload.isBlank() || req.seal_public_key.isBlank()) throw InvalidPut()
         if (!BoxPayload.isValidPublicKey(req.seal_public_key)) throw InvalidPut()
         val nowSec = nowMs() / 1000
-        if (completions.keyConsumed(req.request_key, nowSec)) throw InvalidPut()
+        if (completions.keyConsumed(scopedKeyKey(req.request_key), nowSec)) throw InvalidPut()
         var raw: ByteArray? = null
         return try {
             raw = repo.openPutEnvelope(PutProtocol.binding(req.request_key), req.put_payload)
@@ -271,9 +412,9 @@ class PutApprovalProcessor(
         PutWriteResult.ConflictFail -> deny(req, "目标已存在且客户端要求失败，已拒绝")
         PutWriteResult.Invalid -> deny(req, "写入请求无法入库，已拒绝")
         PutWriteResult.NeedsPhone -> PutOutcome.NeedsPhone
-        PutWriteResult.Skipped -> when (val sent = sendReceipt(req, payload, PutProtocol.ACTION_SKIPPED, 0)) {
+        PutWriteResult.Skipped -> when (val sent = sendReceipt(req, payload.item, payload.field, PutProtocol.ACTION_SKIPPED, 0)) {
             is PutOutcome.Completed -> {
-                completions.consumeKey(req.request_key, nowMs() / 1000)
+                completions.consumeKey(scopedKeyKey(req.request_key), nowMs() / 1000)
                 sent
             }
             else -> sent
@@ -282,19 +423,25 @@ class PutApprovalProcessor(
         is PutWriteResult.Written -> PutOutcome.Transient("写入状态不完整，稍后会重试")
     }
 
+    private fun BrokerHttpException.isPermanentRejection(): Boolean =
+        status == 400 || status == 403 || status == 404 || status == 409
+
     private fun finish(req: PendingRequest, payload: PutPayload, initial: PutCompletion): PutOutcome {
+        val scopedKey = scopedCompletionKey(req.request_id)
         var completion = initial
         if (completion.action != PutProtocol.ACTION_ADDED && completion.action != PutProtocol.ACTION_UPDATED) {
             return deny(req, "写入完成状态无效，已拒绝")
         }
         if (completion.vaultItemId.isBlank()) return PutOutcome.Transient("本地写入缺少条目编号，稍后会重试")
+        // Audit and receipt item/field always come from the bound completion
+        // record, never from a re-decoded payload.
         if (completion.action == PutProtocol.ACTION_ADDED && !completion.auditReported) {
             try {
                 broker.reportVaultWrite(
                     VaultWriteAudit(
                         requestId = req.request_id,
-                        item = payload.item,
-                        field = payload.field,
+                        item = completion.item,
+                        field = completion.field,
                         action = PutProtocol.ACTION_ADDED,
                         vaultItemId = completion.vaultItemId,
                         vaultRev = completion.vaultRev,
@@ -303,34 +450,65 @@ class PutApprovalProcessor(
                         writtenAt = completion.writtenAt,
                     ),
                 )
+            } catch (e: BrokerHttpException) {
+                when {
+                    e.unauthorized -> return PutOutcome.Unauthorized
+                    e.status == 409 -> Unit // already recorded idempotently by request_id
+                    e.isPermanentRejection() -> {
+                        completions.remove(scopedKey)
+                        return PutOutcome.Denied("入库审计上报被网关永久拒绝，已停止重试")
+                    }
+                    else -> return PutOutcome.Transient("入库审计上报失败，稍后会重试")
+                }
             } catch (e: Exception) {
                 return PutOutcome.Transient("入库审计上报失败，稍后会重试")
             }
             completion = completion.copy(auditReported = true)
-            completions.put(req.request_id, completion)
+            completions.put(scopedKey, completion)
         }
         if (completion.action == PutProtocol.ACTION_UPDATED && !completion.leasesRevoked) {
             try {
                 broker.revokeLease(vaultItemId = completion.vaultItemId)
+                // Legacy leases may carry no vault_item_id; revoke those by id
+                // when they name this item without the item id.
+                for (lease in broker.leases()) {
+                    if (lease.item.equals(completion.item, ignoreCase = true) &&
+                        lease.vaultItemId != completion.vaultItemId
+                    ) {
+                        broker.revokeLease(id = lease.id)
+                    }
+                }
+            } catch (e: BrokerHttpException) {
+                if (e.unauthorized) return PutOutcome.Unauthorized
+                if (e.isPermanentRejection()) {
+                    completions.remove(scopedKey)
+                    return PutOutcome.Denied("旧租约吊销被网关永久拒绝，已停止重试")
+                }
+                return PutOutcome.Transient("旧租约吊销失败，稍后会重试")
             } catch (e: Exception) {
                 return PutOutcome.Transient("旧租约吊销失败，稍后会重试")
             }
             completion = completion.copy(leasesRevoked = true)
-            completions.put(req.request_id, completion)
+            completions.put(scopedKey, completion)
         }
-        return when (val sent = sendReceipt(req, payload, completion.action, completion.vaultRev)) {
+        return when (val sent = sendReceipt(req, completion.item, completion.field, completion.action, completion.vaultRev)) {
             is PutOutcome.Completed -> {
-                completions.consumeKey(req.request_key, nowMs() / 1000)
-                completions.remove(req.request_id)
+                completions.consumeKey(scopedKeyKey(req.request_key), nowMs() / 1000)
+                completions.remove(scopedKey)
+                sent
+            }
+            is PutOutcome.Denied -> {
+                // Permanent receipt failure: stop retrying this completion.
+                completions.remove(scopedKey)
                 sent
             }
             else -> sent
         }
     }
 
-    private fun sendReceipt(req: PendingRequest, payload: PutPayload, action: String, vaultRev: Long): PutOutcome {
+    private fun sendReceipt(req: PendingRequest, item: String, field: String, action: String, vaultRev: Long): PutOutcome {
         val raw = try {
-            PutProtocol.encodeReceipt(payload.item, payload.field, action, vaultRev)
+            PutProtocol.encodeReceipt(item, field, action, vaultRev)
         } catch (e: Exception) {
             return deny(req, "入库回执无效，已拒绝")
         }
@@ -343,9 +521,13 @@ class PutApprovalProcessor(
         raw.fill(0)
         return try {
             broker.decidePutReceipt(req.request_id, envelope)
-            PutOutcome.Completed(action, payload.item, vaultRev)
+            PutOutcome.Completed(action, item, vaultRev)
         } catch (e: BrokerHttpException) {
-            if (e.unauthorized) PutOutcome.Unauthorized else PutOutcome.Transient("入库回执发送失败，稍后会重试")
+            when {
+                e.unauthorized -> PutOutcome.Unauthorized
+                e.isPermanentRejection() -> PutOutcome.Denied("入库回执被网关永久拒绝，已停止重试")
+                else -> PutOutcome.Transient("入库回执发送失败，稍后会重试")
+            }
         } catch (e: Exception) {
             PutOutcome.Transient("入库回执发送失败，稍后会重试")
         }
@@ -354,7 +536,7 @@ class PutApprovalProcessor(
     private fun deny(req: PendingRequest, reason: String): PutOutcome {
         return try {
             broker.denyRequest(req.request_id)
-            completions.consumeKey(req.request_key, nowMs() / 1000)
+<            completions.consumeKey(scopedKeyKey(req.request_key), nowMs() / 1000)
             PutOutcome.Denied(reason)
         } catch (e: BrokerHttpException) {
             if (e.unauthorized) PutOutcome.Unauthorized else PutOutcome.Transient("拒绝结果上报失败，稍后会重试")
