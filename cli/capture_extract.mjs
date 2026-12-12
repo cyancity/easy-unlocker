@@ -72,7 +72,7 @@ async function main() {
     } finally {
       await unlink(cfg.nonce_file).catch(() => {});
     }
-    if (!nonce) return fail('ERR_BRIDGE_REJECTED', cfg);
+    if (!nonce) return fail('ERR_CAPTURE_REJECTED', cfg);
     const meta = Buffer.from(JSON.stringify({
       observed_origin: cfg.expected_origin,
       mode: cfg.mode,
@@ -89,7 +89,18 @@ async function main() {
     });
     body.fill(0);
     body = null;
-    if (resp.status !== 200) return fail('ERR_BRIDGE_REJECTED', cfg);
+    if (resp.status !== 200) {
+      // Surface the bridge's own per-direction rejection code (allowlisted)
+      // instead of collapsing every failure into the fill code.
+      let code = 'ERR_CAPTURE_REJECTED';
+      try {
+        const parsed = JSON.parse(resp.text);
+        if (['ERR_CAPTURE_REJECTED', 'ERR_BRIDGE_REJECTED', 'ERR_CAPTURE_TOO_LARGE', 'ERR_BRIDGE_TIMEOUT', 'ERR_ORIGIN_MISMATCH'].includes(parsed?.error_code)) {
+          code = parsed.error_code;
+        }
+      } catch {}
+      return fail(code, cfg);
+    }
     emit({ status: 'captured', mode: cfg.mode, filename });
   } catch (err) {
     if (body) body.fill(0);

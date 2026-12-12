@@ -28,7 +28,7 @@ func (l *trackingListener) Close() error {
 
 func TestBrowserBridgeCoreStartsOnlyAfterExplicitStart(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	core, err := newBrowserBridgeCore("/probe", handler, time.Second, time.Second, ErrCodeBridgeTimeout, nil)
+	core, err := newBrowserBridgeCore("/probe", handler, time.Second, time.Second, ErrCodeBridgeTimeout, ErrCodeBridgeRejected, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,12 +177,81 @@ func TestFillBridgePostCommitCloseDoesNotCloseActiveResponse(t *testing.T) {
 	}
 }
 
+// TestBrowserBridgeShutdownDrainWindowKeepsActiveHandlerResponse is the
+// deterministic guard for the writeAndShutdown drain window. The handler
+// writes a committed response and then blocks (simulating slow post-write
+// cleanup that keeps the connection StateActive). A client that waits
+// longer than the old 200ms drain deadline but well under the current
+// window must still receive the complete response: reverting the deadline
+// to 200ms force-closes the connection here deterministically, without
+// depending on payload size or machine speed.
+func TestBrowserBridgeShutdownDrainWindowKeepsActiveHandlerResponse(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	ready := make(chan struct{})
+	var core *browserBridgeCore
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(ready)
+		core.writeAndShutdown(w, http.StatusOK, []byte(`{"status":"ok"}`))
+		<-release
+	})
+	var err error
+	core, err = newBrowserBridgeCore("/probe", handler, 30*time.Second, 30*time.Second, ErrCodeBridgeTimeout, ErrCodeBridgeRejected, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.start()
+	defer func() {
+		unblock()
+		core.shutdownListener()
+	}()
+
+	conn, err := net.DialTimeout("tcp4", core.addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, core.URL(), strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := req.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not start")
+	}
+	// Outlast the old 200ms drain deadline while the handler is still
+	// active, then let it finish and drain.
+	time.Sleep(600 * time.Millisecond)
+	unblock()
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatalf("response cut by shutdown drain deadline: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("response body truncated: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != `{"status":"ok"}` {
+		t.Fatalf("status=%d body=%s, want complete committed response", resp.StatusCode, body)
+	}
+}
+
 // TestBrowserBridgeTransportRejectAfterConsumeDoesNotShutdown checks that a
 // late bad-Host request arriving after a commit gets 410 without shutting
 // down the listener/server that the committed response still owns.
 func TestBrowserBridgeTransportRejectAfterConsumeDoesNotShutdown(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	core, err := newBrowserBridgeCore("/probe", handler, time.Second, time.Second, ErrCodeBridgeTimeout, nil)
+	core, err := newBrowserBridgeCore("/probe", handler, time.Second, time.Second, ErrCodeBridgeTimeout, ErrCodeBridgeRejected, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +307,7 @@ func TestBrowserBridgeValidationAndConsumeAreSerialized(t *testing.T) {
 		}
 	})
 	var err error
-	core, err = newBrowserBridgeCore("/probe", handler, time.Second, time.Second, ErrCodeBridgeTimeout, nil)
+	core, err = newBrowserBridgeCore("/probe", handler, time.Second, time.Second, ErrCodeBridgeTimeout, ErrCodeBridgeRejected, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,5 +403,33 @@ func TestFillBridgeMalformedJSONDoesNotConsumeOrClose(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.ErrorCode != ErrCodeBridgeRejected {
 		t.Fatalf("malformed response mismatch err=%v", err)
+	}
+}
+
+// The capture direction's post-consume 410 must carry the capture code, not
+// the fill code, so a capture failure never reports ERR_BRIDGE_REJECTED.
+func TestBrowserBridgeCaptureRejectAfterConsumeUsesCaptureCode(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	core, err := newBrowserBridgeCore("/probe", handler, time.Second, time.Second, ErrCodeBridgeTimeout, ErrCodeCaptureRejected, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.shutdownListener()
+	core.start()
+	core.mu.Lock()
+	core.consumed = true
+	core.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodPost, "http://"+core.addr+"/probe", strings.NewReader("{}"))
+	req.Host = "evil.example"
+	rec := httptest.NewRecorder()
+	if core.validateTransport(rec, req) {
+		t.Fatal("bad-Host request passed transport validation after consume")
+	}
+	if rec.Code != http.StatusGone {
+		t.Fatalf("status=%d, want 410", rec.Code)
+	}
+	if got := rec.Body.String(); got != `{"error_code":"ERR_CAPTURE_REJECTED"}` {
+		t.Fatalf("410 body=%s, want ERR_CAPTURE_REJECTED", got)
 	}
 }

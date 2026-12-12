@@ -26,8 +26,9 @@ type easygetMCPHandler struct {
 	requester  string
 	ttl        int
 
-	handleMu sync.Mutex
-	handles  map[string]*mcpHandle
+	handleMu   sync.Mutex
+	handles    map[string]*mcpHandle
+	fillRunner cli.FillCommandRunner // nil = real ego-browser runner (tests inject a fake)
 }
 
 func runMCP(settings cli.Settings, configPath string, args []string) error {
@@ -57,6 +58,7 @@ func (h *easygetMCPHandler) Tools() []cli.MCPTool {
 		mcpCredentialsExecTool(),
 		mcpCredentialsWriteFileTool(),
 		mcpCredentialsPutTool(),
+		mcpCredentialsFillTool(),
 	}
 }
 
@@ -127,6 +129,8 @@ func (h *easygetMCPHandler) CallTool(ctx context.Context, name string, arguments
 		return h.callCredentialsWriteFile(ctx, arguments)
 	case "credentials_put":
 		return h.callCredentialsPut(ctx, arguments)
+	case "credentials_fill":
+		return h.callCredentialsFill(ctx, arguments)
 	default:
 		return nil, errors.New("unknown tool")
 	}

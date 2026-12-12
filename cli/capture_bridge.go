@@ -56,7 +56,7 @@ func NewCaptureBridge(expectedOrigin, mode string, timeout time.Duration) (*Capt
 		return nil, errors.New("capture mode must be selector")
 	}
 	b := &CaptureBridge{expectedOrigin: normOrigin, mode: mode}
-	core, err := newBrowserBridgeCore("/capture", b, timeout, defaultCaptureBridgeTimeout, ErrCodeBridgeTimeout, b.clearData)
+	core, err := newBrowserBridgeCore("/capture", b, timeout, defaultCaptureBridgeTimeout, ErrCodeBridgeTimeout, ErrCodeCaptureRejected, b.clearData)
 	if err != nil {
 		return nil, err
 	}

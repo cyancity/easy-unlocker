@@ -235,10 +235,13 @@ func TestCaptureBridgeRejectsBrowserHeadersAndBadNonce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	respBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden || bridge.ErrorCode() != ErrCodeBridgeRejected {
+	if resp.StatusCode != http.StatusForbidden || bridge.ErrorCode() != ErrCodeCaptureRejected {
 		t.Fatalf("Origin header status=%d err=%q", resp.StatusCode, bridge.ErrorCode())
+	}
+	if !strings.Contains(string(respBody), `"error_code":"ERR_CAPTURE_REJECTED"`) {
+		t.Fatalf("transport rejection body=%s, want per-direction ERR_CAPTURE_REJECTED", respBody)
 	}
 
 	bridge, err = NewCaptureBridge("https://example.com", CaptureModeSelector, time.Second)
