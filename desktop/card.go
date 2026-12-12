@@ -40,6 +40,9 @@ type approvalCard struct {
 	// Revocable 为 true 时批准端可选可吊销租约时长（LeaseOptions），LeaseTTL 是请求方要的上限。
 	Revocable    bool          `json:"revocable"`
 	LeaseOptions []leaseOption `json:"lease_options,omitempty"`
+	// RequiresFreshPassword 为 true 时前端要先让用户重新输入库密码，后端在封包前再次复验；
+	// 落盘、SSH 签名和会签出租约的批准都走这条，对齐手机端每次强确认的要求。
+	RequiresFreshPassword bool `json:"requires_fresh_password"`
 }
 
 // leaseOption 是审批卡上的一个可选租约时长；TTL 0 表示仅这次。
@@ -57,12 +60,10 @@ type pendingCardView struct {
 	Card approvalCard `json:"card"`
 }
 
-const diskBlockReason = "落盘写入请求请在手机上批准"
+const bundleDiskBlockReason = "包含落盘标记的批量请求不允许批准"
 
 var kindBlockReasons = map[approvalKind]string{
-	kindSign:        "SSH 签名请求请在手机上批准",
 	kindUnknownMode: "桌面端不支持该请求模式，请在手机上批准",
-	kindBundle:      "批量请求请在 Android 上批准",
 	kindMalformed:   "保留条目名格式不规范，已拒绝批准",
 }
 
@@ -101,7 +102,7 @@ func classifyPending(p pendingView) approvalCard {
 	mode := strings.ToLower(protocol.TrimSpaceOrFormat(p.Mode))
 	hasDevice := protocol.TrimSpaceOrFormat(p.DeviceID) != ""
 	wantsRevocable := strings.ToLower(protocol.TrimSpaceOrFormat(p.LeaseMode)) == protocol.LeaseModeRevocable
-	revocable := wantsRevocable && card.Kind == kindSingle && mode == protocol.ModeWrite &&
+	revocable := wantsRevocable && (card.Kind == kindSingle || card.Kind == kindBundle) && mode == protocol.ModeWrite &&
 		card.Delivery == deliveryMemory && hasDevice
 	if card.Delivery == deliveryMemory && card.Kind != kindItemList && p.LeaseTTL > 0 {
 		switch {
@@ -143,10 +144,21 @@ func classifyPending(p pendingView) approvalCard {
 		card.Highlights = append(card.Highlights, "免批租约 "+fmtSeconds(card.LeaseTTL)+"：期间再取不再询问")
 	}
 	card.BlockReason = kindBlockReasons[card.Kind]
-	if card.BlockReason == "" && card.Kind == kindSingle && card.Delivery == deliveryDisk {
-		card.BlockReason = diskBlockReason
+	if card.BlockReason == "" && card.Kind == kindBundle && card.Delivery == deliveryDisk {
+		card.BlockReason = bundleDiskBlockReason
 	}
 	card.Approvable = card.BlockReason == ""
+	switch {
+	case !card.Approvable:
+	case card.Kind == kindSign:
+		card.RequiresFreshPassword = true
+	case card.Kind == kindSingle && card.Delivery == deliveryDisk:
+		card.RequiresFreshPassword = true
+	case card.Kind == kindBundle && card.LeaseTTL > 0:
+		card.RequiresFreshPassword = true
+	case card.Kind == kindSingle && card.LeaseTTL > 0 && !revocable:
+		card.RequiresFreshPassword = true
+	}
 	if revocable && card.Approvable && card.LeaseTTL > 0 {
 		card.Revocable = true
 		card.LeaseOptions = leaseOptionsFor(card.LeaseTTL)

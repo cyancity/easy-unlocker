@@ -52,7 +52,7 @@ func TestClassifyRevocableLeaseOptions(t *testing.T) {
 		{"缺 delivery 视为落盘，不给租约", pendingView{Item: "OPENAI_API_KEY", Mode: protocol.ModeWrite, LeaseTTL: thirtyDays, LeaseMode: "revocable"}, false, 0, nil, nil},
 		{"SSH 签名不给租约", pendingView{Item: "my-ca", Mode: protocol.ModeSign, Delivery: protocol.DeliveryEphemeral, LeaseTTL: thirtyDays, LeaseMode: "revocable"}, false, 0, nil, nil},
 		{"#items 不给租约", eph(protocol.ReservedListItem, thirtyDays, "revocable"), false, 0, nil, nil},
-		{"批量请求带可吊销字段：不给选择，也不降级成老式租约", eph(protocol.ReservedBundleItem, thirtyDays, "revocable"), false, 0, nil, nil},
+		{"批量请求带可吊销字段：给选择，逐项签发可吊销租约", eph(protocol.ReservedBundleItem, thirtyDays, "revocable"), true, thirtyDays, []int{0, 7200, 28800, thirtyDays}, []string{"仅这次", "2 小时", "8 小时", "30 天"}},
 		{"缺 device_id 的可吊销请求不给选择，也不降级成老式 8 小时", noDevice, false, 0, nil, nil},
 		{"空 mode 的可吊销请求不给选择，也不降级成老式 8 小时", emptyMode, false, 0, nil, nil},
 	}
@@ -167,7 +167,12 @@ func revocablePending(t *testing.T) (boxpayload.KeyPair, []pendingView) {
 }
 
 func approverApp(url string) *App {
-	return &App{cfg: config{BrokerURL: url, Token: "approver-tok", Role: "approver"}, vault: testVaultFixture()}
+	v := testVaultFixture()
+	return &App{
+		cfg:    config{BrokerURL: url, Token: "approver-tok", Role: "approver"},
+		vault:  v,
+		cached: vaultCache{Wrap: mustTestWrapJSON(v.key, testVaultPassword)},
+	}
 }
 
 func openBundle(t *testing.T, key boxpayload.KeyPair, rid string, body map[string]json.RawMessage, requested int) protocol.BundlePayload {
@@ -191,7 +196,7 @@ func TestApproveWithLeaseIssuesMatchingLeaseIDAndGrant(t *testing.T) {
 	key, pending := revocablePending(t)
 	b := newLeaseBroker(t, pending)
 	app := approverApp(b.srv.URL)
-	if err := app.ApproveWithLease("rv-30d", "", "", thirtyDays); err != nil {
+	if err := app.ApproveConfirmed("rv-30d", "", "", thirtyDays, testVaultPassword); err != nil {
 		t.Fatalf("ApproveWithLease: %v", err)
 	}
 	body := b.decisionBody("rv-30d")
@@ -225,7 +230,7 @@ func TestApproveWithLeaseIssuesMatchingLeaseIDAndGrant(t *testing.T) {
 		t.Fatalf("sealed bundle = %+v, grant id %s", bundle, id)
 	}
 	// 每次批准都是新的随机编号。
-	if err := app.ApproveWithLease("rv-30d", "", "note", 7200); err != nil {
+	if err := app.ApproveConfirmed("rv-30d", "", "note", 7200, testVaultPassword); err != nil {
 		t.Fatal(err)
 	}
 	body2 := b.decisionBody("rv-30d")
@@ -256,14 +261,14 @@ func TestApproveWithLeaseOnlyThisTimeAndLegacyApproveSkipGrants(t *testing.T) {
 			t.Fatalf("bundle = %+v", bundle)
 		}
 	}
-	// 老式（不可吊销）租约照旧：Approve 按请求给，ApproveWithLease 只能缩短。
-	if err := app.Approve("legacy-2h", "", ""); err != nil {
+	// 老式（不可吊销）租约照旧：按请求给，只能缩短；会签出租约都要新鲜密码确认。
+	if err := app.ApproveConfirmed("legacy-2h", "", "", leaseUnchosen, testVaultPassword); err != nil {
 		t.Fatal(err)
 	}
 	if bundle := openBundle(t, key, "legacy-2h", b.decisionBody("legacy-2h"), 7200); bundle.LeaseTTL != 7200 || bundle.Items[0].LeaseID != "" {
 		t.Fatalf("legacy bundle = %+v", bundle)
 	}
-	if err := app.ApproveWithLease("legacy-2h", "", "", thirtyDays); err != nil {
+	if err := app.ApproveConfirmed("legacy-2h", "", "", thirtyDays, testVaultPassword); err != nil {
 		t.Fatal(err)
 	}
 	body := b.decisionBody("legacy-2h")
@@ -285,7 +290,7 @@ func TestApproveWithLeaseRejectsBeforeDeciding(t *testing.T) {
 		{"rv-30d", thirtyDays + 1, "不在可选范围"},
 		{"rv-30d", -5, "无效"},
 		{"rv-file", thirtyDays, "落盘"},
-		{"rv-file", 0, "落盘"},
+		{"rv-file", 0, "重新输入库密码"},
 		{"rv-items", 7200, "不能授予租约"},
 	}
 	for _, tc := range cases {

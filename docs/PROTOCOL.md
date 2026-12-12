@@ -259,7 +259,7 @@ ct    = AES-256-GCM(key, nonce12, plaintext, aad = request_id)
 wire  = "v2." + b64url( eph_pub[32] | nonce[12] | ct )
 ```
 
-手机用请求里的 `seal_public_key` 封；只有持有对应一次性私钥的 CLI 进程能开。读取/签名响应的 request_id 进 HKDF 和 AAD 双重绑定，换 request 重放失败。`mode=put` 方向相反：CLI 用租户 `intake_pub` 封写入载荷，绑定串为 `easy-unlocker/v1/put/<request_key>`；批准端回执才恢复使用 `seal_public_key` + request_id 的常规方向。
+批准端（手机或桌面）用请求里的 `seal_public_key` 封；只有持有对应一次性私钥的 CLI 进程能开。读取/签名响应的 request_id 进 HKDF 和 AAD 双重绑定，换 request 重放失败。`mode=put` 方向相反：CLI 用租户 `intake_pub` 封写入载荷，绑定串为 `easy-unlocker/v1/put/<request_key>`；批准端回执才恢复使用 `seal_public_key` + request_id 的常规方向。
 
 ### `v1.` securepayload（兼容路径）
 
@@ -267,12 +267,12 @@ wire  = "v2." + b64url( eph_pub[32] | nonce[12] | ct )
 
 ## 6. sign 模式（SSH 证书）
 
-`mode=sign` 时手机把选中条目当 **OpenSSH CA 私钥**用：
+`mode=sign` 时批准端把选中条目当 **OpenSSH CA 私钥**用：
 
 1. CLI 生成 ed25519 一次性身份 + `seal_public_key`，请求带 `public_key`/`ssh_user`/`cert_ttl`
-2. 手机批准页展示：登录用户、证书有效期、公钥指纹、选哪条 CA
-3. 批准后手机本地签出 OpenSSH user cert（principals=[ssh_user]，5 个 `permit-*` 扩展，生效时间回拨 120s 抗时钟偏差），证书本体走 boxpayload 密封回去
-4. **CA 私钥永不离开手机**；Broker 和 CLI 只见证书
+2. 批准页展示：登录用户、证书有效期、公钥指纹、选哪条 CA
+3. 批准后批准端本地签出 OpenSSH user cert（principals=[ssh_user]，5 个 `permit-*` 扩展，生效时间回拨 120s 抗时钟偏差），证书本体走 boxpayload 密封回去；桌面端批准前须当场重新输入库密码复验
+4. **CA 私钥永不离开批准端**；Broker 和 CLI 只见证书
 
 ## 7. 推送与轮询
 
