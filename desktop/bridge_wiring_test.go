@@ -170,6 +170,33 @@ func TestSetItemPurposeClearSurvivesMergeWithStaleCopy(t *testing.T) {
 	}
 }
 
+func TestSetItemPurposeWritesPurposeShort(t *testing.T) {
+	isolateConfig(t)
+	fb := newFakeBroker(t)
+	fb.revMode = "json"
+	plain := `{"vault_id":"v-purpose-write","items":[` +
+		`{"id":"1","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-fixture","note":"","updated_at":100}` +
+		`]}`
+	blob := sealTestBlob(t, testVaultKey, plain)
+	fb.setVault(blob, "wrap-fixture")
+	app := unlockedTestApp(t, fb.URL(), blob)
+
+	if err := app.SetItemPurpose("OPENAI_API_KEY", "新用途。第二句"); err != nil {
+		t.Fatalf("SetItemPurpose write: %v", err)
+	}
+	written, err := decryptVault(fb.currentVault().Blob, testVaultKey)
+	if err != nil {
+		t.Fatalf("decrypt uploaded vault: %v", err)
+	}
+	if len(written.Items) != 1 {
+		t.Fatalf("written items = %+v", written.Items)
+	}
+	extra := written.Items[0].Extra
+	if string(extra["purpose"]) != `"新用途。第二句"` || string(extra["purpose_short"]) != `"新用途"` || string(extra["purpose_source"]) != `"user"` {
+		t.Fatalf("purpose write extra = %v", extra)
+	}
+}
+
 func TestImportEnvFullFlowReadOnlyNoLeakAndCommit(t *testing.T) {
 	isolateConfig(t)
 	origRoots := importCandidateRootsFn

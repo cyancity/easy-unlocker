@@ -407,23 +407,26 @@ func applyFields(it *Item, fields map[string]string) {
 }
 
 func applyPurpose(it *Item, raw string) {
-	if purpose := strings.TrimSpace(raw); purpose == "" {
-		ClearPurposeExtra(it.Extra)
+	if purpose := TrimPurpose(raw); purpose == "" {
+		it.Extra = ClearPurposeExtra(it.Extra)
 	} else {
 		ex := ensureExtra(it)
 		ex["purpose"], _ = json.Marshal(purpose)
+		ex["purpose_short"], _ = json.Marshal(PurposeFirstSentence(purpose))
 		ex["purpose_source"], _ = json.Marshal("user")
 	}
 }
 
-// ClearPurposeExtra 清空已存在的用途元数据键。条目级合并会补上败方独有键，
-// 所以清空必须写 JSON 空串哨兵，不能删键；原来就没有的键不补。
-func ClearPurposeExtra(extra map[string]json.RawMessage) {
-	for _, key := range []string{"purpose", "purpose_short", "purpose_source"} {
-		if _, ok := extra[key]; ok {
-			extra[key], _ = json.Marshal("")
-		}
+// ClearPurposeExtra 把用途元数据作为一个逻辑字段组清空。条目级合并会补上败方独有键，
+// 所以清空必须对整组键写 JSON 空串哨兵；即使当前副本原来没有某个键，也必须补写覆盖值。
+func ClearPurposeExtra(extra map[string]json.RawMessage) map[string]json.RawMessage {
+	if extra == nil {
+		extra = map[string]json.RawMessage{}
 	}
+	for _, key := range []string{"purpose", "purpose_short", "purpose_source"} {
+		extra[key], _ = json.Marshal("")
+	}
+	return extra
 }
 
 func ensureExtra(it *Item) map[string]json.RawMessage {

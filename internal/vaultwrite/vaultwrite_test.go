@@ -152,7 +152,7 @@ func TestAddAndUpdateItemSingleMultiFieldAndMultilineJSON(t *testing.T) {
 	if updated.ID != "id-existing" || updated.Name != "RENAMED_KEY" || updated.Secret != "old-secret" || updated.UpdatedAt != 300 {
 		t.Fatalf("updated = %+v", updated)
 	}
-	if string(updated.Extra["android_custom"]) != `{"keep":true}` || string(updated.Extra["purpose_source"]) != `"user"` {
+	if string(updated.Extra["android_custom"]) != `{"keep":true}` || string(updated.Extra["purpose_source"]) != `"user"` || string(updated.Extra["purpose_short"]) != `"新用途"` {
 		t.Fatalf("updated extra = %v", updated.Extra)
 	}
 
@@ -161,11 +161,10 @@ func TestAddAndUpdateItemSingleMultiFieldAndMultilineJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateItem clear purpose: %v", err)
 	}
-	if string(cleared.Extra["purpose"]) != `""` || string(cleared.Extra["purpose_source"]) != `""` {
-		t.Fatalf("clearing purpose must write empty-string sentinels: %v", cleared.Extra)
-	}
-	if _, ok := cleared.Extra["purpose_short"]; ok {
-		t.Fatal("purpose_short must not be created when it did not exist before")
+	for _, key := range []string{"purpose", "purpose_short", "purpose_source"} {
+		if string(cleared.Extra[key]) != `""` {
+			t.Fatalf("clearing purpose must write the whole group as empty-string sentinels: %s missing in %v", key, cleared.Extra)
+		}
 	}
 	if _, err := UpdateItem(&p, "NO_SUCH_ITEM", ItemInput{Fields: map[string]string{"secret": "x"}}, 320); !errors.Is(err, ErrItemNotFound) {
 		t.Fatalf("missing item err = %v, want ErrItemNotFound", err)
@@ -199,6 +198,56 @@ func TestClearedPurposeSurvivesMergeWithStaleCopy(t *testing.T) {
 		if string(extra[key]) != `""` {
 			t.Fatalf("merged %s = %s, want empty-string sentinel; all extra=%v", key, extra[key], extra)
 		}
+	}
+}
+
+func TestDivergentPurposeClearCoversWholeGroupBothDirections(t *testing.T) {
+	desktopBase := Plaintext{
+		VaultID: "v-purpose-divergent",
+		Items: []Item{{
+			ID: "id-purpose", Name: "OPENAI_API_KEY", Aliases: []string{}, Secret: "secret", UpdatedAt: 100,
+			Extra: map[string]json.RawMessage{
+				"vendor":         json.RawMessage(`"OpenAI"`),
+				"purpose":        json.RawMessage(`"旧桌面用途"`),
+				"purpose_source": json.RawMessage(`"user"`),
+			},
+		}},
+	}
+	if _, ok := desktopBase.Items[0].Extra["purpose_short"]; ok {
+		t.Fatal("test setup must start from a desktop copy without purpose_short")
+	}
+	androidCopy := ClonePlaintext(desktopBase)
+	androidCopy.Items[0].UpdatedAt = 150
+	androidCopy.Items[0].Extra["purpose"] = json.RawMessage(`"安卓新用途。第二句"`)
+	androidCopy.Items[0].Extra["purpose_short"] = json.RawMessage(`"安卓新用途"`)
+
+	cleared := ClonePlaintext(desktopBase)
+	if _, err := UpdateItem(&cleared, "OPENAI_API_KEY", ItemInput{Purpose: strPtr("")}, 200); err != nil {
+		t.Fatalf("UpdateItem clear purpose: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		local, remote Plaintext
+	}{
+		{name: "clear-local-stale-remote", local: cleared, remote: androidCopy},
+		{name: "stale-local-clear-remote", local: androidCopy, remote: cleared},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := Merge(tc.local, tc.remote).Plaintext
+			if len(merged.Items) != 1 {
+				t.Fatalf("merged items = %+v", merged.Items)
+			}
+			extra := merged.Items[0].Extra
+			for _, key := range []string{"purpose", "purpose_short", "purpose_source"} {
+				if string(extra[key]) != `""` {
+					t.Fatalf("merged %s = %s, want empty-string sentinel; all extra=%v", key, extra[key], extra)
+				}
+			}
+			if string(extra["vendor"]) != `"OpenAI"` {
+				t.Fatalf("unrelated loser/winner metadata must survive: %v", extra)
+			}
+		})
 	}
 }
 
