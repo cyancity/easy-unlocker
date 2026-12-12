@@ -2,6 +2,26 @@
   "max_ttl": 3600,
   "cases": [
     {
+      "name": "valid_command_display",
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "command_display": "\"node\" \"job.js\"" },
+      "expect_ok": true
+    },
+    {
+      "name": "command_display_bidi_override_rejected",
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "command_display": "\"node\" \u202e\"sj.boj\"" },
+      "expect_ok": false
+    },
+    {
+      "name": "command_display_zero_width_rejected",
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "command_display": "\"node\"\u200b \"job.js\"" },
+      "expect_ok": false
+    },
+    {
+      "name": "command_display_c1_control_rejected",
+      "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60, "command_display": "\"node\" \u0085\"job.js\"" },
+      "expect_ok": false
+    },
+    {
       "name": "valid_single_write",
       "body": { "item": "OPENAI_API_KEY", "mode": "write", "purpose": "run test", "ttl": 60 },
       "expect_ok": true
