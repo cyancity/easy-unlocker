@@ -52,7 +52,7 @@ func TestFillBridgePostCommitTimeoutDoesNotCloseActiveResponse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("large loopback response regression test")
 	}
-	secret := strings.Repeat("a7", 4<<20) // 8 MiB: large enough that the write is still active before the client reads.
+	secret := strings.Repeat("a7", 512<<10) // 1 MiB: with the tiny client read buffer below, the write is still in flight when the trigger fires, without depending on multi-MiB zeroization beating a shutdown deadline.
 	bridge, err := NewFillBridge("https://example.com", []byte(secret), 30*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +64,9 @@ func TestFillBridgePostCommitTimeoutDoesNotCloseActiveResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.SetReadBuffer(64 << 10)
+	}
 	body := `{"observed_origin":"https://example.com","element_type":"password","match_count":1}`
 	req, err := http.NewRequest(http.MethodPost, bridge.URL(), strings.NewReader(body))
 	if err != nil {
@@ -116,7 +119,7 @@ func TestFillBridgePostCommitCloseDoesNotCloseActiveResponse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("large loopback response regression test")
 	}
-	secret := strings.Repeat("b8", 4<<20)
+	secret := strings.Repeat("b8", 512<<10) // 1 MiB, same sizing rationale as the post-commit timeout test.
 	bridge, err := NewFillBridge("https://example.com", []byte(secret), 30*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -128,6 +131,9 @@ func TestFillBridgePostCommitCloseDoesNotCloseActiveResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.SetReadBuffer(64 << 10)
+	}
 	body := `{"observed_origin":"https://example.com","element_type":"password","match_count":1}`
 	req, err := http.NewRequest(http.MethodPost, bridge.URL(), strings.NewReader(body))
 	if err != nil {
@@ -194,6 +200,9 @@ func TestBrowserBridgeTransportRejectAfterConsumeDoesNotShutdown(t *testing.T) {
 	}
 	if rec.Code != http.StatusGone {
 		t.Fatalf("status=%d, want 410", rec.Code)
+	}
+	if got := rec.Body.String(); got != `{"error_code":"ERR_BRIDGE_REJECTED"}` {
+		t.Fatalf("410 body=%s, want ERR_BRIDGE_REJECTED (a committed consume is not a timeout)", got)
 	}
 	conn, err := net.DialTimeout("tcp4", core.addr, time.Second)
 	if err != nil {
@@ -288,6 +297,9 @@ func TestPostCommitTimeoutListenerProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	tracked := &trackingListener{Listener: bridge.core.listener}
+	// Consumed bridges skip shutdown in Close (writeAndShutdown owns it in
+	// production); this probe never writes, so clean up explicitly.
+	defer bridge.core.shutdownListener()
 	bridge.core.mu.Lock()
 	bridge.core.listener = tracked
 	bridge.core.consumed = true
