@@ -536,7 +536,7 @@ class PutApprovalProcessor(
     private fun deny(req: PendingRequest, reason: String): PutOutcome {
         return try {
             broker.denyRequest(req.request_id)
-<            completions.consumeKey(scopedKeyKey(req.request_key), nowMs() / 1000)
+            completions.consumeKey(scopedKeyKey(req.request_key), nowMs() / 1000)
             PutOutcome.Denied(reason)
         } catch (e: BrokerHttpException) {
             if (e.unauthorized) PutOutcome.Unauthorized else PutOutcome.Transient("拒绝结果上报失败，稍后会重试")
