@@ -134,7 +134,7 @@ class PutApprovalProcessorTest {
     private fun fixture(preloadRemote: Boolean = true): PutFixture {
         val repo = phone()
         val broker = FakePutBroker(if (preloadRemote) blobOf(repo) else null)
-        val completions = PutCompletionStore()
+        val completions = PutCompletionStore(nowMs = { clock })
         val syncer = VaultSyncer(repo)
         return PutFixture(repo, broker, PutApprovalProcessor(repo, syncer, "gw", broker, completions, nowMs = { clock }), completions)
     }
@@ -442,8 +442,8 @@ class PutApprovalProcessorTest {
             item = "ITEM_A",
             field = VaultField.PASSWORD,
         )
-        PutCompletionStore(file).put("gw|vault-1|req-1", completion)
-        val restored = PutCompletionStore(file).get("gw|vault-1|req-1")
+        PutCompletionStore(file, nowMs = { clock }).put("gw|vault-1|req-1", completion)
+        val restored = PutCompletionStore(file, nowMs = { clock }).get("gw|vault-1|req-1")
         assertEquals(completion, restored)
     }
 }
