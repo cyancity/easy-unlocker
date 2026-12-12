@@ -173,15 +173,50 @@ data class ItemMeta(
             }
         }
 
+        /** 和桌面版 ExtractRecoveryCodes 一致：先 recovery_codes，空或格式不对再回退 recovery；支持对象数组、字符串数组和换行文本。 */
         private fun recoveryCodes(extra: Map<String, String>): List<RecoveryCode> {
-            val raw = extra["recovery_codes"] ?: extra["recovery"] ?: return emptyList()
-            val arr = value(raw) as? JSONArray ?: return emptyList()
-            return (0 until arr.length()).mapNotNull { i ->
-                when (val v = arr.opt(i)) {
-                    is JSONObject -> v.optString("code").trim().takeIf { it.isNotEmpty() }?.let { RecoveryCode(it, v.optBoolean("used")) }
-                    is String -> v.trim().takeIf { it.isNotEmpty() }?.let { RecoveryCode(it, false) }
-                    else -> null
+            for (key in listOf("recovery_codes", "recovery")) {
+                val raw = extra[key] ?: continue
+                val parsed = value(raw)
+                when (parsed) {
+                    is JSONArray -> {
+                        val out = (0 until parsed.length()).mapNotNull { i ->
+                            when (val v = parsed.opt(i)) {
+                                is JSONObject -> v.optString("code").trim().takeIf { it.isNotEmpty() }?.let { RecoveryCode(it, v.optBoolean("used")) }
+                                is String -> v.trim().takeIf { it.isNotEmpty() }?.let { RecoveryCode(it, false) }
+                                else -> null
+                            }
+                        }
+                        if (out.isNotEmpty()) return out
+                    }
+                    is String -> {
+                        // 只认 JSON 字符串（带引号）；裸文本可能是坏数据，别把一个单词当恢复码。
+                        if (raw.trim().startsWith("\"")) {
+                            val out = parseRecoveryLines(parsed)
+                            if (out.isNotEmpty()) return out
+                        }
+                    }
+                    else -> {}
                 }
+            }
+            return emptyList()
+        }
+
+        /** 一行一个，空的跳过；行尾的（已用）/(used)/[used] 去掉并划成已用（同桌面 ParseRecoveryLines）。 */
+        private fun parseRecoveryLines(text: String): List<RecoveryCode> {
+            val suffixes = listOf("（已用）", "(used)", "[used]")
+            return text.lines().mapNotNull { line ->
+                var code = line.trim()
+                if (code.isEmpty()) return@mapNotNull null
+                var used = false
+                for (suffix in suffixes) {
+                    if (code.endsWith(suffix, ignoreCase = true)) {
+                        code = code.dropLast(suffix.length).trim()
+                        used = true
+                        break
+                    }
+                }
+                code.takeIf { it.isNotEmpty() }?.let { RecoveryCode(it, used) }
             }
         }
 

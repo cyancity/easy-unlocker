@@ -4,38 +4,82 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * 两步验证的当前验证码（RFC 6238，SHA1 / 6 位 / 30 秒）。
- * 只在内存里算，不把种子写到任何地方；种子不是标准 Base32 时返回 null，界面就只出说明。
+ * 两步验证（RFC 6238）。只认标准 Base32 种子和 otpauth URI；算法只支持 SHA1/SHA256/SHA512。
+ * 只在内存里算，种子不写到任何地方；解不出来就返回 null，界面退回普通遮罩行。
  */
 object Totp {
     const val PERIOD_SECONDS = 30
     const val DIGITS = 6
 
-    /** 当前的 6 位验证码；种子解不开返回 null。 */
-    fun code(secret: String, atMillis: Long = System.currentTimeMillis()): String? {
-        val key = decodeSeed(secret) ?: return null
-        if (key.isEmpty()) return null
-        return runCatching { hotp(key, atMillis / 1000 / PERIOD_SECONDS, DIGITS) }.getOrNull()
+    private val ALGORITHMS = setOf("SHA1", "SHA256", "SHA512")
+
+    /** 解好的种子和参数；[secret] 不是合法种子时返回 null。 */
+    data class Config(
+        val key: ByteArray,
+        val algorithm: String = "SHA1",
+        val digits: Int = DIGITS,
+        val period: Int = PERIOD_SECONDS,
+    )
+
+    /** 当前验证码；解不出种子返回 null。 */
+    fun code(secret: String, atMillis: Long = System.currentTimeMillis()): String? =
+        parse(secret)?.let { code(it, atMillis) }
+
+    fun code(config: Config, atMillis: Long = System.currentTimeMillis()): String? {
+        val counter = atMillis / 1000 / config.period
+        return runCatching { hotp(config.key, counter, config.digits, config.algorithm) }.getOrNull()
     }
 
-    /** 这个验证码还剩几秒（1 到 30），不显示 0。 */
-    fun secondsLeft(atMillis: Long = System.currentTimeMillis()): Int {
-        val elapsed = (atMillis / 1000) % PERIOD_SECONDS
-        return (PERIOD_SECONDS - elapsed).toInt().coerceIn(1, PERIOD_SECONDS)
+    /** 这个验证码还剩几秒（1 到周期），不显示 0；解不出种子返回 0。 */
+    fun secondsLeft(secret: String, atMillis: Long = System.currentTimeMillis()): Int =
+        parse(secret)?.let { secondsLeft(it, atMillis) } ?: 0
+
+    fun secondsLeft(config: Config, atMillis: Long = System.currentTimeMillis()): Int {
+        val elapsed = (atMillis / 1000) % config.period
+        return (config.period - elapsed).toInt().coerceIn(1, config.period)
     }
 
-    /** 看起来像 Base32 种子（允许空格、短横线、小写、末尾 =）。 */
-    fun looksLikeSeed(secret: String): Boolean = decodeSeed(secret)?.isNotEmpty() == true
+    fun looksLikeSeed(secret: String): Boolean = parse(secret) != null
 
-    internal fun hotp(key: ByteArray, counter: Long, digits: Int): String {
+    /**
+     * 解析种子：
+     * - `otpauth://totp/...?secret=...&algorithm=SHA256&digits=8&period=60`，参数名大小写不敏感；
+     *   算法不支持（比如 MD5）返回 null，不猜一个码出来。
+     * - 裸 Base32：至少 16 位、至少含一个 Base32 数字（2–7），挡掉纯字母密码被当成种子的情况。
+     */
+    fun parse(secret: String): Config? {
+        val text = secret.trim()
+        if (text.isEmpty()) return null
+        if (text.startsWith("otpauth://", ignoreCase = true)) {
+            val query = text.substringAfter('?', "")
+            if (query.isEmpty()) return null
+            val params = query.split('&').mapNotNull { part ->
+                val i = part.indexOf('=')
+                if (i <= 0) null else part.substring(0, i).lowercase() to decodeComponent(part.substring(i + 1))
+            }.toMap()
+            val raw = params["secret"] ?: return null
+            val algorithm = (params["algorithm"] ?: "SHA1").uppercase()
+            if (algorithm !in ALGORITHMS) return null
+            val digits = params["digits"]?.toIntOrNull() ?: DIGITS
+            if (digits !in 6..8) return null
+            val period = params["period"]?.toIntOrNull() ?: PERIOD_SECONDS
+            if (period !in 1..3600) return null
+            val key = decodeSeed(raw, strong = false) ?: return null
+            return Config(key, algorithm, digits, period)
+        }
+        val key = decodeSeed(text, strong = true) ?: return null
+        return Config(key)
+    }
+
+    internal fun hotp(key: ByteArray, counter: Long, digits: Int, algorithm: String = "SHA1"): String {
         val data = ByteArray(8)
         var c = counter
         for (i in 7 downTo 0) {
             data[i] = (c and 0xff).toByte()
             c = c ushr 8
         }
-        val mac = Mac.getInstance("HmacSHA1")
-        mac.init(SecretKeySpec(key, "HmacSHA1"))
+        val mac = Mac.getInstance("Hmac$algorithm")
+        mac.init(SecretKeySpec(key, "Hmac$algorithm"))
         val hash = mac.doFinal(data)
         val off = hash[hash.size - 1].toInt() and 0x0f
         val bin = ((hash[off].toInt() and 0x7f) shl 24) or
@@ -46,20 +90,20 @@ object Totp {
         return (bin % divisor).toString().padStart(digits, '0')
     }
 
-    /** Base32 解码（RFC 4648，无填充也行）；非法字符返回 null。 */
-    internal fun decodeSeed(secret: String): ByteArray? {
+    /**
+     * Base32 解码（RFC 4648，无填充也行）；非法字符返回 null。
+     * [strong] 时还要求至少 16 位、至少一个 2–7 数字，避免把普通字母密码当种子。
+     */
+    internal fun decodeSeed(secret: String, strong: Boolean = false): ByteArray? {
         val clean = secret
-            .trim()
-            .removePrefix("otpauth://totp/")
-            .substringAfter("secret=", secret)
-            .substringBefore('&')
             .filterNot { it.isWhitespace() || it == '-' }
             .trimEnd('=')
             .uppercase()
         if (clean.isEmpty()) return null
-        val out = ArrayList<Byte>(clean.length * 5 / 8 + 1)
+        if (strong && (clean.length < 16 || clean.none { it in '2'..'7' })) return null
         var buffer = 0
         var bits = 0
+        val out = ArrayList<Byte>(clean.length * 5 / 8 + 1)
         for (ch in clean) {
             val v = when (ch) {
                 in 'A'..'Z' -> ch - 'A'
@@ -75,4 +119,7 @@ object Totp {
         }
         return out.toByteArray()
     }
+
+    private fun decodeComponent(value: String): String =
+        runCatching { java.net.URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
 }

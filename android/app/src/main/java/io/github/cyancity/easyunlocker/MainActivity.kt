@@ -49,6 +49,7 @@ import io.github.cyancity.easyunlocker.data.BundleWire
 import io.github.cyancity.easyunlocker.data.IcuRomanizer
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
+import io.github.cyancity.easyunlocker.data.Totp
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.ui.AppScreen
 import io.github.cyancity.easyunlocker.ui.UnlockerTheme
@@ -477,15 +478,31 @@ class MainActivity : FragmentActivity() {
 
     private fun copySecret(state: io.github.cyancity.easyunlocker.UiState, field: String) {
         val item = state.items.firstOrNull { it.id == state.openItemId } ?: return
-        // CA 条目的私钥存在备注里：详情页的「复制私钥」走这里，和密码同一条 30 秒清空的敏感剪贴板（M01）。
-        val keyInNote = field != VaultField.NOTE && item.secret.isEmpty() && OpenSshKey.looksLikePrivateKey(item.note)
+        // 验证码按点下的那一刻现算，走同一条 30 秒清空的敏感剪贴板。
+        if (field == VaultField.CODE) {
+            val code = Totp.code(item.secret)
+            if (code == null) {
+                vm.toast("这条算不出验证码")
+                return
+            }
+            copySensitiveText("easy-unlocker-totp", code, "已复制验证码，30 秒后清空剪贴板")
+            return
+        }
+        // 备注里的私钥走单独的本机字段，不和密码混；旧路径（按密码复制 CA）保留兜底。
         val value = when {
-            keyInNote -> item.note
+            field == VaultField.KEY -> item.note
             field == VaultField.NOTE -> item.note
+            item.secret.isEmpty() && OpenSshKey.looksLikePrivateKey(item.note) -> item.note
             else -> item.secret
         }
         if (value.isEmpty()) {
-            vm.toast(if (field == VaultField.NOTE) "这条没有备注" else "这条没有密码")
+            vm.toast(
+                when (field) {
+                    VaultField.NOTE -> "这条没有备注"
+                    VaultField.KEY -> "这条没有私钥"
+                    else -> "这条没有密码"
+                },
+            )
             return
         }
         copySensitiveText("easy-unlocker", value, "已复制，30 秒后清空剪贴板")

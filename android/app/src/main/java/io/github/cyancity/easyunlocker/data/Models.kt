@@ -5,6 +5,10 @@ object VaultField {
     const val PASSWORD = "password"
     const val NOTE = "note"
 
+    /** 只在本机复制时用，不是交付协议里的栏位：备注里那把私钥、当前两步验证码。 */
+    const val KEY = "key"
+    const val CODE = "totp_code"
+
     /** 默认放出非空的那一栏（密码优先）。两栏都空时也返回密码，调用方会拦下并提示。 */
     fun defaultFor(secret: String, note: String): String = when {
         secret.isNotBlank() -> PASSWORD

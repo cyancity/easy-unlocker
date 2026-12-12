@@ -65,6 +65,7 @@ import io.github.cyancity.easyunlocker.crypto.OpenSshKey
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.CredCategory
 import io.github.cyancity.easyunlocker.data.ItemMeta
+import io.github.cyancity.easyunlocker.data.Totp
 import io.github.cyancity.easyunlocker.data.SortLetters
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
@@ -224,20 +225,25 @@ private fun FieldsCard(item: VaultItem, meta: ItemMeta, ca: OpenSshKey.Private?,
     val plainCopy: (String) -> Unit = { clipboard.setText(AnnotatedString(it)) }
     val rows = mutableListOf<@Composable () -> Unit>()
     val cat = meta.category
-    // 私钥被写进了备注：私钥不出现在屏幕上，也不出「备注」行；复制走和密码同一条敏感剪贴板。
-    val privateKeyInNote = cat == CredCategory.KEY && item.secret.isEmpty() && OpenSshKey.looksLikePrivateKey(item.note)
-    // 两步验证的 secret 是种子，不是验证码：不给通用遮罩行，上面出当前验证码和剩余秒数（M17/TOTP）。
-    if (item.secret.isNotEmpty() && cat != CredCategory.TOTP) {
+    // 私钥被写进了备注：不管类别是什么，私钥都不当备注露出；复制走专门的本机字段。
+    val keyInNote = OpenSshKey.looksLikePrivateKey(item.note)
+    // 两步验证的 secret 只有能解成合法种子才特别显示；否则退回普通遮罩行，绝不算一个假码。
+    val totpSeed = if (cat == CredCategory.TOTP) Totp.parse(item.secret) else null
+    if (item.secret.isNotEmpty()) {
         rows += {
-            if (cat == CredCategory.KEY) {
-                SecretRow(cat.secretLabel, "私钥不在屏幕上显示", item.secret, reveal = false, hint = "复制后 30 秒自动清空剪贴板") { onCopy(VaultField.PASSWORD) }
-            } else {
-                SecretRow(cat.secretLabel, maskedSecret(item.secret, cat), item.secret, reveal = true) { onCopy(VaultField.PASSWORD) }
+            when {
+                cat == CredCategory.KEY ->
+                    SecretRow(cat.secretLabel, "私钥不在屏幕上显示", item.secret, reveal = false, hint = "复制后 30 秒自动清空剪贴板") { onCopy(VaultField.PASSWORD) }
+                totpSeed != null ->
+                    SecretRow("种子", "••••••••", item.secret, reveal = true, hint = "复制后 30 秒自动清空剪贴板") { onCopy(VaultField.PASSWORD) }
+                else ->
+                    SecretRow(cat.secretLabel, maskedSecret(item.secret, cat), item.secret, reveal = true) { onCopy(VaultField.PASSWORD) }
             }
         }
-    } else if (privateKeyInNote) {
+    }
+    if (keyInNote) {
         rows += {
-            SecretRow("私钥", "私钥不在屏幕上显示", item.note, reveal = false, hint = "复制后 30 秒自动清空剪贴板") { onCopy(VaultField.PASSWORD) }
+            SecretRow("私钥", "私钥不在屏幕上显示", item.note, reveal = false, hint = "复制后 30 秒自动清空剪贴板") { onCopy(VaultField.KEY) }
         }
     }
     fun text(label: String, value: String, mono: Boolean = false, copy: Boolean = false) {
@@ -250,7 +256,7 @@ private fun FieldsCard(item: VaultItem, meta: ItemMeta, ca: OpenSshKey.Private?,
             rows += { TextRow("两步验证", linkedTotp?.let { "已关联“$it”" } ?: "没开，建议在网站上打开", mono = false, onCopy = null) }
         }
         CredCategory.TOTP -> {
-            if (item.secret.isNotBlank()) rows += { TotpCodeRow(item.secret) }
+            if (totpSeed != null) rows += { TotpCodeRow(totpSeed) { onCopy(VaultField.CODE) } }
             text("账号", meta.username, copy = true)
             text("网站", meta.site)
             if (meta.recoveryCodes.isNotEmpty()) rows += { RecoveryCodesRow(meta.recoveryCodes) }
@@ -275,7 +281,7 @@ private fun FieldsCard(item: VaultItem, meta: ItemMeta, ca: OpenSshKey.Private?,
         }
     }
     if (item.aliases.isNotEmpty()) rows += { AliasRow(item.aliases) }
-    if (item.note.isNotEmpty() && !privateKeyInNote) rows += { NoteRow(item.note) { onCopy(VaultField.NOTE) } }
+    if (item.note.isNotEmpty() && !keyInNote) rows += { NoteRow(item.note) { onCopy(VaultField.NOTE) } }
     if (rows.isEmpty()) return
     Column(Modifier.fillMaxWidth().euCard(RoundedCornerShape(EuDimens.rCard), c)) {
         rows.forEachIndexed { i, row ->
@@ -398,11 +404,13 @@ private fun CopyIcon(label: String, onCopy: () -> Unit) {
     EuIconButton(if (copied) EuIcons.Check else EuIcons.Copy, if (copied) "已复制" else label, { onCopy(); mark() }, tint = if (copied) Eu.c.okText else Eu.c.muted)
 }
 
-/** 两步验证：当前 6 位码 + 还剩几秒（每秒重算）。种子本身不上屏。 */
+/** 恢复码用过的划线，没用过的正常字；抽出来让单测能盯住。 */
+internal fun recoveryCodeDecoration(used: Boolean): TextDecoration? = if (used) TextDecoration.LineThrough else null
+
+/** 两步验证：当前验证码 + 还剩几秒（每秒重算）。种子在单独的「种子」行，按住显示、可复制。 */
 @Composable
-private fun TotpCodeRow(secret: String) {
+private fun TotpCodeRow(config: Totp.Config, onCopyCode: () -> Unit) {
     val c = Eu.c
-    val clipboard = LocalClipboardManager.current
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -410,26 +418,24 @@ private fun TotpCodeRow(secret: String) {
             now = System.currentTimeMillis()
         }
     }
-    val code = remember(now, secret) { io.github.cyancity.easyunlocker.data.Totp.code(secret, now) }
-    val left = io.github.cyancity.easyunlocker.data.Totp.secondsLeft(now)
+    val code = remember(now, config) { Totp.code(config, now) }
+    val left = Totp.secondsLeft(config, now)
     Column(rowPad) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("验证码", style = Eu.t.small.copy(fontWeight = FontWeight.SemiBold), color = c.fg, modifier = Modifier.weight(1f))
-            if (code != null) Text("还剩 $left 秒", style = Eu.t.small, color = c.muted)
+            Text("还剩 $left 秒", style = Eu.t.small, color = c.muted)
         }
-        if (code == null) {
-            Text("种子不是标准的 Base32，算不出验证码。", style = Eu.t.body, color = c.muted, modifier = Modifier.padding(top = 6.dp))
-        } else {
-            Text(
-                code.chunked(3).joinToString(" "),
-                style = Eu.t.title.copy(fontFamily = FontFamily.Monospace, letterSpacing = 3.sp),
-                color = c.fg,
-                modifier = Modifier.padding(top = 6.dp).semantics { contentDescription = "验证码 ${code.toList().joinToString(" ")}" },
-            )
-            Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("每 30 秒换一次，只在屏幕上短暂显示", style = Eu.t.small, color = c.muted, modifier = Modifier.weight(1f))
-                CopyIcon("复制验证码") { clipboard.setText(AnnotatedString(code)) }
-            }
+        Text(
+            code.orEmpty().chunked(3).joinToString(" "),
+            style = Eu.t.title.copy(fontFamily = FontFamily.Monospace, letterSpacing = 3.sp),
+            color = c.fg,
+            modifier = Modifier.padding(top = 6.dp).semantics {
+                contentDescription = "验证码 " + code.orEmpty().toList().joinToString(" ")
+            },
+        )
+        Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("每 ${config.period} 秒换一次，只在屏幕上短暂显示", style = Eu.t.small, color = c.muted, modifier = Modifier.weight(1f))
+            CopyIcon("复制验证码", onCopyCode)
         }
     }
 }
@@ -457,8 +463,10 @@ private fun RecoveryCodesRow(codes: List<io.github.cyancity.easyunlocker.data.Re
                                         rc.code,
                                         style = Eu.t.mono,
                                         color = if (rc.used) c.muted else c.fg,
-                                        textDecoration = if (rc.used) TextDecoration.LineThrough else null,
-                                        modifier = Modifier.weight(1f),
+                                        textDecoration = recoveryCodeDecoration(rc.used),
+                                        modifier = Modifier.weight(1f).semantics {
+                                            if (rc.used) contentDescription = "已用 ${rc.code}"
+                                        },
                                     )
                                 }
                                 if (line.size == 1) Box(Modifier.weight(1f))

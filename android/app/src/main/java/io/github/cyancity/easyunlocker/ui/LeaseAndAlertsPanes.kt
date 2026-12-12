@@ -199,7 +199,7 @@ internal fun InlineConfirm(
     }
     if (!armed) {
         if (wide) {
-            EuButton(label, { setArmed(true) }, modifier, style = BtnStyle.GhostDanger, wide = true)
+            EuButton(label, { setArmed(true) }, modifier, style = BtnStyle.GhostDanger, wide = true, maxLines = 2)
         } else {
             EuButton(label, { setArmed(true) }, modifier, style = BtnStyle.TextDanger)
         }
@@ -447,8 +447,8 @@ fun DiskWriteDetailPane(
                     // 不知道是哪台机器时不给吊销整机。
                     if (event.deviceId.isNotBlank()) {
                         InlineConfirm(
-                            "吊销这台机器的全部租约",
-                            "确认吊销这台机器的全部租约",
+                            cjkJoin("吊销", deviceOf(event), "的全部租约"),
+                            cjkJoin("确认吊销", deviceOf(event), "的全部租约"),
                             { onRevokeDeviceLeases(event.deviceId) },
                             wide = true,
                             resetKey = event.id to event.deviceId,
