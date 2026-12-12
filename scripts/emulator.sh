@@ -22,6 +22,20 @@
 
 set -u
 
+# 主机 YOLO 上一律不许起模拟器（负责人 2026-12-13 定：模拟器和 UI 验收只在测试虚拟机
+# testvm-win11 或 omini 上跑）。机器级禁令，没有绕过开关；stop / status / shell 不受影响。
+EU_HOST="${COMPUTERNAME:-$(hostname 2>/dev/null || true)}"
+case "${1:-start}" in
+start)
+	case "$EU_HOST" in
+	[Yy][Oo][Ll][Oo])
+		echo "主机 $EU_HOST 不许起安卓模拟器：负责人 2026-12-13 定，模拟器和 UI 验收只在测试虚拟机 testvm-win11 或 omini 上跑。" >&2
+		return 1 2>/dev/null || exit 1
+		;;
+	esac
+	;;
+esac
+
 : "${EU_AVD:=eu_test}"
 : "${EU_PORT:=5554}"
 : "${EU_SDK:=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}}"
@@ -80,6 +94,25 @@ emulator_status() {
 	"$ADB" devices 2>/dev/null | grep -E "emulator-$EU_PORT" || echo "没在跑"
 	"$ADB" shell dumpsys SurfaceFlinger 2>/dev/null | grep -m1 '^GLES:' || true
 }
+
+# Windows 上起 / 停转交 PowerShell 脚本（android/scripts/emu-start.ps1 / emu-stop.ps1）。
+# 原因：emulator.exe 是控制台程序，这里 nohup 从没有控制台的上下文（agent 工具）拉起时
+# Windows 会给它新建一个控制台窗口，默认终端是 Windows Terminal 就把终端拽到前台——
+# -no-window 只管模拟器画面，管不了控制台。PS 脚本用 CREATE_NO_WINDOW 起，连控制台都不分配。
+case "$(uname -s 2>/dev/null)" in
+	MSYS*|MINGW*|CYGWIN*)
+		EU_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+		EU_PS_DIR="$(cd "$EU_SCRIPT_DIR/../android/scripts" && { pwd -W 2>/dev/null || pwd; })"
+		if command -v powershell >/dev/null 2>&1; then
+			emulator_start() {
+				powershell -NoProfile -ExecutionPolicy Bypass -File "$EU_PS_DIR/emu-start.ps1" -Avd "$EU_AVD" -Port "$EU_PORT"
+			}
+			emulator_stop() {
+				powershell -NoProfile -ExecutionPolicy Bypass -File "$EU_PS_DIR/emu-stop.ps1" -Port "$EU_PORT"
+			}
+		fi
+		;;
+esac
 
 case "${1:-start}" in
 	start) emulator_start ;;
