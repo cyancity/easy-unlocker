@@ -109,6 +109,99 @@ func TestFillBridgePostCommitTimeoutDoesNotCloseActiveResponse(t *testing.T) {
 	}
 }
 
+// TestFillBridgePostCommitCloseDoesNotCloseActiveResponse mirrors the
+// timeout regression test for the other post-commit shutdown path: a Close
+// racing the committed success write must not cut the response.
+func TestFillBridgePostCommitCloseDoesNotCloseActiveResponse(t *testing.T) {
+	if testing.Short() {
+		t.Skip("large loopback response regression test")
+	}
+	secret := strings.Repeat("b8", 4<<20)
+	bridge, err := NewFillBridge("https://example.com", []byte(secret), 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+
+	conn, err := net.DialTimeout("tcp4", bridge.Addr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	body := `{"observed_origin":"https://example.com","element_type":"password","match_count":1}`
+	req, err := http.NewRequest(http.MethodPost, bridge.URL(), strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-EasyGet-Nonce", bridge.Nonce())
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := req.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !bridge.core.Consumed() {
+		if time.Now().After(deadline) {
+			t.Fatal("consume did not commit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	bridge.Close()
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatalf("post-commit Close cut the response: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d, want 200", resp.StatusCode)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, resp.Body); err != nil {
+		t.Fatalf("response body truncated: %v", err)
+	}
+	wantPayload := marshalSecretJSONBytes([]byte(secret))
+	wantSum := sha256.Sum256(wantPayload)
+	ClearBytes(wantPayload)
+	if got := h.Sum(nil); !strings.EqualFold(fmt.Sprintf("%x", got), fmt.Sprintf("%x", wantSum)) {
+		t.Fatal("response body hash mismatch")
+	}
+}
+
+// TestBrowserBridgeTransportRejectAfterConsumeDoesNotShutdown checks that a
+// late bad-Host request arriving after a commit gets 410 without shutting
+// down the listener/server that the committed response still owns.
+func TestBrowserBridgeTransportRejectAfterConsumeDoesNotShutdown(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	core, err := newBrowserBridgeCore("/probe", handler, time.Second, time.Second, ErrCodeBridgeTimeout, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.shutdownListener()
+	core.start()
+	core.mu.Lock()
+	core.consumed = true
+	core.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodPost, "http://"+core.addr+"/probe", strings.NewReader("{}"))
+	req.Host = "evil.example"
+	rec := httptest.NewRecorder()
+	if core.validateTransport(rec, req) {
+		t.Fatal("bad-Host request passed transport validation after consume")
+	}
+	if rec.Code != http.StatusGone {
+		t.Fatalf("status=%d, want 410", rec.Code)
+	}
+	conn, err := net.DialTimeout("tcp4", core.addr, time.Second)
+	if err != nil {
+		t.Fatalf("listener shut down by post-commit transport rejection: %v", err)
+	}
+	_ = conn.Close()
+}
+
 func TestBrowserBridgeValidationAndConsumeAreSerialized(t *testing.T) {
 	firstStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
