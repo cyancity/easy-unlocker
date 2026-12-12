@@ -52,6 +52,7 @@ func TestFillBridgeOneShotAndZeroize(t *testing.T) {
 		t.Fatalf("NewFillBridge: %v", err)
 	}
 	defer bridge.Close()
+	secretBacking := bridge.secret
 
 	body := `{"observed_origin":"https://example.com","element_type":"password","match_count":1}`
 	resp, err := postConsume(t, bridge, "", "", bridge.Nonce(), body)
@@ -75,11 +76,8 @@ func TestFillBridgeOneShotAndZeroize(t *testing.T) {
 		t.Fatalf("consumed count = %d, want 1", bridge.ConsumedCount())
 	}
 
-	// Verify in-memory secret buffer has been zeroized immediately after consumption.
-	bridge.mu.Lock()
-	secretBuf := append([]byte(nil), bridge.secret...)
-	bridge.mu.Unlock()
-	assertAllZero(t, secretBuf)
+	// Verify the original backing array was zeroized immediately after consumption.
+	assertAllZero(t, secretBacking)
 
 	// Direct replay against handler must return 410 Gone.
 	rec := httptest.NewRecorder()
@@ -233,6 +231,7 @@ func TestFillBridgeNonceBruteForceCircuitBreak(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer bridge.Close()
+		secretBacking := bridge.secret
 
 		for i := range maxFillBridgeFailures {
 			resp, err := postConsume(t, bridge, "", "", strings.Repeat("0", 64), validBody)
@@ -246,10 +245,7 @@ func TestFillBridgeNonceBruteForceCircuitBreak(t *testing.T) {
 			}
 		}
 
-		bridge.mu.Lock()
-		secretBuf := append([]byte(nil), bridge.secret...)
-		bridge.mu.Unlock()
-		assertAllZero(t, secretBuf)
+		assertAllZero(t, secretBacking)
 
 		// Even with the real nonce, the bridge must be closed.
 		if resp, err := postConsume(t, bridge, "", "", bridge.Nonce(), validBody); err == nil {
@@ -269,6 +265,7 @@ func TestFillBridgeTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bridge.Close()
+	secretBacking := bridge.secret
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -281,10 +278,7 @@ func TestFillBridgeTimeout(t *testing.T) {
 		t.Fatalf("error code = %q, want %q", bridge.ErrorCode(), ErrCodeBridgeTimeout)
 	}
 
-	bridge.mu.Lock()
-	secretBuf := append([]byte(nil), bridge.secret...)
-	bridge.mu.Unlock()
-	assertAllZero(t, secretBuf)
+	assertAllZero(t, secretBacking)
 
 	validBody := `{"observed_origin":"https://example.com","element_type":"password","match_count":1}`
 	if resp, err := postConsume(t, bridge, "", "", bridge.Nonce(), validBody); err == nil {

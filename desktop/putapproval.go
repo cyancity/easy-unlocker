@@ -179,9 +179,24 @@ func (a *App) ensurePutJournalLoadedLocked() {
 		return
 	}
 	defer cli.ClearBytes(raw)
-	var stored map[string]putCompletion
-	if err := json.Unmarshal(raw, &stored); err != nil {
-		log.Println("put completion journal unreadable; starting empty")
+	// Current format wraps completions + consumed keys; a bare completions
+	// map is the legacy format and is still readable.
+	var wrapped struct {
+		Completions   map[string]putCompletion `json:"completions"`
+		ConsumedKeys  map[string]int64         `json:"consumed_keys"`
+	}
+	stored := map[string]putCompletion{}
+	var consumedStored map[string]int64
+	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Completions != nil {
+		stored = wrapped.Completions
+		consumedStored = wrapped.ConsumedKeys
+	} else if err := json.Unmarshal(raw, &stored); err != nil {
+		// Fail closed: a journal we cannot read may hide committed writes.
+		// Preserve the bad file for diagnosis and refuse automatic put
+		// processing (requests stay for the phone) instead of starting empty.
+		a.putJournalBroken = true
+		_ = os.Rename(path, path+".corrupt")
+		log.Println("put completion journal unreadable; automatic put processing disabled until repaired")
 		return
 	}
 	if a.putCompleted == nil {
@@ -197,6 +212,25 @@ func (a *App) ensurePutJournalLoadedLocked() {
 		}
 		a.putCompleted[id] = completion
 	}
+	if len(consumedStored) > 0 {
+		if a.putConsumedKeys == nil {
+			a.putConsumedKeys = map[string]time.Time{}
+		}
+		for key, epochSec := range consumedStored {
+			seenAt := time.Unix(epochSec, 0)
+			if now.Sub(seenAt) <= putConsumedKeyRetention {
+				a.putConsumedKeys[key] = seenAt
+			}
+		}
+	}
+}
+
+// putJournalIsBroken reports whether an existing journal could not be parsed.
+func (a *App) putJournalIsBroken() bool {
+	a.putMu.Lock()
+	defer a.putMu.Unlock()
+	a.ensurePutJournalLoadedLocked()
+	return a.putJournalBroken
 }
 
 func putCompletionExpired(completion putCompletion, now time.Time) bool {
@@ -225,16 +259,28 @@ func (a *App) savePutJournalLocked() {
 			ids = ids[1:]
 		}
 	}
+	for key, seenAt := range a.putConsumedKeys {
+		if now.Sub(seenAt) > putConsumedKeyRetention {
+			delete(a.putConsumedKeys, key)
+		}
+	}
 	path, err := putJournalPath()
 	if err != nil {
 		log.Println("put completion journal path unavailable")
 		return
 	}
-	if len(a.putCompleted) == 0 {
+	if len(a.putCompleted) == 0 && len(a.putConsumedKeys) == 0 {
 		_ = os.Remove(path)
 		return
 	}
-	raw, err := json.Marshal(a.putCompleted)
+	consumed := make(map[string]int64, len(a.putConsumedKeys))
+	for key, seenAt := range a.putConsumedKeys {
+		consumed[key] = seenAt.Unix()
+	}
+	raw, err := json.Marshal(map[string]any{
+		"completions":   a.putCompleted,
+		"consumed_keys": consumed,
+	})
 	if err != nil {
 		log.Println("put completion journal encode failed")
 		return
@@ -459,6 +505,11 @@ func applyPutAddMutation(p *vaultwrite.Plaintext, payload protocol.PutPayload) (
 func (a *App) executePutRequest(client *brokerClient, view pendingView) (putExecution, error) {
 	if !isPutPendingView(view) {
 		return putExecution{}, errPutInvalid
+	}
+	if a.putJournalIsBroken() {
+		// A journal we cannot read may hide committed writes; automatic
+		// processing fails closed and the request stays for the phone.
+		return putExecution{}, errPutNeedsPhone
 	}
 	a.mu.Lock()
 	if a.vault == nil {

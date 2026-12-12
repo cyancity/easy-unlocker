@@ -355,6 +355,42 @@ func TestDesktopPutCommittedCompletionSurvivesAuditReceiptRetryBeyondFreshnessWi
 	}
 }
 
+func TestDesktopPutCorruptJournalFailsClosedToPhone(t *testing.T) {
+	fb, app, client := preparePutApp(t)
+	path, err := putJournalPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{half-written-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	view, receiptKey, _ := sealedPutView(t, "corrupt-journal-item", protocol.PutConflictFail, protocol.FieldPassword, "secret")
+	defer receiptKey.Clear()
+
+	if err := app.handlePutRequest(client, view); !errors.Is(err, errPutNeedsPhone) {
+		t.Fatalf("corrupt journal err=%v, want needs-phone (no automatic decision)", err)
+	}
+	if len(fb.putBodies()) != 0 || len(fb.decisionBodies()) != 0 {
+		t.Fatal("corrupt journal must not write the vault or decide the request")
+	}
+	if _, err := os.Stat(path + ".corrupt"); err != nil {
+		t.Fatalf("corrupt journal must be preserved aside for diagnosis: %v", err)
+	}
+}
+
+func TestDesktopPutConsumedRequestKeySurvivesRestart(t *testing.T) {
+	fb, app, client := preparePutApp(t)
+	view, receiptKey, _ := sealedPutView(t, "consumed-key-item", protocol.PutConflictFail, protocol.FieldPassword, "secret")
+	defer receiptKey.Clear()
+	if err := app.handlePutRequest(client, view); err != nil {
+		t.Fatal(err)
+	}
+	restarted := unlockedTestApp(t, fb.URL(), fb.currentVault().Blob)
+	if !restarted.putRequestKeyWasConsumed(view.RequestKey) {
+		t.Fatal("consumed request_key must survive restart via the journal")
+	}
+}
+
 func TestEnsureIntakeKeyRegistersAndRotatesDeterministicPublicKey(t *testing.T) {
 	fb, app, _ := preparePutApp(t)
 	if err := app.ensureIntakeKey(); err != nil {
