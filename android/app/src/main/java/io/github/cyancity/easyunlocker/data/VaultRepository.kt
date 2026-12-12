@@ -2,6 +2,8 @@ package io.github.cyancity.easyunlocker.data
 
 import android.content.Context
 import android.os.Environment
+import io.github.cyancity.easyunlocker.crypto.BoxPayload
+import io.github.cyancity.easyunlocker.crypto.IntakeKey
 import io.github.cyancity.easyunlocker.crypto.KeystoreWrap
 import io.github.cyancity.easyunlocker.crypto.PasswordWrap
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
@@ -209,6 +211,39 @@ class VaultRepository internal constructor(
 
     /** 租户锚点（库 UUID）；锁着时拿不到，返回空串由 Broker 归 default 租户。 */
     fun vaultId(): String = cache?.vaultId ?: ""
+
+    /** 当前租户写入入口公钥；私钥派生后只在这支调用里短暂存在。 */
+    @Synchronized
+    fun intakePublicKey(): String {
+        val k = key ?: error("locked")
+        val keyCopy = k.copyOf()
+        var pair: IntakeKey.Pair? = null
+        try {
+            pair = IntakeKey.derive(keyCopy, vaultId())
+            return pair.publicBase64()
+        } finally {
+            keyCopy.fill(0)
+            pair?.clear()
+        }
+    }
+
+    /**
+     * 解开 mode=put 密封载荷。返回的字节由调用方拥有并清零；
+     * vault key 与 intake 私钥都不离开本方法。
+     */
+    @Synchronized
+    fun openPutEnvelope(binding: String, envelope: String): ByteArray {
+        val k = key ?: error("locked")
+        val keyCopy = k.copyOf()
+        var pair: IntakeKey.Pair? = null
+        try {
+            pair = IntakeKey.derive(keyCopy, vaultId())
+            return BoxPayload.open(pair.privateKey, binding, envelope)
+        } finally {
+            keyCopy.fill(0)
+            pair?.clear()
+        }
+    }
 
     @Synchronized
     fun items(): List<VaultItem> = cache?.items ?: emptyList()

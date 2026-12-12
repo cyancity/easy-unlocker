@@ -31,7 +31,24 @@ class BrokerClient(
 
     fun decide(requestId: String, decision: String, payload: String?, leaseGrants: List<LeaseGrant> = emptyList()) {
         val body = buildDecisionBody(decision, payload, leaseGrants)
-        request("POST", "/v1/decision/$requestId", body, deviceToken)
+        request("POST", decisionPath(requestId), body, deviceToken)
+    }
+
+    /** 当前租户已登记的写入入口公钥；404 = 还没登记。 */
+    fun intakeKey(): String? {
+        val (code, text) = exchange("GET", "/v1/vault/intake-key", null, deviceToken)
+        return when (code) {
+            404 -> null
+            in 200..299 -> JSONObject(text).optString("intake_pub")
+            else -> throw BrokerHttpException(code, text)
+        }
+    }
+
+    /** 登记或显式轮换租户写入入口公钥；私钥只留在各批准端内存里。 */
+    fun putIntakeKey(intakePub: String, replace: Boolean) {
+        val body = JSONObject().put("intake_pub", intakePub)
+        if (replace) body.put("replace", true)
+        request("PUT", "/v1/vault/intake-key", body.toString(), deviceToken)
     }
 
     /** 拉取本租户活跃租约列表（可按 deviceId 过滤），响应永不含 broker_share。 */
@@ -206,6 +223,12 @@ class BrokerClient(
     companion object {
         private val EVENT_ID_RE = Regex("^[A-Za-z0-9_-]{1,128}$")
 
+        /** Broker 生成的 request_id 才允许拼进决策路径，绝不接受路径分隔符或空白。 */
+        internal fun decisionPath(requestId: String): String {
+            require(isValidEventId(requestId)) { "请求编号不合法" }
+            return "/v1/decision/$requestId"
+        }
+
         /** 严格白名单校验落盘事件 ID：仅允许 1..128 位 ASCII 字母/数字/_/-，拦截 . / .. / 斜杠 / 百分号 / 空白与控制字符。 */
         fun isValidEventId(id: String): Boolean = EVENT_ID_RE.matches(id)
 
@@ -375,6 +398,8 @@ class BrokerClient(
                             leaseMode = leaseMode,
                             deviceId = optStringStrict(o, "device_id"),
                             deviceName = optStringStrict(o, "device_name"),
+                            put_payload = optStringStrict(o, "put_payload"),
+                            request_key = optStringStrict(o, "request_key"),
                         )
                     )
                 }
