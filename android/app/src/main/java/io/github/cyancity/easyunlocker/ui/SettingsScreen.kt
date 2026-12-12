@@ -102,13 +102,11 @@ fun SettingsScreen(
             }
 
             SettingGroup("安全") {
-                val never = state.autoLock == AutoLockTimeout.NEVER
                 EuSettingRow(
                     EuIcons.Timer,
                     "自动上锁",
                     "离开 App 后多久要重新验证",
                     value = state.autoLock.label,
-                    warn = never,
                     expanded = lockOpen,
                     onClick = { lockOpen = !lockOpen },
                 )
@@ -232,7 +230,7 @@ fun SettingsScreen(
     }
 }
 
-/** 自动上锁的 5 个单选行；选了永不，下面出 warn 提示条。 */
+/** 自动上锁的 5 个单选行；「直到关闭 App」和其他档一样用普通样式，不出警示。 */
 @Composable
 private fun AutoLockChoices(current: AutoLockTimeout, onPick: (AutoLockTimeout) -> Unit) {
     val c = Eu.c
@@ -245,21 +243,11 @@ private fun AutoLockChoices(current: AutoLockTimeout, onPick: (AutoLockTimeout) 
                     onClick = { if (option != current) onPick(option) },
                     note = when (option) {
                         AutoLockTimeout.IMMEDIATE -> "最安全"
-                        AutoLockTimeout.DEFAULT -> "默认"
-                        AutoLockTimeout.NEVER -> "直到关闭 App"
                         else -> null
                     },
                     modifier = Modifier.padding(start = 4.dp),
                 )
             }
-        }
-        if (current == AutoLockTimeout.NEVER) {
-            Notice(
-                Tone.Warn,
-                "选了永不，手机解锁着时谁拿到它，都能直接打开所有凭据。",
-                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                body = "划掉 App 或重启手机后才要重新解锁。",
-            )
         }
         Text(
             "从切到后台开始计时。改得更宽松要先按一次指纹；批准落盘、签出租约和覆盖条目照旧每次按指纹。",
