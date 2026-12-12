@@ -66,6 +66,19 @@ sealed interface SyncResult {
     }
 }
 
+/** 乐观锁写入里的纯明文变更；每次 409 重新拉到远端后都会重放。 */
+sealed interface VaultMutation<T> {
+    data class Change<T>(val vault: VaultPlaintext, val value: T) : VaultMutation<T>
+    data class NoChange<T>(val value: T) : VaultMutation<T>
+}
+
+/** mutation.value 是写入意图的结果；rev 只在 Change 被远端接受后非空。 */
+data class VaultCommit<T>(
+    val result: SyncResult,
+    val rev: Long?,
+    val value: T?,
+)
+
 /**
  * 手机端的密文库同步：拉取 → 条目级合并 → 远端落后才上传。所有网络动作串行。
  *
@@ -91,13 +104,83 @@ class VaultSyncer(private val repo: VaultRepository) {
         if (rev !is RemoteRev.Known) sync(remote, CONFLICT_ROUNDS, null) else upload(remote, CONFLICT_ROUNDS, null)
     }
 
-    private fun guarded(remoteKey: String, block: () -> SyncResult): SyncResult {
+    /**
+     * 以 expected_rev 为中心提交一个明文写入意图。变更不在本地先生效：
+     * 409 时先拉远端并做 CRDT 合并，再在合并后的明文上重放 mutation，杜绝两台批准端
+     * 同时新增同名条目时被普通合并器改成一个带「冲突」后缀的重复条目。
+     */
+    @Synchronized
+    fun <T> commitForWrite(
+        remoteKey: String,
+        remote: VaultRemote,
+        mutation: (VaultPlaintext) -> VaultMutation<T>,
+    ): VaultCommit<T> {
+        bind(remoteKey)
+        return try {
+            commitLocked(remote, mutation)
+        } catch (e: BrokerHttpException) {
+            VaultCommit(if (e.unauthorized) SyncResult.Unauthorized else SyncResult.Failed(e.message?.take(80) ?: "网络错误"), null, null)
+        } catch (e: Exception) {
+            VaultCommit(SyncResult.Failed(e.message?.take(80) ?: "网络错误"), null, null)
+        }
+    }
+
+    private fun <T> commitLocked(remote: VaultRemote, mutation: (VaultPlaintext) -> VaultMutation<T>): VaultCommit<T> {
+        val prepared = if (rev !is RemoteRev.Known) sync(remote, CONFLICT_ROUNDS, null) else upload(remote, CONFLICT_ROUNDS, null)
+        if (prepared.failed || prepared == SyncResult.Locked) return VaultCommit(prepared, null, null)
+        var lastResult = prepared
+        var rounds = COMMIT_CONFLICT_ROUNDS
+        while (rounds > 0) {
+            val base = repo.plaintextIfUnlocked() ?: return VaultCommit(SyncResult.Locked, null, null)
+            when (val planned = mutation(base)) {
+                is VaultMutation.NoChange -> return VaultCommit(lastResult, (rev as? RemoteRev.Known)?.value, planned.value)
+                is VaultMutation.Change -> {
+                    val encoded = repo.encodePayloadIfUnlocked(planned.vault) ?: return VaultCommit(SyncResult.Locked, null, null)
+                    val payload = outgoing(encoded to repo.passwordWrapJson())
+                    // rev 还未知只可能是远端空库：0 是协议里的“必须仍然不存在”乐观锁。
+                    val expected = (rev as? RemoteRev.Known)?.value ?: 0L
+                    when (val sent = remote.upload(payload.first, payload.second, expected)) {
+                        is VaultPush.Stored -> {
+                            val committedRev = sent.rev
+                            if (committedRev == null) {
+                                rev = RemoteRev.Legacy
+                                return VaultCommit(SyncResult.Failed("网关不支持 vault 版本号，写入回执已失败关闭"), null, planned.value)
+                            }
+                            rev = RemoteRev.Known(committedRev)
+                            lastPushed = payload
+                            remoteWrap = payload.second
+                            return when (repo.adoptEncodedIfUnlocked(base, planned.vault, encoded)) {
+                                true -> VaultCommit(SyncResult.Synced(MergeStats()), committedRev, planned.value)
+                                false -> VaultCommit(SyncResult.Failed("本地库在写入期间被修改，已保留两端内容，请重新同步"), null, null)
+                                null -> VaultCommit(SyncResult.Locked, null, null)
+                            }
+                        }
+                        is VaultPush.Conflict -> {
+                            rev = RemoteRev.Unknown
+                            rounds--
+                            if (rounds <= 0) return VaultCommit(SyncResult.Busy, null, null)
+                            val repaired = sync(remote, CONFLICT_ROUNDS, null)
+                            if (repaired.failed || repaired == SyncResult.Locked) return VaultCommit(repaired, null, null)
+                            lastResult = repaired
+                        }
+                    }
+                }
+            }
+        }
+        return VaultCommit(SyncResult.Busy, null, null)
+    }
+
+    private fun bind(remoteKey: String) {
         if (remoteKey != boundTo) {
             boundTo = remoteKey
             rev = RemoteRev.Unknown
             lastPushed = null
             remoteWrap = ""
         }
+    }
+
+    private fun guarded(remoteKey: String, block: () -> SyncResult): SyncResult {
+        bind(remoteKey)
         return try {
             block()
         } catch (e: BrokerHttpException) {
@@ -173,5 +256,6 @@ class VaultSyncer(private val repo: VaultRepository) {
 
     private companion object {
         const val CONFLICT_ROUNDS = 3
+        const val COMMIT_CONFLICT_ROUNDS = 2
     }
 }

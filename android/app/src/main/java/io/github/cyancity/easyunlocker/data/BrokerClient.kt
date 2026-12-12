@@ -12,7 +12,7 @@ class BrokerClient(
     var deviceToken: String,
     private val connectTimeoutMs: Int = 15000,
     private val readTimeoutMs: Int = 15000,
-) : VaultRemote {
+) : PutApprovalRemote {
     fun pair(pairingToken: String, name: String, vaultId: String = ""): String {
         val body = JSONObject().put("name", name).put("vault_id", vaultId).toString()
         val raw = request("POST", "/v1/device/pair", body, pairingToken)
@@ -31,7 +31,70 @@ class BrokerClient(
 
     fun decide(requestId: String, decision: String, payload: String?, leaseGrants: List<LeaseGrant> = emptyList()) {
         val body = buildDecisionBody(decision, payload, leaseGrants)
-        request("POST", "/v1/decision/$requestId", body, deviceToken)
+        request("POST", decisionPath(requestId), body, deviceToken)
+    }
+
+    override fun denyRequest(requestId: String) {
+        decide(requestId, "deny", null)
+    }
+
+    /** mode=put 的密封入库回执；decision_kind 是能力证明，普通读取审批不能冒充。 */
+    override fun decidePutReceipt(requestId: String, payload: String) {
+        val body = JSONObject()
+            .put("decision", "approve")
+            .put("decision_kind", PutProtocol.DECISION_KIND_PUT_RECEIPT)
+            .put("payload", payload)
+            .toString()
+        request("POST", decisionPath(requestId), body, deviceToken)
+    }
+
+    /** 当前租户已登记的写入入口公钥；404 = 还没登记。 */
+    fun intakeKey(): String? {
+        val (code, text) = exchange("GET", "/v1/vault/intake-key", null, deviceToken)
+        return when (code) {
+            404 -> null
+            in 200..299 -> JSONObject(text).optString("intake_pub")
+            else -> throw BrokerHttpException(code, text)
+        }
+    }
+
+    /** 登记或显式轮换租户写入入口公钥；私钥只留在各批准端内存里。 */
+    fun putIntakeKey(intakePub: String, replace: Boolean) {
+        val body = JSONObject().put("intake_pub", intakePub)
+        if (replace) body.put("replace", true)
+        request("PUT", "/v1/vault/intake-key", body.toString(), deviceToken)
+    }
+
+    /** 新增入库后的元数据审计；绝不携带值、filename 或内容。 */
+    override fun reportVaultWrite(audit: VaultWriteAudit) {
+        val body = JSONObject()
+            .put("request_id", audit.requestId)
+            .put("item", audit.item)
+            .put("field", audit.field)
+            .put("action", audit.action)
+            .put("vault_rev", audit.vaultRev)
+        if (audit.vaultItemId.isNotBlank()) body.put("vault_item_id", audit.vaultItemId)
+        if (audit.requesterDeviceId.isNotBlank()) body.put("requester_device_id", audit.requesterDeviceId)
+        if (audit.requesterDeviceName.isNotBlank()) body.put("requester_device_name", audit.requesterDeviceName)
+        if (audit.writtenAt.isNotBlank()) body.put("written_at", audit.writtenAt)
+        request("POST", "/v1/audit/vault-write", body.toString(), deviceToken)
+    }
+
+    /** 拉取单条新增入库审计事件；非法 ID 不发网络请求，不存在返回 null。 */
+    fun vaultWriteEvent(id: String): VaultWriteEvent? {
+        if (!isValidEventId(id)) return null
+        val (code, text) = exchange("GET", "/v1/device/vault-write-events/$id", null, deviceToken)
+        return when (code) {
+            404 -> null
+            in 200..299 -> parseVaultWriteEventJson(text)
+            else -> throw BrokerHttpException(code, text)
+        }
+    }
+
+    /** 拉取近 7 天新增入库审计事件（倒序，最多 Broker 保留窗口）。 */
+    fun vaultWriteEvents(): List<VaultWriteEvent> {
+        val raw = request("GET", "/v1/device/vault-write-events", null, deviceToken)
+        return parseVaultWriteEventsJson(raw)
     }
 
     /** 拉取本租户活跃租约列表（可按 deviceId 过滤），响应永不含 broker_share。 */
@@ -47,11 +110,11 @@ class BrokerClient(
     }
 
     /** 一键吊销单条 / 整机 / 某条目 / 全部租约，返回被吊销条数。 */
-    fun revokeLease(
-        id: String? = null,
-        deviceId: String? = null,
-        vaultItemId: String? = null,
-        all: Boolean = false,
+    override fun revokeLease(
+        id: String?,
+        deviceId: String?,
+        vaultItemId: String?,
+        all: Boolean,
     ): Int {
         val body = buildLeaseRevokeBody(id = id, deviceId = deviceId, vaultItemId = vaultItemId, all = all)
         val raw = request("POST", "/v1/leases/revoke", body, deviceToken)
@@ -206,6 +269,12 @@ class BrokerClient(
     companion object {
         private val EVENT_ID_RE = Regex("^[A-Za-z0-9_-]{1,128}$")
 
+        /** Broker 生成的 request_id 才允许拼进决策路径，绝不接受路径分隔符或空白。 */
+        internal fun decisionPath(requestId: String): String {
+            require(isValidEventId(requestId)) { "请求编号不合法" }
+            return "/v1/decision/$requestId"
+        }
+
         /** 严格白名单校验落盘事件 ID：仅允许 1..128 位 ASCII 字母/数字/_/-，拦截 . / .. / 斜杠 / 百分号 / 空白与控制字符。 */
         fun isValidEventId(id: String): Boolean = EVENT_ID_RE.matches(id)
 
@@ -316,6 +385,39 @@ class BrokerClient(
             }
         }
 
+        internal fun parseVaultWriteEventsJson(raw: String): List<VaultWriteEvent> {
+            val arr = JSONObject(raw).optJSONArray("events") ?: JSONArray()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    parseVaultWriteEventObject(o)?.let { add(it) }
+                }
+            }
+        }
+
+        internal fun parseVaultWriteEventJson(raw: String): VaultWriteEvent? =
+            parseVaultWriteEventObject(JSONObject(raw))
+
+        private fun parseVaultWriteEventObject(o: JSONObject): VaultWriteEvent? {
+            val id = optStringStrict(o, "id")
+            if (!isValidEventId(id)) return null
+            return VaultWriteEvent(
+                id = id,
+                requestId = optStringStrict(o, "request_id"),
+                writerDeviceId = optStringStrict(o, "writer_device_id"),
+                writerDeviceName = optStringStrict(o, "writer_device_name"),
+                requesterDeviceId = optStringStrict(o, "requester_device_id"),
+                requesterDeviceName = optStringStrict(o, "requester_device_name"),
+                item = optStringStrict(o, "item"),
+                field = optStringStrict(o, "field"),
+                action = optStringStrict(o, "action"),
+                vaultItemId = optStringStrict(o, "vault_item_id"),
+                vaultRev = o.optLong("vault_rev", 0),
+                writtenAt = optStringStrict(o, "written_at"),
+                createdAt = optStringStrict(o, "created_at"),
+            )
+        }
+
         internal fun parseDiskWriteEventsJson(raw: String): List<DiskWriteEvent> {
             val arr = JSONObject(raw).optJSONArray("events") ?: JSONArray()
             return buildList {
@@ -375,6 +477,8 @@ class BrokerClient(
                             leaseMode = leaseMode,
                             deviceId = optStringStrict(o, "device_id"),
                             deviceName = optStringStrict(o, "device_name"),
+                            put_payload = optStringStrict(o, "put_payload"),
+                            request_key = optStringStrict(o, "request_key"),
                         )
                     )
                 }

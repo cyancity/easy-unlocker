@@ -137,7 +137,7 @@ class VaultSyncTest {
         assertEquals("代码仓库", ItemMeta.of(phone.items().single()).purpose)
         clock = 2_000
 
-        phone.update(id, "github", "gh-2") { ItemMeta.withPurpose(it, "代码仓库和 CI") }
+        phone.update(id, "github", "gh-2", extra = { ItemMeta.withPurpose(it, "代码仓库和 CI") })
         val afterEdit = phone.items().single()
         assertEquals("gh-2", afterEdit.secret)
         assertEquals("代码仓库和 CI", ItemMeta.of(afterEdit).purpose)

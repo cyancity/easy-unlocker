@@ -17,6 +17,7 @@ import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
+import io.github.cyancity.easyunlocker.data.BrokerHttpException
 import io.github.cyancity.easyunlocker.data.BundleGrantInput
 import io.github.cyancity.easyunlocker.data.BundleRowState
 import io.github.cyancity.easyunlocker.data.BundleWire
@@ -38,6 +39,9 @@ import io.github.cyancity.easyunlocker.data.PendingRequest
 import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.PostAuthDecision
 import io.github.cyancity.easyunlocker.data.PostAuthDestination
+import io.github.cyancity.easyunlocker.data.PutApprovalProcessor
+import io.github.cyancity.easyunlocker.data.PutCompletionStore
+import io.github.cyancity.easyunlocker.data.PutOutcome
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.SyncResult
@@ -57,6 +61,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class Screen {
@@ -224,6 +230,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val historyStore = HistoryStore(app)
     private val pairingStore = PairingStore(app)
     private val syncer = VaultSyncer(repo)
+    private val putCompletions = PutCompletionStore()
+    private val putInflightLock = Any()
+    private val putInflight = mutableSetOf<String>()
+    private val putPreviewLock = Any()
+    private val putPreviewCache = mutableMapOf<String, io.github.cyancity.easyunlocker.data.PutPreview>()
+    @Volatile private var intakeKeySyncedFor = ""
+    @Volatile private var intakeKeyInFlightFor = ""
     private val main = Handler(Looper.getMainLooper())
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
@@ -1494,7 +1507,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun pushVaultQuiet() = runVaultSync(VaultSyncer::push)
 
     /** 手动刷新 / 开库 / 回前台：从网关拉库按条目合并，网络失败保留本地库。 */
-    fun syncVault() = runVaultSync(VaultSyncer::pull)
+    fun syncVault() {
+        val pairing = _state.value.activePairing
+        if (pairing != null && pairing.deviceToken.isNotBlank()) {
+            syncIntakeKeyAsync(pairing, BrokerClient(pairing.url, pairing.deviceToken))
+        }
+        runVaultSync(VaultSyncer::pull)
+    }
 
     /** 不走 bg{}——同步失败不该弹全局错误、更不该锁库。 */
     private fun runVaultSync(op: VaultSyncer.(String, VaultRemote) -> SyncResult) {
@@ -1648,13 +1667,133 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }.start()
     }
 
+    private fun putProcessor(pairing: Pairing, broker: BrokerClient): PutApprovalProcessor =
+        PutApprovalProcessor(
+            repo = repo,
+            syncer = syncer,
+            syncKey = pairing.id + "|" + pairing.url,
+            broker = broker,
+            completions = putCompletions,
+        )
+
+    private fun markPutInflight(requestId: String): Boolean = synchronized(putInflightLock) {
+        if (requestId in putInflight) false else {
+            putInflight += requestId
+            true
+        }
+    }
+
+    private fun unmarkPutInflight(requestId: String) = synchronized(putInflightLock) {
+        putInflight -= requestId
+    }
+
+    /** AutoLockController 本身不是线程安全的；后台写入线程经主线程取/放持锁。 */
+    private fun holdVaultFromBackground(): Boolean {
+        if (!repo.isUnlocked()) return false
+        val latch = CountDownLatch(1)
+        var held = false
+        main.post {
+            if (repo.isUnlocked()) {
+                holdVault()
+                held = true
+            }
+            latch.countDown()
+        }
+        return try {
+            latch.await(2, TimeUnit.SECONDS) && held
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    private fun releaseVaultOnMain() {
+        main.post { releaseVault() }
+    }
+
+    /**
+     * mode=put 的后台自动新增。覆盖永远不会在这里写：processor 返回 NeedsPhone，
+     * 请求继续留在待批准队列里，由用户用新鲜指纹触发 processApproved。
+     */
+    private fun processPutRequests(pairing: Pairing, broker: BrokerClient, list: List<PendingRequest>) {
+        if (!repo.isUnlocked()) return
+        list.filter { it.mode.equals("put", ignoreCase = true) && it.state == "waiting" && it.request_id.isNotBlank() }.forEach { req ->
+            if (!markPutInflight(req.request_id)) return@forEach
+            Thread {
+                val held = holdVaultFromBackground()
+                val outcome = try {
+                    if (!held) {
+                        PutOutcome.Locked
+                    } else {
+                        putProcessor(pairing, broker).processAutomatic(req)
+                    }
+                } catch (e: Exception) {
+                    PutOutcome.Transient("写入处理中断，稍后会重试")
+                } finally {
+                    unmarkPutInflight(req.request_id)
+                }
+                main.post {
+                    try {
+                        if (_state.value.activePairingId != pairing.id) return@post
+                        when (outcome) {
+                            PutOutcome.Unauthorized -> remoteLock(UNBOUND_REASON)
+                            is PutOutcome.Completed -> {
+                                rememberDecision(req, "approved", outcome.item, kind = "put")
+                                _state.value = _state.value.copy(items = repo.items())
+                            }
+                            is PutOutcome.Denied -> rememberDecision(req, "denied", kind = "put")
+                            else -> {}
+                        }
+                    } finally {
+                        if (held) releaseVault()
+                    }
+                }
+            }.start()
+        }
+    }
+
+    private fun cachedPutPreview(req: PendingRequest, processor: PutApprovalProcessor): io.github.cyancity.easyunlocker.data.PutPreview? {
+        synchronized(putPreviewLock) {
+            putPreviewCache[req.request_id]?.let { return it }
+        }
+        val preview = processor.preview(req) ?: return null
+        synchronized(putPreviewLock) { putPreviewCache[req.request_id] = preview }
+        return preview
+    }
+
+    /** 解锁后的批准端登记租户写入入口公钥；异键替换显式 replace:true。 */
+    private fun syncIntakeKeyAsync(pairing: Pairing, broker: BrokerClient) {
+        if (!repo.isUnlocked() || repo.vaultId().isBlank() || pairing.deviceToken.isBlank()) return
+        val key = pairing.id + "|" + pairing.url + "|" + repo.vaultId()
+        if (intakeKeySyncedFor == key || intakeKeyInFlightFor == key) return
+        intakeKeyInFlightFor = key
+        Thread {
+            try {
+                val pub = repo.intakePublicKey()
+                val current = broker.intakeKey()
+                when {
+                    current == null -> broker.putIntakeKey(pub, replace = false)
+                    current != pub -> broker.putIntakeKey(pub, replace = true)
+                }
+                intakeKeySyncedFor = key
+            } catch (e: BrokerHttpException) {
+                if (e.unauthorized) main.post { remoteLock(UNBOUND_REASON) }
+            } catch (e: Exception) {
+                // 入口登记失败只影响 put 入站；下一次解锁/同步会重试，不打断保险库使用。
+            } finally {
+                if (intakeKeyInFlightFor == key) intakeKeyInFlightFor = ""
+            }
+        }.start()
+    }
+
     private fun silentRefresh(
         forceOpen: Boolean = false,
         showLoading: Boolean = false,
         allowAutoOpen: Boolean = true,
     ) {
-        val broker = client() ?: return
-        val pairingId = _state.value.activePairingId
+        val pairing = _state.value.activePairing ?: return
+        val broker = BrokerClient(pairing.url, pairing.deviceToken)
+        val pairingId = pairing.id
         if (showLoading) _state.value = _state.value.copy(loading = true, offline = false)
         val gen = lockGen.get()
         bg {
@@ -1671,7 +1810,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 return@bg
             }
+            processPutRequests(pairing, broker, list)
             val joins = runCatching { broker.joinRequests() }.getOrDefault(emptyList())
+            val putProcessor = putProcessor(pairing, broker)
+            val livePutIds = list.filter { it.mode.equals("put", ignoreCase = true) }.map { it.request_id }.toSet()
+            synchronized(putPreviewLock) {
+                putPreviewCache.keys.retainAll(livePutIds)
+            }
             val prevMap = _state.value.pending.associateBy { it.request_id }
             val items = repo.items()
             val mapped = list.map { req ->
@@ -1705,6 +1850,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     selectedField = kept?.selectedField
                         ?: item?.let { VaultField.requestedOrDefault(req.field, it.secret, it.note) },
                     bundleRows = rows,
+                    putPreview = if (req.mode.equals("put", ignoreCase = true) && repo.isUnlocked()) cachedPutPreview(req, putProcessor) else null,
                     selectedLeaseTtl = leaseChoice,
                     firstSeenAt = kept?.firstSeenAt?.takeIf { it > 0 } ?: System.currentTimeMillis(),
                 )
@@ -2141,6 +2287,64 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    /**
+     * 手机端唯一的 put 覆盖路径。调用前必须已经拿到新鲜指纹；函数内再 fail-closed
+     * 校验 via，避免密码兜底或通知栏路径绕过。
+     */
+    private fun approvePutRequest(pending: PendingRequest, via: String) {
+        if (via != ApprovalPolicy.VIA_BIOMETRIC) {
+            _state.value = _state.value.copy(toast = "覆盖已有条目每次都必须通过指纹确认")
+            return
+        }
+        if (!repo.isUnlocked()) {
+            _state.value = _state.value.copy(toast = "库已锁上，请先解锁再批准")
+            return
+        }
+        val pairing = _state.value.activePairing ?: return
+        val broker = BrokerClient(pairing.url, pairing.deviceToken)
+        if (!markPutInflight(pending.request_id)) {
+            _state.value = _state.value.copy(toast = "这条写入正在后台处理，请稍等")
+            return
+        }
+        holdVault()
+        val gen = lockGen.get()
+        bg {
+            val outcome = try {
+                putProcessor(pairing, broker).processApproved(pending)
+            } catch (e: Exception) {
+                PutOutcome.Transient("写入处理中断，稍后会重试")
+            }
+            main.post {
+                try {
+                    when (outcome) {
+                        is PutOutcome.Completed -> {
+                            val fieldLabel = if (pending.putPreview?.field == VaultField.NOTE) "备注" else "密码"
+                            rememberDecision(pending, "approved", outcome.item, via, fieldLabel, kind = "put")
+                            land(gen, afterDecision(
+                                _state.value.copy(items = repo.items(), timedOut = false),
+                                pending,
+                                approvedLabel = outcome.item,
+                            ))
+                            dropStaleNotifications()
+                        }
+                        is PutOutcome.Denied -> {
+                            rememberDecision(pending, "denied", via = via, kind = "put")
+                            land(gen, afterDecision(_state.value, pending, approvedLabel = null))
+                            dropStaleNotifications()
+                        }
+                        PutOutcome.Unauthorized -> remoteLock(UNBOUND_REASON)
+                        PutOutcome.Locked -> land(gen, _state.value.copy(toast = "库已锁上，请解锁后重试"))
+                        PutOutcome.NeedsPhone -> land(gen, _state.value.copy(toast = "这条覆盖还没有完成本人确认，请重试"))
+                        is PutOutcome.Transient -> land(gen, _state.value.copy(toast = outcome.reason))
+                    }
+                } finally {
+                    unmarkPutInflight(pending.request_id)
+                    releaseVault()
+                }
+            }
+        }
+    }
+
     /** via 只用于本地批准记录展示与落盘门禁校验；禁止默认值伪装成生物识别。 */
     fun approveSelected(via: String) {
         val id = _state.value.selectedPending?.request_id ?: return
@@ -2176,6 +2380,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 return
             }
             is ApprovalValidation.Allowed -> validation.request
+        }
+        if (ApprovalPolicy.isPutRequest(pending)) {
+            approvePutRequest(pending, via)
+            return
         }
         if (ReservedItem.isListRequest(pending.item)) {
             approveListRequest(pending, via)

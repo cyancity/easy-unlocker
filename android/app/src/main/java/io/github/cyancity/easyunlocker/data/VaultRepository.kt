@@ -2,6 +2,8 @@ package io.github.cyancity.easyunlocker.data
 
 import android.content.Context
 import android.os.Environment
+import io.github.cyancity.easyunlocker.crypto.BoxPayload
+import io.github.cyancity.easyunlocker.crypto.IntakeKey
 import io.github.cyancity.easyunlocker.crypto.KeystoreWrap
 import io.github.cyancity.easyunlocker.crypto.PasswordWrap
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
@@ -210,6 +212,39 @@ class VaultRepository internal constructor(
     /** 租户锚点（库 UUID）；锁着时拿不到，返回空串由 Broker 归 default 租户。 */
     fun vaultId(): String = cache?.vaultId ?: ""
 
+    /** 当前租户写入入口公钥；私钥派生后只在这支调用里短暂存在。 */
+    @Synchronized
+    fun intakePublicKey(): String {
+        val k = key ?: error("locked")
+        val keyCopy = k.copyOf()
+        var pair: IntakeKey.Pair? = null
+        try {
+            pair = IntakeKey.derive(keyCopy, vaultId())
+            return pair.publicBase64()
+        } finally {
+            keyCopy.fill(0)
+            pair?.clear()
+        }
+    }
+
+    /**
+     * 解开 mode=put 密封载荷。返回的字节由调用方拥有并清零；
+     * vault key 与 intake 私钥都不离开本方法。
+     */
+    @Synchronized
+    fun openPutEnvelope(binding: String, envelope: String): ByteArray {
+        val k = key ?: error("locked")
+        val keyCopy = k.copyOf()
+        var pair: IntakeKey.Pair? = null
+        try {
+            pair = IntakeKey.derive(keyCopy, vaultId())
+            return BoxPayload.open(pair.privateKey, binding, envelope)
+        } finally {
+            keyCopy.fill(0)
+            pair?.clear()
+        }
+    }
+
     @Synchronized
     fun items(): List<VaultItem> = cache?.items ?: emptyList()
 
@@ -293,19 +328,35 @@ class VaultRepository internal constructor(
         val trimmed = name.trim()
         require(trimmed.isNotBlank()) { "名称不能为空" }
         requireNotReserved(trimmed)
-        aliases.forEach { requireNotReserved(it) }
+        val cleanAliases = aliases.map { it.trim() }.filter { it.isNotEmpty() }
+        cleanAliases.forEach { requireNotReserved(it) }
         require(secret.isNotBlank() || note.isNotBlank()) { "密码和备注至少填一个" }
         val names = vault.items.flatMap { listOf(it.name) + it.aliases }.map { it.lowercase() }.toMutableSet()
         require(trimmed.lowercase() !in names) { "名称或别名重复" }
-        aliases.forEach { require(it.lowercase() !in names) { "名称或别名重复" } }
+        val seen = mutableSetOf(trimmed.lowercase())
+        cleanAliases.forEach {
+            require(seen.add(it.lowercase())) { "名称或别名重复" }
+            require(it.lowercase() !in names) { "名称或别名重复" }
+        }
         val id = UUID.randomUUID().toString()
-        val next = vault.copy(items = vault.items + VaultItem(id, trimmed, aliases.map { it.trim() }.filter { it.isNotEmpty() }, secret, note, nextStamp(vault, id), extra = extra))
+        val next = vault.copy(items = vault.items + VaultItem(id, trimmed, cleanAliases, secret, note, nextStamp(vault, id), extra = extra))
         save(next)
+    }
+
+    /** mode=put 新增判定与插入必须在同一把 repo 锁里，避免两个并发写入都误判为新增。 */
+    @Synchronized
+    fun addIfAbsent(name: String, secret: String, note: String = "", aliases: List<String> = emptyList(), extra: Map<String, String> = emptyMap()): VaultItem? {
+        val vault = cache ?: error("locked")
+        val lookup = name.trim().lowercase()
+        val exists = vault.items.any { it.name.lowercase() == lookup || it.aliases.any { a -> a.lowercase() == lookup } }
+        if (exists) return null
+        add(name, secret, note, aliases, extra)
+        return cache?.items?.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
     }
 
     @Synchronized
     /** [extra] 不为空时连 extra 一起换（编辑页改用途）；null = extra 原样。 */
-    fun update(id: String, name: String, secret: String, note: String = "", extra: ((Map<String, String>) -> Map<String, String>)? = null) {
+    fun update(id: String, name: String, secret: String, note: String = "", extra: ((Map<String, String>) -> Map<String, String>)? = null, aliases: List<String>? = null) {
         val vault = cache ?: error("locked")
         val trimmed = name.trim()
         require(trimmed.isNotBlank()) { "名称不能为空" }
@@ -313,9 +364,18 @@ class VaultRepository internal constructor(
         require(secret.isNotBlank() || note.isNotBlank()) { "密码和备注至少填一个" }
         val taken = vault.items.filter { it.id != id }.flatMap { listOf(it.name) + it.aliases }.map { it.lowercase() }
         require(trimmed.lowercase() !in taken) { "名称或别名重复" }
+        val cleanAliases = aliases?.map { it.trim() }?.filter { it.isNotEmpty() }
+        cleanAliases?.forEach {
+            requireNotReserved(it)
+            require(it.lowercase() !in taken) { "名称或别名重复" }
+        }
+        cleanAliases?.let { list ->
+            val seen = mutableSetOf(trimmed.lowercase())
+            list.forEach { require(seen.add(it.lowercase())) { "名称或别名重复" } }
+        }
         save(vault.copy(items = vault.items.map {
             if (it.id == id) {
-                it.copy(name = trimmed, secret = secret, note = note, extra = extra?.invoke(it.extra) ?: it.extra, updatedAt = nextStamp(vault, id))
+                it.copy(name = trimmed, secret = secret, note = note, extra = extra?.invoke(it.extra) ?: it.extra, aliases = cleanAliases ?: it.aliases, updatedAt = nextStamp(vault, id))
             } else {
                 it
             }
@@ -407,6 +467,47 @@ class VaultRepository internal constructor(
         } finally {
             plain.fill(0)
         }
+    }
+
+    /** 当前明文结构（不可变数据类）；只给 VaultSyncer 做乐观锁写入，UI 仍走具体 add/update。 */
+    @Synchronized
+    fun plaintextIfUnlocked(): VaultPlaintext? = if (key == null) null else cache
+
+    /**
+     * 用当前 vault key 加密一份候选明文但不落盘、不改缓存。
+     * 乐观锁推送必须先拿远端确认；直接改本地再上传会在 409 时无法干净重放写入意图。
+     */
+    @Synchronized
+    fun encodePayloadIfUnlocked(next: VaultPlaintext): String? {
+        val k = key ?: return null
+        val parsed = if (file.exists()) readFile() else VaultFile(salt = VaultCrypto.b64(ByteArray(16)), nonce = "", ciphertext = "")
+        val salt = if (file.exists()) VaultCrypto.unb64(parsed.salt) else ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        val plain = VaultCodec.encodePlain(next).toByteArray(Charsets.UTF_8)
+        val (nonce, ct) = try {
+            VaultCrypto.encryptVault(k, plain)
+        } finally {
+            plain.fill(0)
+        }
+        return VaultCodec.encodeFile(
+            VaultCrypto.b64(salt),
+            VaultCrypto.b64(nonce),
+            VaultCrypto.b64(ct),
+            parsed.ops.takeIf { file.exists() } ?: 3,
+            parsed.memKiB.takeIf { file.exists() } ?: 64 * 1024,
+        )
+    }
+
+    /**
+     * 远端已接受 [encoded] 后采纳候选明文。返回 null = 已锁；false = 期间有别的本地写入，
+     * 调用方要重新同步/合并，绝不能直接覆盖那份更新。
+     */
+    @Synchronized
+    fun adoptEncodedIfUnlocked(expectedBase: VaultPlaintext, next: VaultPlaintext, encoded: String): Boolean? {
+        if (key == null) return null
+        if (cache != expectedBase) return false
+        file.writeText(encoded)
+        cache = next
+        return true
     }
 
     /** password.wrap 原文（密文 JSON），桌面端同步解锁用；没设密码时给空串。 */

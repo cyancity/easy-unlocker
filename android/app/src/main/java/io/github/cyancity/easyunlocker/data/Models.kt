@@ -86,6 +86,37 @@ data class ActiveLease(
     }
 }
 
+
+/** POST /v1/audit/vault-write 的元数据；类型上就没有值、filename 或内容。 */
+data class VaultWriteAudit(
+    val requestId: String,
+    val item: String,
+    val field: String,
+    val action: String,
+    val vaultItemId: String,
+    val vaultRev: Long,
+    val requesterDeviceId: String = "",
+    val requesterDeviceName: String = "",
+    val writtenAt: String = "",
+)
+
+/** GET /v1/device/vault-write-events{,/{id}} 返回的新增入库审计事件。 */
+data class VaultWriteEvent(
+    val id: String,
+    val requestId: String,
+    val writerDeviceId: String = "",
+    val writerDeviceName: String = "",
+    val requesterDeviceId: String = "",
+    val requesterDeviceName: String = "",
+    val item: String,
+    val field: String = "",
+    val action: String = "",
+    val vaultItemId: String = "",
+    val vaultRev: Long = 0,
+    val writtenAt: String = "",
+    val createdAt: String = "",
+)
+
 /** GET /v1/device/disk-write-events{,/{id}} 返回的落盘审计事件。 */
 data class DiskWriteEvent(
     val id: String,
@@ -251,6 +282,12 @@ data class PendingRequest(
     val deviceId: String = "",
     /** 发起方设备名。 */
     val deviceName: String = "",
+    /** mode=put：密封给租户 intake key 的写入载荷；Broker 只转发。 */
+    val put_payload: String = "",
+    /** mode=put：客户端幂等键，同时也是密封载荷的绑定。 */
+    val request_key: String = "",
+    /** 本地解析出的 put 元数据；绝不含 value 或明文前缀。 */
+    val putPreview: PutPreview? = null,
     val selectedItemId: String? = null,
     /** 本地选择：这次放出密码（password）还是备注（note）。不来自网关。 */
     val selectedField: String? = null,
@@ -267,6 +304,7 @@ data class PendingRequest(
             ReservedItem.isListRequest(item) -> "easyGet list --refresh"
             ReservedItem.isBundleRequest(item) -> "easyGet run -- … (${items.size} items)"
             mode == "sign" -> "easyGet ssh $item"
+            mode == "put" -> "easyGet put $item"
             delivery.trim().lowercase() == Delivery.EPHEMERAL -> "easyGet env $item --exec"
             else -> "easyGet env $item --write-to $target"
         }

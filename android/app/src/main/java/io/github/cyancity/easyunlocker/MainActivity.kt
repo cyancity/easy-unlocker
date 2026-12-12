@@ -315,6 +315,13 @@ class MainActivity : FragmentActivity() {
                         val pending = vm.state.value.pending.firstOrNull { it.request_id == reqId }
                         if (pending == null) {
                             vm.toast("待批准请求已变化，请刷新后再核对")
+                        } else if (ApprovalPolicy.isPutRequest(pending)) {
+                            confirmBiometric(
+                                title = "指纹确认写入保险库",
+                                subtitle = "覆盖已有条目必须本人确认；新值不会显示在卡片上",
+                                requireBiometric = true,
+                                strongMissing = "写入保险库必须通过指纹确认，请先在系统设置中录入指纹",
+                            ) { authVia -> vm.approveRequest(reqId, via = authVia) }
                         } else if (ApprovalPolicy.isDiskWrite(pending)) {
                             confirmBiometric(
                                 title = "指纹确认写入磁盘",
@@ -422,14 +429,19 @@ class MainActivity : FragmentActivity() {
         val joinId = intent.getStringExtra("join_request_id")
         val rawEventId = intent.getStringExtra(Notifications.EXTRA_EVENT_ID).orEmpty()
         val safeEventId = rawEventId.takeIf { BrokerClient.isValidEventId(it) }.orEmpty()
-        val isDiskWrite = kind == Notifications.KIND_DISK_WRITE ||
-            safeEventId.isNotEmpty() ||
-            intent.action == Notifications.ACTION_OPEN_DISK_WRITE
+        val isVaultWrite = kind == Notifications.KIND_VAULT_WRITE ||
+            intent.action == Notifications.ACTION_OPEN_VAULT_WRITE
+        val isDiskWrite = !isVaultWrite && (
+            kind == Notifications.KIND_DISK_WRITE ||
+                safeEventId.isNotEmpty() ||
+                intent.action == Notifications.ACTION_OPEN_DISK_WRITE
+            )
         val fromPush = intent.data?.scheme == "easyunlocker" ||
             !intent.getStringExtra("request_id").isNullOrBlank() ||
             !joinId.isNullOrBlank() ||
             kind == "join" ||
             isDiskWrite ||
+            isVaultWrite ||
             intent.action == "OPEN_PENDING"
         if (fromPush) {
             skipUnlockVisual = true
