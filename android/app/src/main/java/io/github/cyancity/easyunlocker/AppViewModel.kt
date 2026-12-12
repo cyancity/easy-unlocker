@@ -1778,7 +1778,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 解锁后的批准端登记租户写入入口公钥；异键替换显式 replace:true。 */
     private fun syncIntakeKeyAsync(pairing: Pairing, broker: BrokerClient) {
         if (!repo.isUnlocked() || repo.vaultId().isBlank() || pairing.deviceToken.isBlank()) return
-        val key = pairing.id + "|" + pairing.url + "|" + repo.vaultId()
+        // The derived public key itself is part of the cache identity: if the
+        // vault key rotates (same vaultId), the cache must not skip re-registering.
+        val pubNow = runCatching { repo.intakePublicKey() }.getOrNull() ?: return
+        val key = pairing.id + "|" + pairing.url + "|" + repo.vaultId() + "|" + pubNow
         if (intakeKeySyncedFor == key || intakeKeyInFlightFor == key) return
         intakeKeyInFlightFor = key
         Thread {
@@ -1787,7 +1790,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val current = broker.intakeKey()
                 when {
                     current == null -> broker.putIntakeKey(pub, replace = false)
-                    current != pub -> broker.putIntakeKey(pub, replace = true)
+                    current != pub -> {
+                        // Local cache may lag the remote vault: pull first, then
+                        // re-derive from the refreshed vault and re-check before
+                        // any replace:true, so a stale local key cannot overwrite
+                        // a fresher registration made elsewhere.
+                        val pulled = syncer.pull(pairing.id + "|" + pairing.url, broker)
+                        if (pulled.failed || pulled == SyncResult.Locked) return@Thread
+                        if (pulled == SyncResult.Unauthorized) {
+                            main.post { remoteLock(UNBOUND_REASON) }
+                            return@Thread
+                        }
+                        val freshPub = repo.intakePublicKey()
+                        val latest = broker.intakeKey()
+                        when {
+                            latest == freshPub -> Unit
+                            latest == null -> broker.putIntakeKey(freshPub, replace = false)
+                            else -> broker.putIntakeKey(freshPub, replace = true)
+                        }
+                    }
                 }
                 intakeKeySyncedFor = key
             } catch (e: BrokerHttpException) {

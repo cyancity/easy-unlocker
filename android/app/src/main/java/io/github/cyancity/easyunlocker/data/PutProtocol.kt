@@ -160,8 +160,21 @@ object PutProtocol {
         require(!hasControlOrFormat(value)) { "$what contains control or format characters" }
     }
 
-    private fun hasControlOrFormat(value: String): Boolean = value.any { ch ->
-        Character.isISOControl(ch) || Character.getType(ch.code) == Character.FORMAT.toInt()
+    private fun hasControlOrFormat(value: String): Boolean {
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            if (Character.isISOControl(ch) || Character.getType(ch.code) == Character.FORMAT.toInt()) return true
+            // Reject unpaired surrogates: Go strings cannot carry them either.
+            if (ch.isHighSurrogate()) {
+                if (i + 1 >= value.length || !value[i + 1].isLowSurrogate()) return true
+                i++
+            } else if (ch.isLowSurrogate()) {
+                return true
+            }
+            i++
+        }
+        return false
     }
 
     private fun isSpaceOrFormat(ch: Char): Boolean =
