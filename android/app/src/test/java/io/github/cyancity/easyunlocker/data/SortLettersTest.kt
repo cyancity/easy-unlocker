@@ -87,4 +87,9 @@ class SortLettersTest {
         SortLetters.key("阿里云 OSS 访问密钥", null) { calls++; IcuRomanizer.latin(it) }
         assertEquals(1, calls)
     }
+
+    @Test fun warmUpThenTransliterate() {
+        IcuRomanizer.warmUp()
+        assertEquals('C', letter("长沙门店后台"))
+    }
 }
