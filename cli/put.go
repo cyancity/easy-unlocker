@@ -207,7 +207,7 @@ func SubmitPut(ctx context.Context, settings Settings, configPath string, input 
 	result := PutResult{RequestID: response.RequestID, IntakeFingerprint: pin.Fingerprint}
 	switch response.Status {
 	case protocol.StatusDenied:
-		return result, errors.New("request denied")
+		return result, errors.New("request denied（批准端拒绝了本次写入；若提示 put 协议版本不一致，请把 CLI 与批准端都升级到支持 put v2 的版本）")
 	case protocol.StatusExpired:
 		return result, errors.New("request expired")
 	case protocol.StatusApproved:
