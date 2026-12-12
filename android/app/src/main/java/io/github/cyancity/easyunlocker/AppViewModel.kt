@@ -568,6 +568,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun unlock(code: String) {
+        // 新的一次尝试：清掉上次的出错原因，解锁页才不会把旧错误挂在输入框下面。
+        if (_state.value.message.isNotBlank()) _state.value = _state.value.copy(message = "")
         val urgent = _state.value.fromNotification || _state.value.pending.isNotEmpty()
         val gen = lockGen.get()
         bg {
@@ -590,6 +592,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun unlockWithPassword(password: String) {
+        // 新的一次尝试：清掉上次的出错原因，解锁页才不会把旧错误挂在输入框下面。
+        if (_state.value.message.isNotBlank()) _state.value = _state.value.copy(message = "")
         val urgent = _state.value.fromNotification || _state.value.pending.isNotEmpty()
         val gen = lockGen.get()
         bg {

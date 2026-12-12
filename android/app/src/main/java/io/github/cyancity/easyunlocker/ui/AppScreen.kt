@@ -3,12 +3,9 @@ package io.github.cyancity.easyunlocker.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -157,13 +154,8 @@ fun AppScreen(
     val tabbed = state.screen == Screen.Vault || state.screen == Screen.Pending || state.screen == Screen.Settings
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
-    // 已换成 v2 的页面自己处理状态栏和手势条（玻璃顶栏铺到状态栏后面），不走下面那个留边的 Column。
+    // 所有页面都已换成 v2：各自处理状态栏、手势条和键盘（玻璃顶栏铺到状态栏后面）。
     val vaultShown = state.screen == Screen.Vault
-    val fullBleed = vaultShown || state.screen == Screen.Item || state.screen == Screen.Edit ||
-        state.screen == Screen.Pending || state.screen == Screen.Approved || state.screen == Screen.Settings ||
-        state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail ||
-        state.screen == Screen.Devices || state.screen == Screen.Pair || state.screen == Screen.Pairings ||
-        state.screen == Screen.Scan || state.screen == Screen.Import || state.screen == Screen.History || state.screen == Screen.HistoryDetail
     val showBiometricBanner = VaultAuthFlow.shouldShowBiometricSealBanner(
         isUnlocked = state.screen != Screen.Setup && state.screen != Screen.Unlock,
         isOnboarding = state.screen == Screen.SetupSecurity,
@@ -387,60 +379,25 @@ fun AppScreen(
                 onSave = onSaveItem,
             )
         }
-        if (!fullBleed) Column(
-            Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(bottom = if (tabbed) Dimens.navClearance else 0.dp),
-        ) {
-            if ((state.legacyRecoveryFiles.isNotEmpty() || state.legacyRecoveryDeleteFailedPaths.isNotEmpty()) && state.screen != Screen.Setup) {
-                LegacyRecoveryNoticeBanner(
-                    paths = state.legacyRecoveryFiles,
-                    failedPaths = state.legacyRecoveryDeleteFailedPaths,
-                    onManage = onOpenLegacyRecovery,
-                )
-            }
-            if (showBiometricBanner) {
-                BiometricSealBanner(
-                    error = state.biometricSealError,
-                    onEnable = onEnableBiometricSeal,
-                )
-            }
-            when (state.screen) {
-                Screen.Setup -> SetupPane(
-                    code = state.recoveryPreview,
-                    onCopyRecovery = onCopyRecovery,
-                    onExportRecovery = onExportRecovery,
-                    onCreate = onCreate,
-                    onImport = onImportVault,
-                )
-                Screen.SetupSecurity -> SetupSecurityPane(
-                    state = state,
-                    onEnableBiometric = onEnableBiometricSeal,
-                    onCompletePassword = onCompleteOnboardingPassword,
-                    onSkipPassword = onSkipOnboardingPassword,
-                    onClearError = onClearFormError,
-                )
-                Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
-                Screen.Vault -> {}
-                Screen.Item -> {}
-                Screen.Edit -> {}
-                Screen.Pending -> {}
-                Screen.Approved -> {}
-                Screen.Scan -> {}
-                Screen.Devices -> {}
-                Screen.Leases -> {}
-                Screen.DiskWrites -> {}
-                Screen.DiskWriteDetail -> {}
-                Screen.Settings -> {}
-                Screen.Import -> {}
-                Screen.Pair -> {}
-                Screen.Pairings -> {}
-                Screen.History -> {}
-                Screen.HistoryDetail -> {}
-            }
+        // 解锁、建库、引导三页也是 v2 玻璃卡（7.2），自己处理状态栏、手势条和键盘。
+        when (state.screen) {
+            Screen.Setup -> SetupPane(
+                code = state.recoveryPreview,
+                onCopyRecovery = onCopyRecovery,
+                onExportRecovery = onExportRecovery,
+                onCreate = onCreate,
+                onImport = onImportVault,
+            )
+            Screen.SetupSecurity -> SetupSecurityPane(
+                state = state,
+                onEnableBiometric = onEnableBiometricSeal,
+                onCompletePassword = onCompleteOnboardingPassword,
+                onSkipPassword = onSkipOnboardingPassword,
+                onClearError = onClearFormError,
+                onOpenLegacyRecovery = onOpenLegacyRecovery,
+            )
+            Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword, onOpenLegacyRecovery)
+            else -> {}
         }
         if (tabbed) {
             EuPillTabBar(
@@ -465,7 +422,7 @@ fun AppScreen(
         }
         if (sheet != Sheet.None && sheetsAllowed) {
             Box(Modifier.fillMaxSize()) {
-                SheetScrim(onDismiss = { sheet = Sheet.None }) {
+                EuSheetHost(onDismiss = { sheet = Sheet.None }) {
                     when (val s = sheet) {
                         is Sheet.Picker -> PickerSheet(
                             items = state.items,
@@ -599,7 +556,7 @@ fun AppScreen(
         }
         if (state.legacyRecoverySheetOpen) {
             Box(Modifier.fillMaxSize()) {
-                SheetScrim(onDismiss = onCloseLegacyRecovery) {
+                EuSheetHost(onDismiss = onCloseLegacyRecovery) {
                     LegacyRecoveryMigrationSheet(
                         code = state.legacyRecoveryCodeRevealed,
                         paths = state.legacyRecoveryFiles,
@@ -615,7 +572,7 @@ fun AppScreen(
         }
         if (state.vaultImportPrompt) {
             Box(Modifier.fillMaxSize()) {
-                SheetScrim(onDismiss = onCancelVaultImport) {
+                EuSheetHost(onDismiss = onCancelVaultImport) {
                     ImportVaultSheet(
                         overwriting = state.screen != Screen.Setup,
                         onConfirm = onConfirmVaultImport,
@@ -626,7 +583,7 @@ fun AppScreen(
         }
         state.itemLeasePrompt?.let { prompt ->
             Box(Modifier.fillMaxSize()) {
-                SheetScrim(onDismiss = onDismissItemLeasePrompt) {
+                EuSheetHost(onDismiss = onDismissItemLeasePrompt) {
                     RevokeItemLeasesSheet(
                         prompt = prompt,
                         onRevoke = { onRevokeItemLeases(prompt.vaultItemId) },
