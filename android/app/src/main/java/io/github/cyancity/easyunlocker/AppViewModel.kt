@@ -88,6 +88,13 @@ internal fun otherGatewayUnboundReason(names: List<String>): String =
     if (names.isEmpty()) UNBOUND_REASON else "这台手机在网关「${names.joinToString("、")}」上的授权已失效，已上锁"
 
 /**
+ * 改自动上锁的那道闸：改严（或选同一档）随时可以；改宽松、包括改回「直到关闭 App」，
+ * 必须刚按过指纹（[via] 由界面在指纹通过后传进来）。返回 null = 放行，否则是被拒的提示文案。
+ */
+internal fun autoLockBlockedReason(from: AutoLockTimeout, to: AutoLockTimeout, via: String): String? =
+    if (to.isLooserThan(from) && via != ApprovalPolicy.VIA_BIOMETRIC) "放宽自动上锁要先验一次指纹" else null
+
+/**
  * 锁库时界面上要清掉的东西：条目、正在编辑的表单、一次性配对码、加入链接、租约与落盘记录、
  * 待输恢复码的导入提示。三条锁库路径（手动 / 自动 / 远端）都走这里，不各清各的。
  */
@@ -1922,8 +1929,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(sound = value)
     }
 
-    fun setAutoLock(value: AutoLockTimeout) {
+    /** 改严随时可以；改宽松（含改回直到关闭 App）必须刚按过指纹，[via] 由界面在指纹通过后传进来。 */
+    fun setAutoLock(value: AutoLockTimeout, via: String = ApprovalPolicy.VIA_NONE) {
         if (!repo.isUnlocked()) return
+        autoLockBlockedReason(_state.value.autoLock, value, via)?.let { reason ->
+            _state.value = _state.value.copy(toast = reason)
+            return
+        }
         VaultSession.autoLock.timeout = value
         prefs.autoLock = value
         _state.value = _state.value.copy(autoLock = value)
