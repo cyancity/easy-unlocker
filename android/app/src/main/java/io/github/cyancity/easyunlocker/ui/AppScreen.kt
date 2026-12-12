@@ -161,7 +161,8 @@ fun AppScreen(
     val vaultShown = state.screen == Screen.Vault
     val fullBleed = vaultShown || state.screen == Screen.Item || state.screen == Screen.Edit ||
         state.screen == Screen.Pending || state.screen == Screen.Approved || state.screen == Screen.Settings ||
-        state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail
+        state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail ||
+        state.screen == Screen.Devices || state.screen == Screen.Pair || state.screen == Screen.Pairings
     val showBiometricBanner = VaultAuthFlow.shouldShowBiometricSealBanner(
         isUnlocked = state.screen != Screen.Setup && state.screen != Screen.Unlock,
         isOnboarding = state.screen == Screen.SetupSecurity,
@@ -286,6 +287,35 @@ fun AppScreen(
                 onPassword = { sheet = Sheet.Password },
             )
         }
+        if (state.screen == Screen.Devices) {
+            DevicesPane(
+                state = state,
+                onBack = { onGo(Screen.Settings) },
+                onAdd = onCreatePairCode,
+                onScan = { onGo(Screen.Scan) },
+                onRenew = onRenewDevice,
+                onRename = { pairingId, device -> sheet = Sheet.DeviceRename(pairingId, device) },
+                onRevoke = onRevokeDevice,
+                onDismissCode = onClearPairCode,
+                onGenerateJoinLink = onGenerateJoinLink,
+                onDeleteJoinLink = onDeleteJoinLink,
+                onOpenLeases = onOpenLeases,
+                onToast = onToast,
+            )
+        }
+        if (state.screen == Screen.Pair) {
+            PairPane({ onGo(Screen.Pairings) }, onPair, state.formError, busy = state.loading)
+        }
+        if (state.screen == Screen.Pairings) {
+            PairingsPane(
+                state = state,
+                onAdd = { onGo(Screen.Pair) },
+                onSwitch = onSwitchGateway,
+                onOpenPending = onSwitchToPending,
+                onMenu = { id -> sheet = Sheet.GatewayMenu(id) },
+                onBack = { onGo(Screen.Settings) },
+            )
+        }
         if (state.screen == Screen.Leases) {
             LeasesPane(
                 state = state,
@@ -376,20 +406,7 @@ fun AppScreen(
                     onBack = { onGo(Screen.Devices) },
                     onCode = onPairOffer,
                 )
-                Screen.Devices -> DevicesPane(
-                    state = state,
-                    onBack = { onGo(Screen.Settings) },
-                    onAdd = onCreatePairCode,
-                    onScan = { onGo(Screen.Scan) },
-                    onRenew = onRenewDevice,
-                    onRename = { pairingId, device -> sheet = Sheet.DeviceRename(pairingId, device) },
-                    onRevoke = onRevokeDevice,
-                    onDismissCode = onClearPairCode,
-                    onGenerateJoinLink = onGenerateJoinLink,
-                    onDeleteJoinLink = onDeleteJoinLink,
-                    onOpenLeases = onOpenLeases,
-                    onToast = onToast,
-                )
+                Screen.Devices -> {}
                 Screen.Leases -> {}
                 Screen.DiskWrites -> {}
                 Screen.DiskWriteDetail -> {}
@@ -401,15 +418,8 @@ fun AppScreen(
                     onConfirm = onConfirmImport,
                     onCancel = onCancelImport,
                 )
-                Screen.Pair -> PairPane({ onGo(Screen.Pairings) }, onPair, state.formError)
-                Screen.Pairings -> PairingsPane(
-                    state = state,
-                    onAdd = { onGo(Screen.Pair) },
-                    onSwitch = onSwitchGateway,
-                    onOpenPending = onSwitchToPending,
-                    onMenu = { id -> sheet = Sheet.GatewayMenu(id) },
-                    onBack = { onGo(Screen.Settings) },
-                )
+                Screen.Pair -> {}
+                Screen.Pairings -> {}
                 Screen.History -> HistoryPane(state.history, onOpen = onOpenHistory) { onGo(Screen.Settings) }
                 Screen.HistoryDetail -> {
                     val entry = state.history.firstOrNull { it.requestId == state.openHistoryId }
