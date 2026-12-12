@@ -158,7 +158,7 @@ func saveRevocableLeases(
 // Reporting errors warn to stderr without failing the completed file write
 // (the Broker's 30s unconfirmed fallback alarm covers missed reports).
 func reportDiskWriteAudit(settings cli.Settings, requestID, target, envKey string) {
-	_, _ = reportDiskWriteAuditResult(settings, requestID, target, envKey)
+	_ = reportDiskWriteAuditResult(settings, requestID, target, envKey)
 }
 
 // reportDiskWriteAuditResult is reportDiskWriteAudit plus an honest success
