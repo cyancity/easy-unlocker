@@ -357,3 +357,42 @@ func TestDecisionJSONRejectsExplicitEmptyDecisionKind(t *testing.T) {
 		t.Fatalf("absent decision_kind rejected: %v", err)
 	}
 }
+
+// TestPutPayloadCrossEndFixtureVector pins the exact Go wire shape that the
+// Android PutProtocolTest decodes (same literal there). If either side
+// drifts (field name, encoding, version), one of the two tests goes red.
+func TestPutPayloadCrossEndFixtureVector(t *testing.T) {
+	payload := PutPayload{
+		Version:       PutPayloadVersion,
+		Kind:          PutPayloadKind,
+		Item:          "OPENAI_API_KEY",
+		Aliases:       []string{"oai"},
+		Category:      PutCategoryAPI,
+		Field:         FieldPassword,
+		Value:         "sk-fixture-value",
+		CreatedAt:     1700000000,
+		OnConflict:    PutConflictFail,
+		Origin:        "agent-put",
+		SealPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	}
+	raw, err := EncodePutPayload(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"v":2,"kind":"put","item":"OPENAI_API_KEY","aliases":["oai"],"category":"api","field":"password","value":"sk-fixture-value","created_at":1700000000,"on_conflict":"fail","origin":"agent-put","seal_public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}`
+	if string(raw) != want {
+		t.Fatalf("wire shape drifted:\n got %s\nwant %s", raw, want)
+	}
+	decoded, err := DecodePutPayload([]byte(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Version != 2 || decoded.SealPublicKey != payload.SealPublicKey || decoded.Value != payload.Value {
+		t.Fatalf("decoded fixture mismatch: %+v", decoded)
+	}
+	// v1 payloads (no seal binding) must be rejected explicitly by version.
+	v1 := strings.Replace(want, `"v":2`, `"v":1`, 1)
+	if _, err := DecodePutPayload([]byte(v1)); err == nil {
+		t.Fatal("v1 payload accepted, want explicit version rejection")
+	}
+}
