@@ -43,6 +43,7 @@ import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.BundleWire
+import io.github.cyancity.easyunlocker.data.IcuRomanizer
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultField
@@ -111,6 +112,7 @@ class MainActivity : FragmentActivity() {
         )
         requestNotifyPermission()
         Notifications.ensureChannel(this)
+        IcuRomanizer.warmUp()
         if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) {
             window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         }
