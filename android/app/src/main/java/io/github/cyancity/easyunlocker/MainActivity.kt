@@ -147,7 +147,9 @@ class MainActivity : FragmentActivity() {
                     },
                 )
             }
-            UnlockerTheme(darkTheme = dark, reduceMotion = reduce) {
+            // 省电模式下玻璃全换实色（设计：降级做法）。
+            val powerSave = getSystemService(android.os.PowerManager::class.java)?.isPowerSaveMode == true
+            UnlockerTheme(darkTheme = dark, reduceMotion = reduce, reduceTransparency = powerSave) {
                 val state by vm.state.collectAsState()
                 LaunchedEffect(state.incoming) {
                     if (state.incoming) buzzIncoming()
