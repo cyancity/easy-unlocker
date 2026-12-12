@@ -65,11 +65,30 @@ class ItemMetaTest {
         assertEquals("\"user\"", withP["purpose_source"])
         assertEquals("\"OpenAI\"", withP["vendor"])
         assertEquals("[]", withP["usages"])
+        // 清空：原来有的键写成空串，不删（删了会被同步合并从远端旧值补回来，审查 P1-4）。
         val cleared = ItemMeta.withPurpose(withP, "")
-        assertEquals(extra, cleared)
+        assertEquals(extra + mapOf("purpose" to "\"\"", "purpose_short" to "\"\"", "purpose_source" to "\"\""), cleared)
+        assertEquals("", ItemMeta.of(item("x", cleared)).purpose)
+        assertEquals("", ItemMeta.of(item("x", cleared)).listPurpose)
+        // 原来就没有用途，清空不加键。
+        assertEquals(extra, ItemMeta.withPurpose(extra, ""))
         val sorted = ItemMeta.withSortLetter(extra, 'C')
         assertEquals("\"C\"", sorted["sort_letter"])
-        assertEquals(extra, ItemMeta.withSortLetter(sorted, null))
+        val auto = ItemMeta.withSortLetter(sorted, null)
+        assertEquals(extra + ("sort_letter" to "\"\""), auto)
+        assertEquals(null, ItemMeta.of(item("x", auto)).sortLetter)
+        assertEquals(extra, ItemMeta.withSortLetter(extra, null))
+    }
+
+    /** 审查 P2-4：多行 purpose_short 折成一行；标点开头的 purpose 不再切出空串。 */
+    @Test fun listPurposeIsOneLineAndNeverEmptyForRealText() {
+        val multi = ItemMeta.of(item("x", mapOf("purpose_short" to "\"给面板\\n  助手用\"")))
+        assertEquals("给面板 助手用", multi.listPurpose)
+        assertEquals("备份脚本用", ItemMeta.firstSentence("。备份脚本用。别处不用"))
+        assertEquals("备份脚本用", ItemMeta.firstSentence("  ！？备份脚本用"))
+        assertEquals(". 开头的说明", ItemMeta.firstSentence(". 开头的说明"))
+        assertEquals(".env 里的那把", ItemMeta.firstSentence(".env 里的那把"))
+        assertEquals("", ItemMeta.firstSentence("。。"))
     }
 
     @Test fun expiryDays() {

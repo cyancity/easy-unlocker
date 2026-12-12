@@ -85,34 +85,74 @@ import java.util.Locale
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
-/** 列表里的一行：条目 + 解析好的元数据 + 排序首字母。 */
+/** 列表里的一行：条目 + 解析好的元数据 + 排序首字母。搜索字段和过期天数建行时就算好。 */
 data class VaultRow(
     val item: VaultItem,
     val meta: ItemMeta,
     val display: String,
     val glyph: String,
-    val waiting: Boolean,
 ) {
-    /** 搜索：名字、title、变量名、用途、类别名、别名，不区分大小写。 */
-    fun matches(q: String): Boolean {
-        if (q.isEmpty()) return true
-        val hay = listOf(item.name, meta.title, meta.varName, meta.purpose, meta.purposeShort, meta.category.label, meta.category.short) + item.aliases
-        return hay.any { it.lowercase(Locale.ROOT).contains(q) }
-    }
+    private val hay: List<String> =
+        (listOf(item.name, meta.title, meta.varName, meta.purpose, meta.purposeShort, meta.category.label, meta.category.short) + item.aliases)
+            .map { it.lowercase(Locale.ROOT) }
+
+    /** 离过期几天；按下、滚动重组时不再重新解析日期。跨过零点要等条目变了才重算，列表只用它挂 30 天内的标签。 */
+    val days: Long? = meta.daysToExpiry()
+
+    /** 搜索：名字、title、变量名、用途、类别名、别名，不区分大小写。[q] 已经是小写。 */
+    fun matches(q: String): Boolean = q.isEmpty() || hay.any { it.contains(q) }
 }
 
-fun buildVaultRows(items: List<VaultItem>, pending: List<PendingRequest>, romanizer: Romanizer): List<LetterEntry<VaultRow>> {
-    val waitingNames = pending.flatMap { r -> listOf(r.item) + r.items.map { it.item } }
+/** 待批准请求点到的名字（单条 item 和批量 items），小写。列表和详情页共用。 */
+fun pendingItemNames(pending: List<PendingRequest>): Set<String> =
+    pending.flatMap { r -> listOf(r.item) + r.items.map { it.item } }
         .filter { it.isNotBlank() }
         .map { it.lowercase(Locale.ROOT) }
         .toSet()
-    return items.map { item ->
-        val meta = ItemMeta.of(item)
-        val display = ItemMeta.displayName(item)
-        val names = (listOf(item.name, meta.varName) + item.aliases).map { it.lowercase(Locale.ROOT) }
-        val row = VaultRow(item, meta, display, SortLetters.tileGlyph(display), names.any { it in waitingNames })
-        LetterEntry(row, display, SortLetters.letterFor(display, meta.sortLetter, romanizer), SortLetters.sortKey(display, romanizer))
+
+/** 这条凭据会不会被 [names] 里的某个请求点到：名字、变量名、别名都算。 */
+fun isRequested(item: VaultItem, meta: ItemMeta, names: Set<String>): Boolean =
+    names.isNotEmpty() && (listOf(item.name, meta.varName) + item.aliases).any { it.isNotBlank() && it.lowercase(Locale.ROOT) in names }
+
+fun buildVaultEntry(item: VaultItem, romanizer: Romanizer): LetterEntry<VaultRow> {
+    val meta = ItemMeta.of(item)
+    val display = ItemMeta.displayName(item)
+    val key = SortLetters.key(display, meta.sortLetter, romanizer)
+    return LetterEntry(VaultRow(item, meta, display, SortLetters.tileGlyph(display)), display, key.letter, key.sortKey)
+}
+
+fun buildVaultRows(items: List<VaultItem>, romanizer: Romanizer): List<LetterEntry<VaultRow>> = items.map { buildVaultEntry(it, romanizer) }
+
+/**
+ * 按条目内容缓存建好的行（审查 P1-6）：同步回来只有几条变了时，只给变了的那几条重新解析元数据、转拼音。
+ * 只在主线程用。
+ */
+class VaultRowCache(private val romanizer: Romanizer) {
+    private var cache: Map<VaultItem, LetterEntry<VaultRow>> = emptyMap()
+
+    /** 测试用：上一次 [build] 新算了几条。 */
+    var lastBuilt: Int = 0
+        private set
+
+    fun build(items: List<VaultItem>): List<LetterEntry<VaultRow>> {
+        val next = HashMap<VaultItem, LetterEntry<VaultRow>>(items.size * 2)
+        var built = 0
+        val out = items.map { item ->
+            (cache[item] ?: buildVaultEntry(item, romanizer).also { built++ }).also { next[item] = it }
+        }
+        cache = next
+        lastBuilt = built
+        return out
     }
+}
+
+/** 列表行右侧的有效期标签：30 天内才挂。和详情页同一套措辞：今天到期写「今天过期」，过了用 danger。 */
+internal fun expiryChip(days: Long?): Pair<String, Tone>? = when {
+    days == null -> null
+    days < 0 -> "已过期" to Tone.Danger
+    days == 0L -> "今天过期" to Tone.Warn
+    days <= 30 -> "$days 天过期" to Tone.Warn
+    else -> null
 }
 
 /**
@@ -139,15 +179,21 @@ fun VaultPane(
     var catKey by rememberSaveable { mutableStateOf<String?>(null) }
     val category = CredCategory.fromKey(catKey)
     var barH by remember { mutableStateOf(0.dp) }
-    val rows = remember(state.items, state.pending, romanizer) { buildVaultRows(state.items, state.pending, romanizer) }
+    // 整库的行只跟着条目变；待批准每几秒轮询一次，只重算「在等批准」那一小块（审查 P1-6）。
+    val rowCache = remember(romanizer) { VaultRowCache(romanizer) }
+    val rows = remember(state.items, rowCache) { rowCache.build(state.items) }
+    val waitingIds = remember(rows, state.pending) {
+        val names = pendingItemNames(state.pending)
+        if (names.isEmpty()) emptySet() else rows.filter { isRequested(it.value.item, it.value.meta, names) }.map { it.value.item.id }.toSet()
+    }
     val byCat = remember(rows) { rows.groupingBy { it.value.meta.category }.eachCount() }
     val q = query.trim().lowercase(Locale.ROOT)
-    val inCat = if (category == null) rows else rows.filter { it.value.meta.category == category }
-    val filtered = inCat.filter { it.value.matches(q) }
+    val filtered = remember(rows, category, q) {
+        rows.filter { (category == null || it.value.meta.category == category) && it.value.matches(q) }
+    }
     val groups = remember(filtered) { LetterGrouping.group(filtered) }
-    val counts = groups.associate { it.letter to it.entries.size }
     val model = remember(groups, q.isEmpty()) {
-        IndexBarModel(if (q.isEmpty()) SortLetters.ALL else groups.map { it.letter }, counts)
+        IndexBarModel(if (q.isEmpty()) SortLetters.ALL else groups.map { it.letter }, groups.associate { it.letter to it.entries.size })
     }
     val empty = state.items.isEmpty()
     val loading = state.loading && empty
@@ -197,6 +243,7 @@ fun VaultPane(
                     listState = listState,
                     notices = notices,
                     groups = groups,
+                    waitingIds = waitingIds,
                     total = filtered.size,
                     query = query,
                     rowEndPad = if (showIndex) 44.dp else EuDimens.page,
@@ -250,6 +297,7 @@ private fun VaultList(
     listState: LazyListState,
     notices: List<@Composable () -> Unit>,
     groups: List<LetterGroup<VaultRow>>,
+    waitingIds: Set<String>,
     total: Int,
     query: String,
     rowEndPad: Dp,
@@ -277,8 +325,11 @@ private fun VaultList(
                 drawRoundRect(c.surface, Offset(0f, top), Size(size.width, size.height - top + r), CornerRadius(r, r))
             },
     ) {
+        // 最后一条提示下面留 12dp 再接白底；这段空隙放在提示里，不放进会吸顶的组头（审查 P2-6.1）。
         notices.forEachIndexed { i, n ->
-            item(key = "notice-$i") { Box(Modifier.padding(start = EuDimens.page, end = rowEndPad, top = 12.dp)) { n() } }
+            item(key = "notice-$i") {
+                Box(Modifier.padding(start = EuDimens.page, end = rowEndPad, top = 12.dp, bottom = if (i == notices.lastIndex) 12.dp else 0.dp)) { n() }
+            }
         }
         if (groups.isEmpty()) {
             item(key = surfaceKey) {
@@ -290,25 +341,21 @@ private fun VaultList(
         }
         groups.forEachIndexed { gi, g ->
             stickyHeader(key = if (gi == 0) surfaceKey else "h-${g.letter}") {
-                val topPad = if (gi == 0 && notices.isNotEmpty()) 12.dp else 0.dp
-                Column {
-                    if (topPad > 0.dp) Spacer(Modifier.height(topPad))
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(32.dp)
-                            .background(c.surface, if (gi == 0) RoundedCornerShape(topStart = EuDimens.rSurface, topEnd = EuDimens.rSurface) else RoundedCornerShape(0.dp))
-                            .padding(horizontal = EuDimens.page)
-                            .clearAndSetSemantics { },
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        Text(g.letter.toString(), style = Eu.t.small.copy(fontWeight = FontWeight.SemiBold), color = c.muted)
-                    }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(32.dp)
+                        .background(c.surface, if (gi == 0) RoundedCornerShape(topStart = EuDimens.rSurface, topEnd = EuDimens.rSurface) else RoundedCornerShape(0.dp))
+                        .padding(horizontal = EuDimens.page)
+                        .clearAndSetSemantics { },
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(g.letter.toString(), style = Eu.t.small.copy(fontWeight = FontWeight.SemiBold), color = c.muted)
                 }
             }
             g.entries.forEachIndexed { i, e ->
                 item(key = e.value.item.id) {
-                    EntryRow(e.value, divider = i > 0, endPad = rowEndPad, onClick = { onOpen(e.value.item.id) })
+                    EntryRow(e.value, waiting = e.value.item.id in waitingIds, divider = i > 0, endPad = rowEndPad, onClick = { onOpen(e.value.item.id) })
                 }
             }
         }
@@ -326,12 +373,12 @@ private fun VaultList(
 
 /** 列表行：类别方块 | 名字 + 用途 | 可选状态小标签。分隔线从文字起点开始。 */
 @Composable
-fun EntryRow(row: VaultRow, divider: Boolean, endPad: Dp, onClick: () -> Unit) {
+fun EntryRow(row: VaultRow, waiting: Boolean, divider: Boolean, endPad: Dp, onClick: () -> Unit) {
     val c = Eu.c
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val purpose = row.meta.listPurpose
-    val days = row.meta.daysToExpiry()
+    val expiry = expiryChip(row.days)
     Row(
         Modifier
             .fillMaxWidth()
@@ -360,9 +407,8 @@ fun EntryRow(row: VaultRow, divider: Boolean, endPad: Dp, onClick: () -> Unit) {
             )
         }
         when {
-            row.waiting -> StatusChip("在等批准", Tone.Warn, EuIcons.Clock)
-            days != null && days < 0 -> StatusChip("已过期", Tone.Warn, EuIcons.Alert)
-            days != null && days <= 30 -> StatusChip("$days 天过期", Tone.Warn, EuIcons.Alert)
+            waiting -> StatusChip("在等批准", Tone.Warn, EuIcons.Clock)
+            expiry != null -> StatusChip(expiry.first, expiry.second, EuIcons.Alert)
         }
     }
 }

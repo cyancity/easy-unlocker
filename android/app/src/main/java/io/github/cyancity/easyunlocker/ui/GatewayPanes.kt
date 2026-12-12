@@ -15,6 +15,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -229,7 +230,8 @@ fun DevicesPane(
         }
         // 设备属于各自的网关：一台一组，看全再决定撤销哪条。本机那台只在当前网关单独标出
         // （续期 / 登出这台只对当前网关有意义），别的网关一律按普通行列出。
-        state.pairings.forEach { pairing ->
+        // 网关、设备都按 id 包 key：刷新后列表挪位，确认态不会落到别的设备上（审查 P1-1）。
+        state.pairings.forEach { pairing -> key(pairing.id) {
             val devices = state.devicesByPairing[pairing.id].orEmpty()
             val error = state.devicesErrorByPairing[pairing.id]
             val isActive = pairing.id == activeId
@@ -243,15 +245,17 @@ fun DevicesPane(
                 else -> CardBox {
                     val self = if (isActive) devices.firstOrNull { it.current } else null
                     if (self != null) {
-                        SelfDeviceRow(self, onRenew, { onRename(pairing.id, self) }, { onRevoke(pairing.id, self) })
+                        key(self.id) { SelfDeviceRow(self, onRenew, { onRename(pairing.id, self) }, { onRevoke(pairing.id, self) }) }
                     }
                     devices.filterNot { it.id == self?.id }.forEachIndexed { i, device ->
-                        if (self != null || i > 0) Hair()
-                        ExternalDeviceRow(device, { onRename(pairing.id, device) }, { onRevoke(pairing.id, device) })
+                        key(device.id) {
+                            if (self != null || i > 0) Hair()
+                            ExternalDeviceRow(device, { onRename(pairing.id, device) }, { onRevoke(pairing.id, device) })
+                        }
                     }
                 }
             }
-        }
+        } }
     }
 }
 
@@ -351,7 +355,7 @@ private fun SelfDeviceRow(device: PairedDevice, onRenew: () -> Unit, onRename: (
             EuButton("改名", onRename, style = BtnStyle.Text)
             Box(Modifier.weight(1f))
             // 登出这台：原地确认，照旧要第二下。
-            InlineConfirm("登出这台", "确认登出", onLogout)
+            InlineConfirm("登出这台", "确认登出", onLogout, resetKey = device.id)
         }
     }
 }
@@ -370,7 +374,7 @@ private fun ExternalDeviceRow(device: PairedDevice, onRename: () -> Unit, onRevo
             Text(deviceMeta(device), style = Eu.t.small, color = c.muted)
         }
         EuButton("改名", onRename, style = BtnStyle.Text)
-        InlineConfirm("撤销", "确认撤销", onRevoke)
+        InlineConfirm("撤销", "确认撤销", onRevoke, resetKey = device.id)
     }
 }
 
@@ -407,13 +411,14 @@ fun JoinLinkCard(
                 }, copyLabel = if (copied) "已复制" else "复制")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     EuButton("轮换", { onGenerate(true) }, icon = EuIcons.Refresh)
-                    InlineConfirm("作废", "确认作废", onDelete)
+                    InlineConfirm("作废", "确认作废", onDelete, resetKey = joinLinkUrl)
                 }
             } else {
                 EuButton("生成加入链接", { onGenerate(false) }, style = BtnStyle.Soft, icon = EuIcons.Link, wide = true)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     EuButton("轮换链接", { onGenerate(true) }, style = BtnStyle.Text)
-                    EuButton("作废现有链接", onDelete, style = BtnStyle.TextDanger)
+                    // 重开 App 后链接不在内存里，这里是常态：作废同样要点两次（审查 P1-2）。
+                    InlineConfirm("作废现有链接", "确认作废", onDelete, resetKey = joinLinkUrl)
                 }
             }
         }
