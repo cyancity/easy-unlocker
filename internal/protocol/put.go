@@ -23,7 +23,11 @@ const (
 	// MaxPutAliases 是单条写入最多携带的别名数。
 	MaxPutAliases = 8
 
-	PutPayloadVersion = 1
+	// PutPayloadVersion 2 binds seal_public_key into the sealed payload.
+	// Approvers (desktop and Android) require v2 and reject v1 payloads
+	// explicitly, so an old CLI fails closed instead of being silently
+	// processed without receipt-key binding.
+	PutPayloadVersion = 2
 	PutPayloadKind    = "put"
 
 	PutCategoryLogin = "login"
@@ -239,8 +243,9 @@ func (p PutPayload) Validate() error {
 	if err := validateNoControl(p.Origin, "origin", 128); err != nil {
 		return err
 	}
-	// Optional at the schema layer for stored-payload compatibility; approvers
-	// enforce presence+match as policy (see desktop/android put processors).
+	// Desktop and Android approvers enforce presence+match against the outer
+	// request seal_public_key as policy before any write; the schema layer
+	// only bounds the field so stored v2 payloads remain decodable.
 	return validateNoControl(p.SealPublicKey, "seal_public_key", 128)
 }
 
