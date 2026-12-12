@@ -237,7 +237,7 @@ func TestCaptureBridgeRejectsBrowserHeadersAndBadNonce(t *testing.T) {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden || bridge.ErrorCode() != ErrCodeBridgeRejected {
+	if resp.StatusCode != http.StatusForbidden || bridge.ErrorCode() != ErrCodeCaptureRejected {
 		t.Fatalf("Origin header status=%d err=%q", resp.StatusCode, bridge.ErrorCode())
 	}
 
