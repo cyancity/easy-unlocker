@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,13 +32,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,8 +64,8 @@ import io.github.cyancity.easyunlocker.data.ItemMeta
 import io.github.cyancity.easyunlocker.data.SortLetters
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
-import kotlinx.coroutines.delay
 import java.time.LocalDate
+import kotlinx.coroutines.delay
 
 /** 详情页底部那句：跟着自动上锁设置走；调试包没设 FLAG_SECURE，就不说「已屏蔽截屏」。 */
 fun lockFooterText(autoLock: AutoLockTimeout, secureScreen: Boolean): String {
@@ -126,6 +127,8 @@ fun ItemScreen(
             Column(
                 Modifier
                     .fillMaxSize()
+                    // 原地改用途时软键盘弹起，滚动区缩到键盘上面，输入框和「保存用途」不被挡（审查 P1-3）。
+                    .imePadding()
                     .verticalScroll(rememberScrollState())
                     .padding(start = EuDimens.page, end = EuDimens.page, top = barH + 12.dp, bottom = navBottom + 28.dp),
             ) {
@@ -133,7 +136,7 @@ fun ItemScreen(
                 if (state.vaultSyncFailed && state.paired) {
                     Notice(Tone.Warn, "没连上同步网关", Modifier.padding(bottom = 12.dp), body = "这是这台手机上的副本，可以照常复制。", icon = EuIcons.Offline)
                 }
-                val waiting = remember(state.pending, item) { pendingFor(state, item) }
+                val waiting = remember(state.pending, item, meta) { pendingFor(state, item, meta) }
                 if (waiting != null) {
                     Notice(
                         Tone.Warn,
@@ -171,10 +174,9 @@ fun ItemScreen(
     }
 }
 
-private fun pendingFor(state: UiState, item: VaultItem) = state.pending.firstOrNull { req ->
-    val n = req.item.trim().lowercase()
-    n == item.name.lowercase() || item.aliases.any { it.lowercase() == n }
-}
+/** 和列表的「在等批准」同一套匹配：单条和批量请求、名字、变量名、别名都算（审查 P2-1）。 */
+private fun pendingFor(state: UiState, item: VaultItem, meta: ItemMeta) =
+    state.pending.firstOrNull { req -> isRequested(item, meta, pendingItemNames(listOf(req))) }
 
 @Composable
 private fun DetailHead(item: VaultItem, meta: ItemMeta) {
@@ -556,20 +558,40 @@ private fun HoldButton(description: String, holdMod: Modifier, modifier: Modifie
 
 /**
  * 详情页「用途」小节：全文 + 来源小标签 + 「改用途」；点了原地变输入框。
- * 保存走 [onSave]（外面要先过强指纹，改已有条目每次都要）。
+ * 保存走 [onSave]（外面要先过强指纹，改已有条目每次都要）。等条目里的用途真变成刚写的那句才收起输入框：
+ * 指纹取消或写失败时还停在编辑态，草稿不丢（审查 P2-2）。
  */
 @Composable
 fun PurposeSection(meta: ItemMeta, onSave: (String) -> Unit) {
     val c = Eu.c
     var editing by rememberSaveable { mutableStateOf(false) }
-    var draft by rememberSaveable(meta.purpose) { mutableStateOf(meta.purpose) }
+    var draft by rememberSaveable { mutableStateOf(meta.purpose) }
+    var saving by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(meta.purpose) {
+        if (saving != null && meta.purpose == saving) {
+            saving = null
+            editing = false
+        }
+    }
     DetailSection("用途") {
         Column(Modifier.padding(18.dp)) {
             if (editing) {
                 EuTextField(draft, { draft = it }, placeholder = "一句话写清这条是干嘛的，会显示在列表里", multiline = true)
                 Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End)) {
-                    EuButton("取消", { draft = meta.purpose; editing = false })
-                    EuButton("保存用途", { onSave(draft); editing = false }, icon = EuIcons.Check)
+                    EuButton("取消", { draft = meta.purpose; saving = null; editing = false })
+                    EuButton(
+                        "保存用途",
+                        {
+                            val text = draft.trim()
+                            if (text == meta.purpose) {
+                                editing = false
+                            } else {
+                                saving = text
+                                onSave(draft)
+                            }
+                        },
+                        icon = EuIcons.Check,
+                    )
                 }
             } else {
                 val text = meta.purpose
