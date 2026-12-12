@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -62,6 +61,7 @@ func NewCaptureBridge(expectedOrigin, mode string, timeout time.Duration) (*Capt
 		return nil, err
 	}
 	b.core = core
+	core.start()
 	return b, nil
 }
 
@@ -134,11 +134,9 @@ func validCaptureBody(body []byte) bool {
 		utf8.Valid(body) && bytes.IndexByte(body, 0) < 0
 }
 
-func (b *CaptureBridge) reject(w http.ResponseWriter, status int, code string) {
-	b.core.mu.Lock()
-	b.core.closeForErrorLocked(code)
-	b.core.mu.Unlock()
-	b.core.writeAndShutdown(w, status, []byte(fmt.Sprintf(`{"error_code":%q}`, code)))
+func captureRejectBody(body []byte, status int, code string) bridgeValidationResult {
+	ClearBytes(body)
+	return bridgeValidationError(status, code, true)
 }
 
 func (b *CaptureBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -147,63 +145,38 @@ func (b *CaptureBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !b.core.validateTransport(w, r) {
 		return
 	}
-	if !b.core.checkNonce(w, r, maxCaptureAuthFailures, ErrCodeCaptureRejected) {
-		return
-	}
-	if r.ContentLength > protocol.MaxPutPlaintextBytes {
-		b.reject(w, http.StatusRequestEntityTooLarge, ErrCodeCaptureTooLarge)
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, protocol.MaxPutPlaintextBytes+1))
-	if err != nil {
-		ClearBytes(body)
-		b.reject(w, http.StatusBadRequest, ErrCodeCaptureRejected)
-		return
-	}
-	if len(body) > protocol.MaxPutPlaintextBytes {
-		ClearBytes(body)
-		b.reject(w, http.StatusRequestEntityTooLarge, ErrCodeCaptureTooLarge)
-		return
-	}
-
-	meta, err := decodeCaptureMetadata(r.Header.Get("X-EasyGet-Capture-Meta"))
-	if err != nil || meta.Mode != b.mode || meta.MatchCount != 1 {
-		ClearBytes(body)
-		b.reject(w, http.StatusForbidden, ErrCodeCaptureRejected)
-		return
-	}
-	observed, err := ValidateFillOrigin(meta.ObservedOrigin)
-	if err != nil || observed != b.expectedOrigin {
-		ClearBytes(body)
-		b.reject(w, http.StatusForbidden, ErrCodeOriginMismatch)
-		return
-	}
-	if meta.Filename != "" && ValidateMountFilename(meta.Filename) != nil {
-		ClearBytes(body)
-		b.reject(w, http.StatusForbidden, ErrCodeCaptureRejected)
-		return
-	}
-	if !validCaptureBody(body) {
-		ClearBytes(body)
-		b.reject(w, http.StatusForbidden, ErrCodeCaptureRejected)
-		return
-	}
-
-	b.core.mu.Lock()
-	if b.core.consumed || b.core.closed {
-		code := b.core.errCode
-		if code == "" {
-			code = ErrCodeCaptureRejected
+	body, readErr := io.ReadAll(io.LimitReader(r.Body, protocol.MaxPutPlaintextBytes+1))
+	consumed := b.core.validateAndConsume(w, r, maxCaptureAuthFailures, ErrCodeCaptureRejected, func() bridgeValidationResult {
+		if readErr != nil {
+			return captureRejectBody(body, http.StatusBadRequest, ErrCodeCaptureRejected)
 		}
-		b.core.mu.Unlock()
+		if len(body) > protocol.MaxPutPlaintextBytes {
+			return captureRejectBody(body, http.StatusRequestEntityTooLarge, ErrCodeCaptureTooLarge)
+		}
+		meta, err := decodeCaptureMetadata(r.Header.Get("X-EasyGet-Capture-Meta"))
+		if err != nil || meta.Mode != b.mode || meta.MatchCount != 1 {
+			return captureRejectBody(body, http.StatusForbidden, ErrCodeCaptureRejected)
+		}
+		observed, err := ValidateFillOrigin(meta.ObservedOrigin)
+		if err != nil || observed != b.expectedOrigin {
+			return captureRejectBody(body, http.StatusForbidden, ErrCodeOriginMismatch)
+		}
+		if meta.Filename != "" && ValidateMountFilename(meta.Filename) != nil {
+			return captureRejectBody(body, http.StatusForbidden, ErrCodeCaptureRejected)
+		}
+		if !validCaptureBody(body) {
+			return captureRejectBody(body, http.StatusForbidden, ErrCodeCaptureRejected)
+		}
+		b.data = body
+		b.meta = meta
+		return bridgeValidationOK()
+	})
+	if !consumed {
+		// If the request never reached direction validation (bad nonce or an
+		// already-closed bridge), the body is still owned locally and must not
+		// survive the failed attempt. Validation failures are already zeroized.
 		ClearBytes(body)
-		writeJSONError(w, http.StatusGone, code)
 		return
 	}
-	b.data = body
-	b.meta = meta
-	b.core.consumed = true
-	b.core.closed = true
-	b.core.mu.Unlock()
 	b.core.writeAndShutdown(w, http.StatusOK, []byte(`{"status":"captured"}`))
 }
