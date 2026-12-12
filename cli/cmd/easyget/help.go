@@ -216,7 +216,10 @@ MCP (Model Context Protocol)
   messages only; diagnostics go to stderr. Tools: credentials_list (item names,
   aliases, cache freshness, active lease metadata), credentials_request
   (opaque single-use handles; lease-first, phone approval for the rest),
-  credentials_exec (argv-only execution, no shell, output secret-redacted),
+  credentials_exec (argv-only execution, no shell, minimal child env, output
+  secret-redacted; approving exec with a credential approves that command's
+  access to it — the refusal list and redaction only reduce accidental
+  leakage, there is no sandbox),
   credentials_write_file (delivery=file, one phone approval, disk-write audit),
   credentials_put (file/env sources only, never a value argument), and
   credentials_fill (loopback-bridge fill into an agent-opened page). No tool
