@@ -177,68 +177,72 @@ func TestFillBridgePostCommitCloseDoesNotCloseActiveResponse(t *testing.T) {
 	}
 }
 
-// TestFillBridgeCommittedResponseDrainsBeyondShutdownDeadline is the
-// deterministic guard for the writeAndShutdown drain window: with an 8 MiB
-// secret the handler-side zeroization plus transfer exceed the old 200ms
-// Shutdown deadline, so reverting the deadline to 200ms truncates the
-// chunked tail here deterministically, while the current generous window
-// lets the committed response drain intact.
-func TestFillBridgeCommittedResponseDrainsBeyondShutdownDeadline(t *testing.T) {
-	if testing.Short() {
-		t.Skip("large loopback response regression test")
-	}
-	secret := strings.Repeat("c9", 4<<20) // 8 MiB
-	bridge, err := NewFillBridge("https://example.com", []byte(secret), 30*time.Second)
+// TestBrowserBridgeShutdownDrainWindowKeepsActiveHandlerResponse is the
+// deterministic guard for the writeAndShutdown drain window. The handler
+// writes a committed response and then blocks (simulating slow post-write
+// cleanup that keeps the connection StateActive). A client that waits
+// longer than the old 200ms drain deadline but well under the current
+// window must still receive the complete response: reverting the deadline
+// to 200ms force-closes the connection here deterministically, without
+// depending on payload size or machine speed.
+func TestBrowserBridgeShutdownDrainWindowKeepsActiveHandlerResponse(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	ready := make(chan struct{})
+	var core *browserBridgeCore
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(ready)
+		core.writeAndShutdown(w, http.StatusOK, []byte(`{"status":"ok"}`))
+		<-release
+	})
+	var err error
+	core, err = newBrowserBridgeCore("/probe", handler, 30*time.Second, 30*time.Second, ErrCodeBridgeTimeout, ErrCodeBridgeRejected, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer bridge.Close()
+	core.start()
+	defer func() {
+		unblock()
+		core.shutdownListener()
+	}()
 
-	conn, err := net.DialTimeout("tcp4", bridge.Addr(), time.Second)
+	conn, err := net.DialTimeout("tcp4", core.addr, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	body := `{"observed_origin":"https://example.com","element_type":"password","match_count":1}`
-	req, err := http.NewRequest(http.MethodPost, bridge.URL(), strings.NewReader(body))
-	if err != nil {
+	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-EasyGet-Nonce", bridge.Nonce())
-	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+	req, err := http.NewRequest(http.MethodPost, core.URL(), strings.NewReader("{}"))
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := req.Write(conn); err != nil {
 		t.Fatal(err)
 	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for !bridge.core.Consumed() {
-		if time.Now().After(deadline) {
-			t.Fatal("consume did not commit")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not start")
 	}
-	bridge.core.onTimeout()
+	// Outlast the old 200ms drain deadline while the handler is still
+	// active, then let it finish and drain.
+	time.Sleep(600 * time.Millisecond)
+	unblock()
 
 	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
 	if err != nil {
-		t.Fatalf("committed response cut before drain: %v", err)
+		t.Fatalf("response cut by shutdown drain deadline: %v", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status=%d, want 200", resp.StatusCode)
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, resp.Body); err != nil {
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
 		t.Fatalf("response body truncated: %v", err)
 	}
-	wantPayload := marshalSecretJSONBytes([]byte(secret))
-	wantSum := sha256.Sum256(wantPayload)
-	ClearBytes(wantPayload)
-	if got := h.Sum(nil); !strings.EqualFold(fmt.Sprintf("%x", got), fmt.Sprintf("%x", wantSum)) {
-		t.Fatal("response body hash mismatch")
+	if resp.StatusCode != http.StatusOK || string(body) != `{"status":"ok"}` {
+		t.Fatalf("status=%d body=%s, want complete committed response", resp.StatusCode, body)
 	}
 }
 
