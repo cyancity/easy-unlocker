@@ -33,7 +33,7 @@ func testVaultFixture() *vault {
 	}
 }
 
-func TestApproveEndToEndRejectsSignWithoutDeciding(t *testing.T) {
+func TestApproveSignRequiresFreshPasswordWithoutDeciding(t *testing.T) {
 	key, err := boxpayload.Generate()
 	if err != nil {
 		t.Fatal(err)
@@ -65,12 +65,13 @@ func TestApproveEndToEndRejectsSignWithoutDeciding(t *testing.T) {
 	defer srv.Close()
 
 	app := &App{
-		cfg:   config{BrokerURL: srv.URL, Token: "approver-tok", Role: "approver"},
-		vault: testVaultFixture(),
+		cfg:    config{BrokerURL: srv.URL, Token: "approver-tok", Role: "approver"},
+		vault:  testVaultFixture(),
+		cached: vaultCache{Wrap: mustTestWrapJSON(testVaultFixture().key, testVaultPassword)},
 	}
 	err = app.Approve("req-sign-1", "my-ca", "secret")
-	if err == nil || !strings.Contains(err.Error(), "SSH") {
-		t.Fatalf("Approve(sign) = %v, want SSH sign rejection error", err)
+	if err == nil || !strings.Contains(err.Error(), "重新输入库密码") {
+		t.Fatalf("Approve(sign) = %v, want fresh-password rejection error", err)
 	}
 	if decideCount.Load() != 0 {
 		t.Fatalf("decision endpoint called %d times for sign request, want 0", decideCount.Load())
@@ -134,7 +135,7 @@ func TestPendingDecodesDeliveryTargetLeaseAndItems(t *testing.T) {
 	}
 }
 
-func TestApproveSingleItemLeaseEncodingAndRejectsFileDelivery(t *testing.T) {
+func TestApproveSingleItemLeaseEncodingAndFileDeliveryRequiresFreshPassword(t *testing.T) {
 	key, err := boxpayload.Generate()
 	if err != nil {
 		t.Fatal(err)
@@ -196,12 +197,16 @@ func TestApproveSingleItemLeaseEncodingAndRejectsFileDelivery(t *testing.T) {
 	defer srv.Close()
 
 	app := &App{
-		cfg:   config{BrokerURL: srv.URL, Token: "approver-tok", Role: "approver"},
-		vault: testVaultFixture(),
+		cfg:    config{BrokerURL: srv.URL, Token: "approver-tok", Role: "approver"},
+		vault:  testVaultFixture(),
+		cached: vaultCache{Wrap: mustTestWrapJSON(testVaultFixture().key, testVaultPassword)},
 	}
 
-	if err := app.Approve("req-eph-lease", "", ""); err != nil {
-		t.Fatalf("Approve(ephemeral+lease): %v", err)
+	if err := app.Approve("req-eph-lease", "", ""); err == nil || !strings.Contains(err.Error(), "重新输入库密码") {
+		t.Fatalf("Approve(ephemeral+lease) without fresh password = %v, want fresh-password rejection", err)
+	}
+	if err := app.ApproveConfirmed("req-eph-lease", "", "", 7200, testVaultPassword); err != nil {
+		t.Fatalf("ApproveConfirmed(ephemeral+lease): %v", err)
 	}
 	plainEph, err := boxpayload.Open(key, "req-eph-lease", envelopes["req-eph-lease"])
 	if err != nil {
@@ -217,14 +222,24 @@ func TestApproveSingleItemLeaseEncodingAndRejectsFileDelivery(t *testing.T) {
 
 	for _, rid := range []string{"req-file-reject", "req-empty-delivery-reject"} {
 		err := app.Approve(rid, "", "")
-		if err == nil || !strings.Contains(err.Error(), "落盘") {
-			t.Fatalf("Approve(%s) = %v, want file-delivery rejection", rid, err)
+		if err == nil || !strings.Contains(err.Error(), "重新输入库密码") {
+			t.Fatalf("Approve(%s) without fresh password = %v, want fresh-password rejection", rid, err)
 		}
 		mu.Lock()
 		_, decided := envelopes[rid]
 		mu.Unlock()
 		if decided {
-			t.Fatalf("decision endpoint was called for rejected file request %s", rid)
+			t.Fatalf("decision endpoint was called for unconfirmed file request %s", rid)
+		}
+		if err := app.ApproveConfirmed(rid, "", "", leaseUnchosen, testVaultPassword); err != nil {
+			t.Fatalf("ApproveConfirmed(%s): %v", rid, err)
+		}
+		plain, err := boxpayload.Open(key, rid, envelopes[rid])
+		if err != nil {
+			t.Fatalf("Open(%s): %v", rid, err)
+		}
+		if string(plain) != "sk-fixture-secret" {
+			t.Fatalf("file delivery envelope plain = %q, want fixture secret", plain)
 		}
 	}
 }
@@ -620,22 +635,22 @@ const signHtml = sandbox.pendingCard({
   request_id: "r-sign", item: "prod-ca", mode: "sign", purpose: "ssh login",
   requester: "dev@host", ssh_user: "ubuntu", cert_ttl: 300, expires_at: "2026-12-10T12:00:00Z"
 }, []);
-if (signHtml.includes("approve-btn") || signHtml.includes("req-alt")) {
-  throw new Error("sign card must not render approve button or alt selector: " + signHtml);
+if (!signHtml.includes("approve-btn") || !signHtml.includes("req-alt") || !signHtml.includes("approve-password") || !signHtml.includes("deny-btn")) {
+  throw new Error("sign card must render approve button, CA selector, password confirm and deny button: " + signHtml);
 }
-if (!signHtml.includes("SSH 签名请求请在手机上批准") || !signHtml.includes("deny-btn")) {
-  throw new Error("sign card missing phone-only notice or deny button: " + signHtml);
+if (signHtml.includes("请在手机上批准")) {
+  throw new Error("sign card must not claim phone-only approval: " + signHtml);
 }
 
 const fileHtml = sandbox.pendingCard({
   request_id: "r-file", item: "WEBHOOK_SECRET", mode: "write", purpose: "bridge",
   delivery: "file", target: "/srv/app/.env", lease_ttl: 7200, requester: "agent@host", expires_at: "2026-12-10T12:00:00Z"
 }, []);
-if (!fileHtml.includes("file-delivery") || !fileHtml.includes("落盘写入") || !fileHtml.includes("/srv/app/.env") || !fileHtml.includes("落盘写入请求请在手机上批准") || !fileHtml.includes("deny-btn")) {
-  throw new Error("file delivery card missing risk markers, target path, or phone-only notice: " + fileHtml);
+if (!fileHtml.includes("file-delivery") || !fileHtml.includes("落盘写入") || !fileHtml.includes("/srv/app/.env") || !fileHtml.includes("approve-btn") || !fileHtml.includes("approve-password") || !fileHtml.includes("deny-btn")) {
+  throw new Error("file delivery card missing risk markers, target path, approve button or password confirm: " + fileHtml);
 }
-if (fileHtml.includes("approve-btn") || fileHtml.includes("req-alt") || fileHtml.includes("免批租约") || fileHtml.includes("2 小时")) {
-  throw new Error("file delivery card must not render approve button or lease labels: " + fileHtml);
+if (fileHtml.includes("请在手机上批准") || fileHtml.includes("免批租约") || fileHtml.includes("2 小时")) {
+  throw new Error("file delivery card must not claim phone-only approval or lease labels: " + fileHtml);
 }
 
 const ephHtml = sandbox.pendingCard({
@@ -652,7 +667,7 @@ const bundleHtml = sandbox.pendingCard({
   items: [{ env: "OPENAI_API_KEY", item: "openai" }, { env: "DEPLOY_KEY", item: "deploy", field: "note" }],
   expires_at: "2026-12-10T12:00:00Z"
 }, []);
-if (bundleHtml.includes("approve-btn") || !bundleHtml.includes("OPENAI_API_KEY = openai") || !bundleHtml.includes("DEPLOY_KEY = deploy") || !bundleHtml.includes("15 分钟")) {
+if (!bundleHtml.includes("approve-btn") || !bundleHtml.includes("approve-password") || !bundleHtml.includes("OPENAI_API_KEY = openai") || !bundleHtml.includes("DEPLOY_KEY = deploy") || !bundleHtml.includes("15 分钟")) {
   throw new Error("bundle card mismatch: " + bundleHtml);
 }
 

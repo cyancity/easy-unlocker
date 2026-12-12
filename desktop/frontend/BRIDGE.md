@@ -37,6 +37,7 @@
 | bioAvailable | `BiometricAvailable` | 无 | bool | 只要有 bioEnable 就当可用 |
 | bioEnable | `EnableBiometricUnlock` | 无 | 无 | 跳过 Windows Hello 这一步 |
 | approveLease | `ApproveWithLease` | requestID, item, field, leaseTTL（秒，0 = 仅这次；可吊销请求只能取卡片 `lease_options` 里的档位） | 无；可吊销且 >0 时后端生成 32 位小写十六进制 `lease_id`，同时写进 E2E 密封的 `BundlePayload` 和 `lease_grants` | 审批卡不显示免认证时长，照旧调 `Approve`（可吊销请求只放这一次） |
+| approveConfirmed | `ApproveConfirmed` | requestID, item, field, leaseTTL（秒，-1 = 不选时长），password（刚输入的库密码） | 无；落盘、SSH 签名、会签出租约（结果租约 >0）的批准必须走这条，后端在封包前复验密码包裹，无密码包裹 fail-closed；前端在这些卡上渲染密码框，选租约 >0 时才显示 | 后端不支持时密码框点击批准会报错并提示，卡片仍可拒绝 |
 | leases | `Leases` | 无 | `[{id, device_id, device_name, item, vault_item, field, mode, created_at, expires_at, last_used_at, use_count}]`（永不含 `broker_share`） | 设备页不显示「已授权租约」 |
 | revokeLease | `RevokeLease` | id（32 位小写十六进制） | 实际吊销条数 | 同 leases |
 | revokeDeviceLeases | `RevokeDeviceLeases` | deviceID | 实际吊销条数（设备本身不撤销） | 同 leases |
@@ -46,8 +47,8 @@
 
 ## 待批卡片（`Pending` 每条的 `card`）
 
-`kind`、`title`、`delivery_kind`（memory 或 disk）、`target`、`lease_ttl`、`bundle_items`、`approvable`、`block_reason`、`highlights`。
-可吊销租约（第三期）新增：`revocable`（仅不落盘的单条请求且请求带 `lease_mode="revocable"` 时为 true）、
+`kind`、`title`、`delivery_kind`（memory 或 disk）、`target`、`lease_ttl`、`bundle_items`、`approvable`、`block_reason`、`highlights`、`requires_fresh_password`（落盘、SSH 签名、带租约的批量/老式租约批准须先输库密码走 `ApproveConfirmed`）。
+可吊销租约（第三期）新增：`revocable`（仅不落盘的单条或批量请求且请求带 `lease_mode="revocable"` 时为 true）、
 `lease_options[{ttl, label}]`（`0` 仅这次、`7200`、`28800`、`2592000`，只给不超过请求方上限的档位）。
 落盘请求（`delivery != "ephemeral"`）、SSH 签名、`#items` 永远没有 `lease_options`；前端只认整数秒档位，文字按秒数重算。
 

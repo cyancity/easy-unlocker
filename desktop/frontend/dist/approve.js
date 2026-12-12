@@ -47,6 +47,7 @@ function normalizeCard(r) {
       items: bundleItems,
       approvable: !!c.approvable,
       blockReason: String(c.block_reason || ""),
+      requiresFreshPassword: !!c.requires_fresh_password,
     };
   }
   const mode = (r.mode || "").trim().toLowerCase();
@@ -68,15 +69,16 @@ function normalizeCard(r) {
   const leaseTtl = deliveryKind === "memory" && r.lease_ttl > 0 ? +r.lease_ttl : 0;
   const title = kind === "bundle" ? "批量请求（#bundle）" : kind === "item_list" ? "条目清单" : trimmedItem;
   const reasons = {
-    sign: "SSH 签名请求请在手机上批准",
     unknown_mode: "桌面端不支持该请求模式，请在手机上批准",
-    bundle: "批量请求请在 Android 上批准",
     malformed: "保留条目名格式不规范，已拒绝批准",
   };
   let blockReason = reasons[kind] || "";
-  if (!blockReason && kind === "single" && deliveryKind === "disk") {
-    blockReason = "落盘写入请求请在手机上批准";
+  if (!blockReason && kind === "bundle" && deliveryKind === "disk") {
+    blockReason = "包含落盘标记的批量请求不允许批准";
   }
+  const requiresFreshPassword = kind === "sign"
+    || (kind === "single" && deliveryKind === "disk")
+    || ((kind === "bundle" || kind === "single") && deliveryKind === "memory" && leaseTtl > 0);
   return {
     kind,
     title,
@@ -88,6 +90,7 @@ function normalizeCard(r) {
     items: Array.isArray(r.items) ? r.items : [],
     approvable: !blockReason,
     blockReason,
+    requiresFreshPassword: !blockReason && requiresFreshPassword,
   };
 }
 
@@ -104,6 +107,11 @@ function pendingCard(r, freshIds) {
   const leaseLabel = isEphemeral ? fmtLeaseTtl(card.leaseTtl) : "";
   const leasePick = card.revocable && card.leaseOptions.length > 1 && B.has("approveLease");
   const items = card.items;
+  const leaseDefault = leasePick ? card.leaseTtl : 0;
+  const showPw = card.requiresFreshPassword || leaseDefault > 0;
+  const pwInput = (showPw || leasePick)
+    ? `<input type="password" class="input approve-password" placeholder="输入库密码确认" aria-label="输入解锁密码确认" autocomplete="current-password"${showPw ? "" : " hidden"}>`
+    : "";
 
   const metaParts = [
     `<div><dt>来源</dt><dd class="mono">${esc(r.requester || "?")}</dd></div>`,
@@ -114,11 +122,11 @@ function pendingCard(r, freshIds) {
     if (r.cert_ttl > 0) metaParts.push(`<div><dt>证书有效期</dt><dd>${esc(fmtLeaseTtl(r.cert_ttl))}</dd></div>`);
   } else if (!isItemsReq && !isUnsupportedMode && !isMalformedReq) {
     if (isFileDelivery) {
-      metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">落盘写入（会留在本机磁盘，请在手机上批准）</dd></div>`);
+      metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">落盘写入（会留在本机磁盘）</dd></div>`);
     } else if (isEphemeral) {
       metaParts.push(`<div><dt>交付方式</dt><dd class="ok">不落盘（仅交给子进程）</dd></div>`);
     } else {
-      metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">非临时交付（请在手机上处理）</dd></div>`);
+      metaParts.push(`<div><dt>交付方式</dt><dd class="danger-text">非临时交付</dd></div>`);
     }
     if (card.target) {
       metaParts.push(`<div><dt>目标路径</dt><dd class="mono">${esc(card.target)}</dd></div>`);
@@ -174,10 +182,27 @@ function pendingCard(r, freshIds) {
          <button type="button" class="btn primary approve-btn">${ic("check")}批准并放出</button>
          <button type="button" class="btn quiet danger deny-btn">拒绝</button>
        </div>`
+    : isSignReq
+    ? `<div class="req-actions">
+         <button type="button" class="btn primary approve-btn">${ic("check")}签发证书</button>
+         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
+         <button type="button" class="linkbtn alt-toggle">换一条当 CA</button>
+         ${pwInput}
+       </div>
+       <div class="req-alt" hidden>
+         <select class="approve-item" aria-label="选哪条当 CA"></select>
+       </div>`
+    : isBundleReq
+    ? `<div class="req-actions">
+         <button type="button" class="btn primary approve-btn">${ic("check")}批准并放出</button>
+         <button type="button" class="btn quiet danger deny-btn">拒绝</button>
+         ${pwInput}
+       </div>`
     : `<div class="req-actions">
          <button type="button" class="btn primary approve-btn">${ic("check")}批准并放出</button>
          <button type="button" class="btn quiet danger deny-btn">拒绝</button>
          <button type="button" class="linkbtn alt-toggle">换一条条目</button>
+         ${pwInput}
        </div>
        <div class="req-alt" hidden>
          <select class="approve-item" aria-label="选哪条条目"></select>
@@ -191,7 +216,7 @@ function pendingCard(r, freshIds) {
     freshIds.includes(r.request_id) ? "fresh" : "",
     isFileDelivery ? "file-delivery" : "",
   ].filter(Boolean).join(" ");
-  return `<article class="${cardClasses}" data-rid="${esc(r.request_id)}" data-exp="${esc(r.expires_at)}" data-ttl="${ttl}">
+  return `<article class="${cardClasses}" data-rid="${esc(r.request_id)}" data-exp="${esc(r.expires_at)}" data-ttl="${ttl}" data-fresh="${card.requiresFreshPassword ? "1" : "0"}" data-lease="${card.leaseTtl || 0}">
     <div class="req-top">
       <span class="req-item">${esc(card.title)}</span>
       <span class="req-ttl">${ic("clock")}<span data-countdown></span></span>
@@ -226,6 +251,8 @@ function bindCard(card, list) {
         x.classList.toggle("active", x === b);
         x.setAttribute("aria-checked", String(x === b));
       });
+      const pw = card.querySelector(".approve-password");
+      if (pw) pw.hidden = !(card.dataset.fresh === "1" || Number(b.dataset.lease) > 0);
     };
   });
   card.querySelector(".approve-btn")?.addEventListener("click", async (e) => {
@@ -233,9 +260,17 @@ function bindCard(card, list) {
     const item = alt && !alt.hidden ? alt.querySelector(".approve-item").value : "";
     const field = alt && !alt.hidden ? alt.querySelector(".seg-btn.active").dataset.field : (card.dataset.fieldDefault || "secret");
     const lease = leaseSeg ? Number(leaseSeg.querySelector('[aria-checked="true"]')?.dataset.lease || 0) : null;
+    const pwInput = card.querySelector(".approve-password");
+    const needsPw = !!pwInput && !pwInput.hidden;
+    const password = pwInput ? pwInput.value : "";
+    if (pwInput) pwInput.value = "";
     btn.disabled = true;
     try {
-      if (lease === null) await call("Approve", rid, item, field);
+      if (needsPw) {
+        const confirmedLease = lease !== null ? lease : (r.card?.kind === "bundle" || r.item === "#bundle" ? Number(card.dataset.lease || 0) : -1);
+        await call("ApproveConfirmed", rid, item, field, confirmedLease, password);
+      }
+      else if (lease === null) await call("Approve", rid, item, field);
       else await call("ApproveWithLease", rid, item, field, lease);
       toast(lease > 0 ? `已放行 ${item || r.item}，${fmtLeaseTtl(lease)}内免认证` : `已放行 ${item || r.item}`);
       card.remove();
@@ -295,7 +330,7 @@ async function renderPending(freshIds = []) {
   const key = list.map((r) => [
     r.request_id, r.item, r.mode, r.delivery, r.target, r.lease_ttl, (r.items || []).length,
     r.card?.kind || "", r.card?.delivery_kind || "", r.card?.approvable ? "1" : "0", r.card?.block_reason || "", r.card?.lease_ttl || 0,
-    r.lease_mode || "", r.card?.revocable ? "1" : "0", (r.card?.lease_options || []).length,
+    r.lease_mode || "", r.card?.revocable ? "1" : "0", (r.card?.lease_options || []).length, r.card?.requires_fresh_password ? "1" : "0",
   ].join(":")).join("|");
   if (!list.length) {
     wrap.innerHTML = `<div class="empty inline"><div><div class="ico">${ic("shield")}</div><h2>现在没有等待批准的请求</h2>

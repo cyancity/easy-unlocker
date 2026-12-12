@@ -367,6 +367,7 @@
     BiometricAvailable: () => Promise.resolve(true),
     EnableBiometricUnlock: () => Promise.resolve(),
     ApproveWithLease: (rid, item, field, ttl) => { const i = pending.findIndex((r) => r.request_id === rid); if (i >= 0) pending.splice(i, 1); log.push(["approve-lease", rid, ttl]); return Promise.resolve(); },
+    ApproveConfirmed: (rid, item, field, ttl) => { const i = pending.findIndex((r) => r.request_id === rid); if (i >= 0) pending.splice(i, 1); log.push(["approve-confirmed", rid, ttl]); return Promise.resolve(); },
     Leases: () => Promise.resolve(LEASES.slice()),
     RevokeLease: (id) => { log.push(["revoke-lease", id]); const n = LEASES.length; LEASES = LEASES.filter((l) => l.id !== id); return Promise.resolve(n - LEASES.length); },
     RevokeDeviceLeases: (dev) => { log.push(["revoke-device-leases", dev]); const n = LEASES.length; LEASES = LEASES.filter((l) => l.device_id !== dev); return Promise.resolve(n - LEASES.length); },

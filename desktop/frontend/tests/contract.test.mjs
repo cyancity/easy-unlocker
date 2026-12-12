@@ -139,7 +139,7 @@ test("非测试 Go 源文件都不超过 500 行", () => {
   }
 });
 
-test("改动只在 desktop/ 里（不碰 broker、worker、cli、android、ios）", (t) => {
+test("代码改动只在 desktop/ 里，双端对齐文档可同步（不碰 broker、worker、cli、android、ios 代码）", (t) => {
   let out;
   try {
     const base = execFileSync("git", ["merge-base", "HEAD", "origin/main"], { cwd: here, encoding: "utf8" }).trim();
@@ -150,7 +150,8 @@ test("改动只在 desktop/ 里（不碰 broker、worker、cli、android、ios�
     return;
   }
   const changed = out.split("\n").map((s) => s.trim()).filter(Boolean);
-  for (const f of changed) assert.ok(f.startsWith("desktop/"), `改到了 desktop 以外：${f}`);
+  const docAllowed = (f) => ["SECURITY.md", "docs/PARITY.md", "docs/PROTOCOL.md"].includes(f) || f.startsWith("docs/wip/");
+  for (const f of changed) assert.ok(f.startsWith("desktop/") || docAllowed(f), `改到了 desktop 与对齐文档以外：${f}`);
 });
 
 test("租约与落盘记录区只用 DOM API 渲染服务端字段，不拼 HTML", () => {

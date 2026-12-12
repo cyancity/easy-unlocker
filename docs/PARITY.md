@@ -94,15 +94,15 @@
 | 配对码配对（requester / approver 皆可） | ✅ | 填 broker + 手机上的一次性码；仅 requester 角色同步写入 easyGet 配置，approver 令牌绝不写入 CLI 配置（升级后首次启动自动清理旧残留并弹窗提示） |
 | QR 配对（生成码 + 轮询 offer） | ✅ | 一次性 X25519 密钥对；密封 grant 解出令牌，轮询 2s，5min TTL；手动输码仍兜底 |
 | 发起 write 请求（GUI 当 requester） | ✅ | 批准结果进剪贴板，不落盘 |
-| 待批准轮询 + 批准/拒绝（approver） | ✅ | 3s 轮询；仅允许批准不落盘（`ephemeral`）与 `#items` 请求；落盘请求（`delivery != "ephemeral"`）由 UI 与后端双重拦截、仅允许拒绝并提示在手机上批准；批准卡展示 `delivery`/`target`/`lease_ttl`/`items`；单条不落盘租约封装为 `BundlePayload`；明文库读取全在锁内防锁屏竞态 |
+| 待批准轮询 + 批准/拒绝（approver） | ✅ | 3s 轮询；`ephemeral` 与 `#items` 请求解锁态即可批准；落盘请求（`delivery != "ephemeral"`）、SSH 签名、会签出租约的批准每次必须当场重新输入库密码复验（无密码包裹的库在桌面端 fail-closed 回手机端），对齐手机端每次强确认；含落盘标记的批量请求仍拒绝批准；批准卡展示 `delivery`/`target`/`lease_ttl`/`items`；单条与批量租约均封装为 `BundlePayload`，可吊销租约逐项签发；明文库读取全在锁内防锁屏竞态 |
 | vault 密文同步下载 + 本地解锁 | ✅ | 密码 wrap 先试，恢复码兜底；明文只活内存；`desktop.json` 与 `vault-cache.json` 写入时和启动时均调用 `HardenPrivateFile` 设私有 ACL |
 | 条目浏览 + 复制 | ✅ | 只列名字/形状；值只在复制时过内存 |
 | 设备列表/撤销/改名（approver） | ✅ | |
 | 解除本机配对（登出） | ✅ | 撤销自己 + 清本地配置/vault 缓存 |
 | 单机离线模式 | ✅ | 不配 broker 就只本地——库密文可手动放 `vault-cache.json` |
 | Windows 安装/开始菜单/App Paths/自启动 | ✅ | `scripts/install-desktop.ps1`（可 `-Uninstall`）；单实例锁（二次启动唤起既有窗口）；PerMonitorV2 DPI manifest（`desktop/rsrc_windows_*.syso`） |
-| sign 模式批准 | ❌ | 桌面不签发 SSH 证书；UI 不显示批准按钮，后端 `validateApproveTarget` 拒绝 `mode=="sign"`，仅允许拒绝 |
-| `#bundle` 批量请求护栏 | ✅ | 显示「批量请求请在 Android 上批准」，UI 与后端 `Approve` 双重拦截，仅允许拒绝 |
+| sign 模式批准 | ✅ | 桌面 Go 端在本地签发 OpenSSH 用户证书（选中条目的备注/密码栏是 CA 私钥，证书与手机端 `SshCert.signUser` 同形状，CA 私钥不离开本机内存）；签名批准须当场重输库密码复验 |
+| `#bundle` 批量请求护栏 | ✅ | 桌面可批准 `ephemeral` 批量请求（逐项按请求栏位封包；带租约时须重输库密码，含落盘标记的批量仍拒绝）；iOS 仍显示「批量请求请在 Android 上批准」护栏 |
 | 推送式接入审批（`join-requests`） | ❌ | 仅 Android 支持；桌面不轮询 `join-requests` |
 
 ## 已知问题 TODO（双端通用）

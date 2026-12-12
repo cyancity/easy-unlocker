@@ -2,6 +2,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { launch, openApp, nav, overflowReport, minFontReport, g5Report } from "./lib.mjs";
+import { fileURLToPath } from "node:url";
 
 let browser;
 before(async () => { browser = await launch(); });
@@ -66,7 +67,7 @@ test("复制密钥原地变「已复制」宽度不变，30 秒后清空剪贴�
   await context.clock.install();
   const page = await context.newPage();
   await page.addInitScript(() => { window.__EU_MOCK = { speed: 0.2 }; });
-  await page.addInitScript({ path: new URL("./mock-bridge.js", import.meta.url).pathname });
+  await page.addInitScript({ path: fileURLToPath(new URL("./mock-bridge.js", import.meta.url)) });
   await page.goto(new URL("../dist/index.html", import.meta.url).href);
   await page.clock.runFor(500);
   await page.evaluate(() => navTo("library"));
@@ -273,11 +274,12 @@ test("待批准：可吊销请求给四档免认证时长，默认请求方要�
       },
       {
         request_id: "disk-1", item: "DATABASE_URL", mode: "write", delivery: "file", target: "/srv/.env", ttl: 300, expires_at: exp, requester: "cli",
-        card: { kind: "single", title: "DATABASE_URL", delivery_kind: "disk", target: "/srv/.env", approvable: false, revocable: true, lease_options: opts, block_reason: "落盘写入请求请在手机上批准", highlights: [] },
+        card: { kind: "single", title: "DATABASE_URL", delivery_kind: "disk", target: "/srv/.env", approvable: true, revocable: true, requires_fresh_password: true, lease_options: opts, highlights: [] },
       },
     ];
     window.go.main.App.Pending = async () => pend.slice();
     window.go.main.App.ApproveWithLease = async (rid, item, field, ttl) => { window.__mockLog.push(["approve-lease", rid, ttl]); pend.splice(0, 1); };
+    window.go.main.App.ApproveConfirmed = async (rid, item, field, ttl, pw) => { window.__mockLog.push(["approve-confirmed", rid, ttl, pw]); pend.splice(0, 1); };
     await refreshPending();
   });
   await page.waitForFunction(() => document.querySelectorAll(".req-card").length === 2);
@@ -286,13 +288,17 @@ test("待批准：可吊销请求给四档免认证时长，默认请求方要�
   assert.equal(await card.locator('.lease-opt[aria-checked="true"]').innerText(), "30 天");
   assert.match(await card.innerText(), /仅不写磁盘生效，随时可在「设备」页吊销/);
   assert.equal(await page.locator('.req-card[data-rid="disk-1"] .lease-opt').count(), 0, "落盘请求不许出现租约选择");
-  assert.equal(await page.locator('.req-card[data-rid="disk-1"] .approve-btn').count(), 0);
+  assert.equal(await page.locator('.req-card[data-rid="disk-1"] .approve-btn').count(), 1, "落盘请求在桌面端可以批准");
+  assert.equal(await page.locator('.req-card[data-rid="disk-1"] .approve-password').count(), 1, "落盘请求批准前要重新输入库密码");
   await card.locator('.lease-opt[data-lease="7200"]').click();
   assert.equal(await card.locator('.lease-opt[aria-checked="true"]').count(), 1);
+  assert.equal(await card.locator(".approve-password").isVisible(), true, "选了租约时长要先输库密码确认");
+  await card.locator(".approve-password").fill("test-password");
   await card.locator(".approve-btn").click();
-  await page.waitForFunction(() => window.__mockLog.some((x) => x[0] === "approve-lease"));
-  const log = await page.evaluate(() => window.__mockLog.filter((x) => x[0] === "approve-lease"));
-  assert.deepEqual(log, [["approve-lease", "lease-30d", 7200]]);
+  await page.waitForFunction(() => window.__mockLog.some((x) => x[0] === "approve-confirmed"));
+  const log = await page.evaluate(() => window.__mockLog.filter((x) => x[0] === "approve-confirmed"));
+  assert.deepEqual(log, [["approve-confirmed", "lease-30d", 7200, "test-password"]]);
+  assert.equal(await page.evaluate(() => window.__mockLog.filter((x) => x[0] === "approve-lease").length), 0);
   assert.match(await page.locator("#toast-root").innerText(), /2 小时内免认证/);
   assert.deepEqual(errors, []);
   await context.close();

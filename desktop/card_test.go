@@ -26,6 +26,7 @@ func TestClassifyPendingCard(t *testing.T) {
 		target       string
 		lease        int
 		bundle       int
+		fresh        bool
 		highlightHas []string
 	}{
 		{
@@ -40,7 +41,8 @@ func TestClassifyPendingCard(t *testing.T) {
 			in:           pendingView{Item: "OPENAI_API_KEY", Mode: protocol.ModeWrite, Delivery: protocol.DeliveryFile, Target: " /srv/app/.env "},
 			kind:         kindSingle,
 			delivery:     deliveryDisk,
-			reason:       "落盘写入请求请在手机上批准",
+			approvable:   true,
+			fresh:        true,
 			target:       "/srv/app/.env",
 			highlightHas: []string{"落盘", "/srv/app/.env"},
 		},
@@ -49,29 +51,33 @@ func TestClassifyPendingCard(t *testing.T) {
 			in:           pendingView{Item: "OPENAI_API_KEY"},
 			kind:         kindSingle,
 			delivery:     deliveryDisk,
-			reason:       "落盘写入请求请在手机上批准",
+			approvable:   true,
+			fresh:        true,
 			highlightHas: []string{"落盘", "未指定"},
 		},
 		{
-			name:     "sign mode blocked",
-			in:       pendingView{Item: "my-ca", Mode: protocol.ModeSign, Delivery: protocol.DeliveryEphemeral},
-			kind:     kindSign,
-			delivery: deliveryNone,
-			reason:   "SSH 签名请求请在手机上批准",
+			name:       "sign mode approvable with fresh password",
+			in:         pendingView{Item: "my-ca", Mode: protocol.ModeSign, Delivery: protocol.DeliveryEphemeral},
+			kind:       kindSign,
+			delivery:   deliveryNone,
+			approvable: true,
+			fresh:      true,
 		},
 		{
-			name:     "public key smuggled in write mode is still sign",
-			in:       pendingView{Item: "my-ca", Mode: protocol.ModeWrite, Delivery: protocol.DeliveryEphemeral, PublicKey: "ssh-ed25519 AAAA"},
-			kind:     kindSign,
-			delivery: deliveryNone,
-			reason:   "SSH 签名请求请在手机上批准",
+			name:       "public key smuggled in write mode is still sign",
+			in:         pendingView{Item: "my-ca", Mode: protocol.ModeWrite, Delivery: protocol.DeliveryEphemeral, PublicKey: "ssh-ed25519 AAAA"},
+			kind:       kindSign,
+			delivery:   deliveryNone,
+			approvable: true,
+			fresh:      true,
 		},
 		{
-			name:     "upper case sign with zero width padding is still sign",
-			in:       pendingView{Item: "my-ca", Mode: "\u200bSIGN ", Delivery: protocol.DeliveryEphemeral},
-			kind:     kindSign,
-			delivery: deliveryNone,
-			reason:   "SSH 签名请求请在手机上批准",
+			name:       "upper case sign with zero width padding is still sign",
+			in:         pendingView{Item: "my-ca", Mode: "\u200bSIGN ", Delivery: protocol.DeliveryEphemeral},
+			kind:       kindSign,
+			delivery:   deliveryNone,
+			approvable: true,
+			fresh:      true,
 		},
 		{
 			name:     "unknown mode blocked",
@@ -81,14 +87,24 @@ func TestClassifyPendingCard(t *testing.T) {
 			reason:   "桌面端不支持该请求模式，请在手机上批准",
 		},
 		{
-			name:         "bundle shows items and lease but stays blocked",
+			name:         "bundle shows items and lease and is approvable with fresh password",
 			in:           pendingView{Item: "#bundle", Mode: protocol.ModeWrite, Delivery: protocol.DeliveryEphemeral, Items: bundleItems, LeaseTTL: 7200},
 			kind:         kindBundle,
 			delivery:     deliveryMemory,
-			reason:       "批量请求请在 Android 上批准",
+			approvable:   true,
+			fresh:        true,
 			lease:        7200,
 			bundle:       2,
 			highlightHas: []string{"2 条", "2 小时"},
+		},
+		{
+			name:     "bundle with disk delivery stays blocked",
+			in:       pendingView{Item: "#bundle", Mode: protocol.ModeWrite, Delivery: protocol.DeliveryFile, Target: "/tmp/x", Items: bundleItems},
+			kind:     kindBundle,
+			delivery: deliveryDisk,
+			reason:   "包含落盘标记的批量请求不允许批准",
+			target:   "/tmp/x",
+			bundle:   2,
 		},
 		{
 			name:         "lease on memory single is shown and clamped",
@@ -96,16 +112,18 @@ func TestClassifyPendingCard(t *testing.T) {
 			kind:         kindSingle,
 			delivery:     deliveryMemory,
 			approvable:   true,
+			fresh:        true,
 			lease:        protocol.MaxLeaseTTLSeconds,
 			highlightHas: []string{"8 小时"},
 		},
 		{
-			name:     "lease on disk delivery is ignored",
-			in:       pendingView{Item: "OPENAI_API_KEY", Mode: protocol.ModeWrite, Delivery: protocol.DeliveryFile, Target: "/tmp/x", LeaseTTL: 600},
-			kind:     kindSingle,
-			delivery: deliveryDisk,
-			reason:   "落盘写入请求请在手机上批准",
-			target:   "/tmp/x",
+			name:       "lease on disk delivery is ignored",
+			in:         pendingView{Item: "OPENAI_API_KEY", Mode: protocol.ModeWrite, Delivery: protocol.DeliveryFile, Target: "/tmp/x", LeaseTTL: 600},
+			kind:       kindSingle,
+			delivery:   deliveryDisk,
+			approvable: true,
+			fresh:      true,
+			target:     "/tmp/x",
 		},
 		{
 			name:       "item list is names only and approvable",
@@ -127,6 +145,9 @@ func TestClassifyPendingCard(t *testing.T) {
 			card := classifyPending(tc.in)
 			if card.Kind != tc.kind || card.Delivery != tc.delivery {
 				t.Fatalf("kind/delivery = %q/%q, want %q/%q", card.Kind, card.Delivery, tc.kind, tc.delivery)
+			}
+			if card.RequiresFreshPassword != tc.fresh {
+				t.Fatalf("requires_fresh_password = %v, want %v", card.RequiresFreshPassword, tc.fresh)
 			}
 			if card.Approvable != tc.approvable || card.BlockReason != tc.reason {
 				t.Fatalf("approvable/reason = %v/%q, want %v/%q", card.Approvable, card.BlockReason, tc.approvable, tc.reason)
@@ -184,8 +205,8 @@ func TestPendingCarriesCardForFrontend(t *testing.T) {
 		if !ok {
 			t.Fatalf("card missing: %v", row)
 		}
-		if card["approvable"] != false || card["block_reason"] == "" {
-			t.Fatalf("blocked request card = %v", card)
+		if card["approvable"] != true || card["requires_fresh_password"] != true {
+			t.Fatalf("sign/disk request card must be approvable with fresh password: %v", card)
 		}
 	}
 	disk := decoded[1]["card"].(map[string]any)
