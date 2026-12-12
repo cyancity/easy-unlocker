@@ -15,11 +15,23 @@ import (
 // injected env var (simulating a leaky tool) and exits with a fixed code.
 // EU_MCP_HELPER_MODE=hex|reverse transforms the secret before printing.
 func TestMCPExecHelperProcess(t *testing.T) {
-	if os.Getenv("EU_MCP_HELPER") != "1" {
+	// Activation and mode travel via argv: the exec child environment is
+	// intentionally minimal and does not inherit test markers.
+	helperActive := false
+	helperMode := ""
+	for _, arg := range os.Args {
+		if arg == "EU_MCP_HELPER=1" {
+			helperActive = true
+		}
+		if strings.HasPrefix(arg, "EU_MCP_HELPER_MODE=") {
+			helperMode = strings.TrimPrefix(arg, "EU_MCP_HELPER_MODE=")
+		}
+	}
+	if !helperActive {
 		return
 	}
 	secret := os.Getenv("EU_MCP_TEST_SECRET")
-	switch os.Getenv("EU_MCP_HELPER_MODE") {
+	switch helperMode {
 	case "hex":
 		fmt.Print("hex:" + hex.EncodeToString([]byte(secret)))
 	case "reverse":
@@ -80,7 +92,7 @@ func TestMCPExecApprovalThenLeaseRedactsLeakyChild(t *testing.T) {
 	const secret = "sk-mcp-exec-test-secret"
 	mb := newMockPhase3Broker(t, map[string]string{"OPENAI_API_KEY": secret})
 	h := mcpTestHandler(t, mb.server.URL)
-	argv, _ := json.Marshal([]string{os.Args[0], "-test.run", "^TestMCPExecHelperProcess$", "--", "arg1"})
+	argv, _ := json.Marshal([]string{os.Args[0], "-test.run", "^TestMCPExecHelperProcess$", "--", "EU_MCP_HELPER=1"})
 	args := json.RawMessage(fmt.Sprintf(
 		`{"argv":%s,"bindings":[{"item":"OPENAI_API_KEY","env":"EU_MCP_TEST_SECRET"}],"purpose":"mcp exec test","lease":"30d"}`,
 		string(argv),
@@ -142,7 +154,7 @@ func TestMCPExecWithRefAndMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	argv, _ := json.Marshal([]string{os.Args[0], "-test.run", "^TestMCPExecHelperProcess$", "--", "arg1"})
+	argv, _ := json.Marshal([]string{os.Args[0], "-test.run", "^TestMCPExecHelperProcess$", "--", "EU_MCP_HELPER=1"})
 	// The mount env name matches the helper's file-path env, so the helper
 	// reads and echoes the mounted file (simulating a tool that dumps it).
 	args := json.RawMessage(fmt.Sprintf(
@@ -166,15 +178,15 @@ func TestMCPExecRedactsHexAndReverseEncodings(t *testing.T) {
 	const secret = "sk-mcp-exec-transform-secret"
 	mb := newMockPhase3Broker(t, map[string]string{"OPENAI_API_KEY": secret})
 	h := mcpTestHandler(t, mb.server.URL)
-	argv, _ := json.Marshal([]string{os.Args[0], "-test.run", "^TestMCPExecHelperProcess$", "--", "arg1"})
-	mkArgs := func() json.RawMessage {
+	mkArgs := func(mode string) json.RawMessage {
+		modeArgv, _ := json.Marshal([]string{os.Args[0], "-test.run", "^TestMCPExecHelperProcess$", "--", "EU_MCP_HELPER=1", "EU_MCP_HELPER_MODE=" + mode})
 		return json.RawMessage(fmt.Sprintf(
 			`{"argv":%s,"bindings":[{"item":"OPENAI_API_KEY","env":"EU_MCP_TEST_SECRET"}],"purpose":"mcp transform test","lease":"30d"}`,
-			string(argv),
+			string(modeArgv),
 		))
 	}
 	// First run seeds the lease via a normal approval.
-	if _, err := h.callCredentialsExec(context.Background(), mkArgs()); err != nil {
+	if _, err := h.callCredentialsExec(context.Background(), mkArgs("")); err != nil {
 		t.Fatal(err)
 	}
 	reversed := []rune(secret)
@@ -185,8 +197,7 @@ func TestMCPExecRedactsHexAndReverseEncodings(t *testing.T) {
 		"hex":     hex.EncodeToString([]byte(secret)),
 		"reverse": string(reversed),
 	} {
-		t.Setenv("EU_MCP_HELPER_MODE", mode)
-		res, err := h.callCredentialsExec(context.Background(), mkArgs())
+		res, err := h.callCredentialsExec(context.Background(), mkArgs(mode))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,5 +208,4 @@ func TestMCPExecRedactsHexAndReverseEncodings(t *testing.T) {
 			t.Fatalf("mode=%s expected redaction, got %+v", mode, res)
 		}
 	}
-	t.Setenv("EU_MCP_HELPER_MODE", "")
 }
