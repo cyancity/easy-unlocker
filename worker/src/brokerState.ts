@@ -48,6 +48,7 @@ export interface PendingRecord {
   putPayload?: string;
   leaseTTL?: number;
   leaseMode?: string;
+  commandDisplay?: string;
   deviceId: string;
   deviceName: string;
   /** 租户 = 发起方令牌绑定的 vault_id；pairing token 直发归 "default"。 */

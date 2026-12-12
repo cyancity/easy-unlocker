@@ -155,6 +155,7 @@ var allowedRequestKeys = map[string]bool{
 	"put_payload":     true,
 	"lease_ttl":       true,
 	"lease_mode":      true,
+	"command_display": true,
 }
 
 var allowedBundleItemKeys = map[string]bool{
@@ -188,6 +189,7 @@ func DecodeRequestJSON(raw []byte) (Request, error) {
 		{"request_key", &req.RequestKey},
 		{"put_payload", &req.PutPayload},
 		{"lease_mode", &req.LeaseMode},
+		{"command_display", &req.CommandDisplay},
 	}
 	for _, b := range strBindings {
 		if v, ok := fields[b.key]; ok {
