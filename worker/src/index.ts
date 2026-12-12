@@ -174,6 +174,7 @@ async function handleRequest(request: Request, env: Env, ctx: ExecutionContext):
     putPayload: str(body.put_payload),
     leaseTTL: typeof body.lease_ttl === "number" ? body.lease_ttl : 0,
     leaseMode: str(body.lease_mode).trim(),
+    commandDisplay: str(body.command_display),
     deviceId,
     deviceName,
     tenant,

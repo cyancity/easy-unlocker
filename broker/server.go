@@ -201,6 +201,8 @@ type PendingView struct {
 	DeviceName string                `json:"device_name,omitempty"`
 	// RequestKey 只对 mode=put 的批准端有意义：它是 boxpayload 的绑定 nonce。
 	RequestKey string `json:"request_key,omitempty"`
+	// CommandDisplay 是请求方声明的完整命令展示文本（MCP exec），批准端须原样展示。
+	CommandDisplay string `json:"command_display,omitempty"`
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
@@ -793,9 +795,10 @@ func (s *Server) pendingView(pending *pendingRequest, state string) PendingView 
 		PutPayload:    pending.request.PutPayload,
 		LeaseTTL:      pending.request.LeaseTTL,
 		LeaseMode:     pending.request.LeaseMode,
-		DeviceID:      pending.deviceID,
-		DeviceName:    pending.deviceName,
-		RequestKey:    requestKey,
+		DeviceID:       pending.deviceID,
+		DeviceName:     pending.deviceName,
+		RequestKey:     requestKey,
+		CommandDisplay: pending.request.CommandDisplay,
 	}
 }
 
