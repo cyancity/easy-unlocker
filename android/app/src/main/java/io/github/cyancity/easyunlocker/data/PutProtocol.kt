@@ -18,6 +18,8 @@ data class PutPayload(
     val contentType: String,
     val onConflict: String,
     val origin: String,
+    /** Receipt public key bound into the sealed payload; approver requires it to equal the outer request seal_public_key. */
+    val sealPublicKey: String = "",
 ) {
     val valueBytes: Int get() = value.toByteArray(Charsets.UTF_8).size
 
@@ -59,7 +61,7 @@ object PutProtocol {
     const val MAX_CLOCK_SKEW_SECONDS = 300L
     private const val MAX_SAFE_INTEGER = (1L shl 53) - 1
     private val CATEGORIES = setOf("login", "totp", "api", "token", "db", "key")
-    private val KEYS = setOf("v", "kind", "item", "aliases", "category", "field", "value", "created_at", "filename", "content_type", "on_conflict", "origin")
+    private val KEYS = setOf("v", "kind", "item", "aliases", "category", "field", "value", "created_at", "filename", "content_type", "on_conflict", "origin", "seal_public_key")
 
     fun binding(requestKey: String): String = "easy-unlocker/v1/put/$requestKey"
 
@@ -88,6 +90,7 @@ object PutProtocol {
             contentType = optStrictString(obj, "content_type"),
             onConflict = strictString(obj, "on_conflict"),
             origin = optStrictString(obj, "origin"),
+            sealPublicKey = optStrictString(obj, "seal_public_key"),
         )
         validate(payload)
         return payload
@@ -115,6 +118,7 @@ object PutProtocol {
         validateNoControl(p.contentType, "content_type", 128)
         require(p.onConflict == CONFLICT_FAIL || p.onConflict == CONFLICT_SKIP || p.onConflict == CONFLICT_OVERWRITE) { "on_conflict is invalid" }
         validateNoControl(p.origin, "origin", 128)
+        validateNoControl(p.sealPublicKey, "seal_public_key", 128)
     }
 
     /** Approval-side freshness check in addition to shape validation. */
