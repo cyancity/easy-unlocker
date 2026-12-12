@@ -54,8 +54,8 @@ func (h *easygetMCPHandler) callCredentialsWriteFile(ctx context.Context, argume
 	} else if err := cli.WriteSecret(targetPath, value); err != nil {
 		return mcpWriteFileResult{}, err
 	}
-	reportDiskWriteAudit(h.settings, resp.RequestID, targetPath, envKey)
-	return mcpWriteFileResult{Status: "written", TargetPath: targetPath, AuditReported: true}, nil
+	auditReported := reportDiskWriteAuditResult(h.settings, resp.RequestID, targetPath, envKey)
+	return mcpWriteFileResult{Status: "written", TargetPath: targetPath, AuditReported: auditReported}, nil
 }
 
 func parseMCPWriteFileArguments(raw json.RawMessage) (item, field, targetPath, envKey, purpose string, err error) {
@@ -253,7 +253,9 @@ func parseMCPPutArguments(raw json.RawMessage) (mcpPutInput, string, bool, error
 	if value, present := fields["delete_source"]; present {
 		switch strings.TrimSpace(string(value)) {
 		case "true":
-			deleteSource = true
+			// MCP must never become a confused-deputy deleter of arbitrary
+			// files: source removal stays a human/CLI decision.
+			return input, "", false, errors.New("credentials_put delete_source is not available via MCP; remove the source yourself after a confirmed store")
 		case "false":
 		default:
 			return input, "", false, errors.New("credentials_put delete_source must be a boolean")
@@ -311,20 +313,52 @@ func parseMCPPutArguments(raw json.RawMessage) (mcpPutInput, string, bool, error
 		if path == "" || len(path) > 1024 || envName != "" {
 			return input, "", false, errors.New("credentials_put source kind=file requires only path")
 		}
-		return input, path, deleteSource, nil
+		confined, cerr := mcpPutConfinedPath(path)
+		if cerr != nil {
+			return input, "", false, cerr
+		}
+		return input, confined, deleteSource, nil
 	case "env":
 		envName = strings.TrimSpace(envName)
 		if envName == "" || path != "" || protocol.ValidateEnvName(envName) != nil {
 			return input, "", false, errors.New("credentials_put source kind=env requires only a valid env_name")
 		}
-		if deleteSource {
-			return input, "", false, errors.New("credentials_put delete_source only applies to file sources")
+		if !strings.HasPrefix(envName, "EU_MCP_") {
+			return input, "", false, errors.New("credentials_put env sources must use the EU_MCP_ prefix (no reading arbitrary MCP-process environment variables)")
 		}
 		input.envName = envName
 		return input, "", false, nil
 	default:
 		return input, "", false, errors.New("credentials_put source kind must be \"file\" or \"env\"")
 	}
+}
+
+// mcpPutConfinedPath restricts file sources to the MCP working directory
+// (symlinks resolved on the directory), so credentials_put cannot be used as
+// a confused deputy to read arbitrary files outside the agent's workspace.
+func mcpPutConfinedPath(path string) (string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", errors.New("credentials_put cannot resolve the working directory")
+	}
+	evalCwd, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		evalCwd = cwd
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", errors.New("credentials_put source path is invalid")
+	}
+	evalDir, err := filepath.EvalSymlinks(filepath.Dir(absPath))
+	if err != nil {
+		return "", errors.New("credentials_put source directory cannot be resolved")
+	}
+	resolved := filepath.Join(evalDir, filepath.Base(absPath))
+	rel, err := filepath.Rel(evalCwd, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("credentials_put file source must be inside the MCP working directory")
+	}
+	return resolved, nil
 }
 
 func mcpCredentialsWriteFileTool() cli.MCPTool {
@@ -350,7 +384,7 @@ func mcpCredentialsPutTool() cli.MCPTool {
 	return cli.MCPTool{
 		Name: "credentials_put",
 		Description: "Store a credential into the vault (new items auto-add with a phone audit push; overwrites need phone biometric approval). " +
-			"There is deliberately no value field: the secret is read from a local file or an environment variable only. Brand-new items never need approval; on_conflict defaults to fail.",
+			"There is deliberately no value field: the secret is read from a file inside the MCP working directory or an EU_MCP_-prefixed environment variable only, and MCP never deletes the source. Brand-new items never need approval; on_conflict defaults to fail.",
 		InputSchema: map[string]any{
 			"type":                 "object",
 			"additionalProperties": false,
@@ -373,7 +407,7 @@ func mcpCredentialsPutTool() cli.MCPTool {
 				"filename":      map[string]any{"type": "string"},
 				"content_type":  map[string]any{"type": "string"},
 				"on_conflict":   map[string]any{"type": "string", "enum": []string{"fail", "skip", "overwrite"}},
-				"delete_source": map[string]any{"type": "boolean", "description": "File sources only: best-effort erase+remove the source after confirmed stored."},
+				"delete_source": map[string]any{"type": "boolean", "description": "Must be false/absent via MCP: source deletion is never performed by credentials_put."},
 				"purpose":       map[string]any{"type": "string"},
 			},
 		},

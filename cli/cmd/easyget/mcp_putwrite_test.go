@@ -137,26 +137,30 @@ func newMCPPutFakeBroker(t *testing.T) *mcpPutFakeBroker {
 	return f
 }
 
-func TestMCPutFileSourceStoresAndDeletesSource(t *testing.T) {
+func TestMCPutFileSourceStoresWithinWorkspace(t *testing.T) {
 	const secret = `{"project_id":"mcp-put-test"}`
 	fb := newMCPPutFakeBroker(t)
 	h := mcpTestHandler(t, fb.server.URL)
-	source := filepath.Join(t.TempDir(), "google-services.json")
+	// MCP file sources are confined to the working directory.
+	wsDir, err := os.MkdirTemp(".", "mcpputtest-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(wsDir) })
+	source := filepath.Join(wsDir, "google-services.json")
 	if err := os.WriteFile(source, []byte(secret), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Windows secure-delete needs the file opened by our reader; the CLI flow
-	// opens it itself, so this exercises the same path as `easyGet put`.
-	args := json.RawMessage(`{"item":"android-google-services","source":{"kind":"file","path":` + mcpJSONString(source) + `},"delete_source":true,"purpose":"mcp put test"}`)
+	args := json.RawMessage(`{"item":"android-google-services","source":{"kind":"file","path":` + mcpJSONString(source) + `},"purpose":"mcp put test"}`)
 	res, err := h.callCredentialsPut(context.Background(), args)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Status != "stored" || !res.SourceDeleted {
+	if res.Status != "stored" || res.SourceDeleted {
 		t.Fatalf("unexpected put result: %+v", res)
 	}
-	if _, err := os.Stat(source); !os.IsNotExist(err) {
-		t.Fatalf("source file still exists after delete_source (stat err=%v)", err)
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("MCP put must never delete the source file: %v", err)
 	}
 	encoded, _ := json.Marshal(res)
 	if strings.Contains(string(encoded), secret) {
@@ -196,12 +200,16 @@ func TestMCPutEnvSource(t *testing.T) {
 
 func TestMCPutStrictArgs(t *testing.T) {
 	h := &easygetMCPHandler{}
+	outside := filepath.Join(t.TempDir(), "outside.json")
 	for _, raw := range []string{
 		`{"item":"x","value":"sk-probe","source":{"kind":"env","env_name":"EU_MCP_PUT_SECRET"},"purpose":"t"}`,
 		`{"item":"x","source":{"kind":"env","env_name":"EU_MCP_PUT_SECRET","value":"sk-probe"},"purpose":"t"}`,
 		`{"item":"x","source":{"kind":"stdin"},"purpose":"t"}`,
 		`{"item":"x","source":{"kind":"file","path":"/tmp/x","env_name":"EU_MCP_PUT_SECRET"},"purpose":"t"}`,
 		`{"item":"x","source":{"kind":"env","env_name":"EU_MCP_PUT_SECRET"}}`,
+		`{"item":"x","source":{"kind":"env","env_name":"OPENAI_API_KEY"},"purpose":"t"}`,
+		`{"item":"x","source":{"kind":"file","path":` + mcpJSONString(outside) + `},"delete_source":true,"purpose":"t"}`,
+		`{"item":"x","source":{"kind":"file","path":` + mcpJSONString(outside) + `},"purpose":"t"}`,
 	} {
 		if _, err := h.callCredentialsPut(context.Background(), json.RawMessage(raw)); err == nil {
 			t.Fatalf("expected rejection for %s", raw)
