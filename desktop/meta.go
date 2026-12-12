@@ -234,7 +234,7 @@ func (a *App) RevealItem(name, field string) (any, error) {
 // SetItemPurpose 更新条目的中文用途并加密同步到云端。
 func (a *App) SetItemPurpose(name, text string) error {
 	name = strings.TrimSpace(name)
-	purpose := strings.TrimSpace(text)
+	purpose := vaultwrite.TrimPurpose(text)
 	if len([]rune(purpose)) > 1000 {
 		return errors.New("用途说明太长")
 	}
@@ -248,10 +248,10 @@ func (a *App) SetItemPurpose(name, text string) error {
 			item.Extra = map[string]json.RawMessage{}
 		}
 		if purpose == "" {
-			delete(item.Extra, "purpose")
-			delete(item.Extra, "purpose_source")
+			item.Extra = vaultwrite.ClearPurposeExtra(item.Extra)
 		} else {
 			item.Extra["purpose"], _ = json.Marshal(purpose)
+			item.Extra["purpose_short"], _ = json.Marshal(vaultwrite.PurposeFirstSentence(purpose))
 			item.Extra["purpose_source"], _ = json.Marshal("user")
 		}
 		item.UpdatedAt = max(time.Now().UnixMilli(), item.UpdatedAt+1)

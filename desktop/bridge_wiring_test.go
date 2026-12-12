@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cyancity/easy-unlocker/internal/vaultwrite"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -129,6 +130,135 @@ func TestItemDetailRevealPurposeAndClearClipboard(t *testing.T) {
 	}
 	if err := app.SetItemPurpose("OPENAI_API_KEY", "x"); err == nil {
 		t.Fatal("locked vault must refuse SetItemPurpose")
+	}
+}
+
+// Regression: desktop SetItemPurpose("") must write empty-string sentinels so a stale
+// device copy cannot resurrect purpose metadata through item-level merge.
+func TestSetItemPurposeClearSurvivesMergeWithStaleCopy(t *testing.T) {
+	isolateConfig(t)
+	fb := newFakeBroker(t)
+	fb.revMode = "json"
+	plain := `{"vault_id":"v-purpose-clear","items":[` +
+		`{"id":"1","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-fixture","note":"","updated_at":100,` +
+		`"purpose":"旧用途","purpose_short":"旧短用途","purpose_source":"user"}` +
+		`]}`
+	staleBlob := sealTestBlob(t, testVaultKey, plain)
+	fb.setVault(staleBlob, "wrap-fixture")
+	app := unlockedTestApp(t, fb.URL(), staleBlob)
+
+	if err := app.SetItemPurpose("OPENAI_API_KEY", ""); err != nil {
+		t.Fatalf("SetItemPurpose clear: %v", err)
+	}
+	clearedPlain, err := decryptVault(fb.currentVault().Blob, testVaultKey)
+	if err != nil {
+		t.Fatalf("decrypt uploaded vault: %v", err)
+	}
+	stalePlain, err := decryptVault(staleBlob, testVaultKey)
+	if err != nil {
+		t.Fatalf("decrypt stale vault: %v", err)
+	}
+	merged := vaultwrite.Merge(clearedPlain, stalePlain).Plaintext
+	if len(merged.Items) != 1 {
+		t.Fatalf("merged items = %+v", merged.Items)
+	}
+	extra := merged.Items[0].Extra
+	for _, key := range []string{"purpose", "purpose_short", "purpose_source"} {
+		if string(extra[key]) != `""` {
+			t.Fatalf("merged %s = %s, want empty-string sentinel; all extra=%v", key, extra[key], extra)
+		}
+	}
+}
+
+func TestSetItemPurposeDivergentClearDoesNotResurrectPurposeShort(t *testing.T) {
+	isolateConfig(t)
+	fb := newFakeBroker(t)
+	fb.revMode = "json"
+	desktopPlain := `{"vault_id":"v-purpose-divergent-desktop","items":[` +
+		`{"id":"1","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-fixture","note":"","updated_at":100,` +
+		`"purpose":"旧桌面用途","purpose_source":"user"}` +
+		`]}`
+	androidPlain := `{"vault_id":"v-purpose-divergent-desktop","items":[` +
+		`{"id":"1","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-fixture","note":"","updated_at":150,` +
+		`"purpose":"安卓新用途。第二句","purpose_short":"安卓新用途","purpose_source":"user"}` +
+		`]}`
+	desktopBlob := sealTestBlob(t, testVaultKey, desktopPlain)
+	androidBlob := sealTestBlob(t, testVaultKey, androidPlain)
+	fb.setVault(desktopBlob, "wrap-fixture")
+	app := unlockedTestApp(t, fb.URL(), desktopBlob)
+
+	beforeClear, err := decryptVault(desktopBlob, testVaultKey)
+	if err != nil {
+		t.Fatalf("decrypt desktop base vault: %v", err)
+	}
+	if len(beforeClear.Items) != 1 {
+		t.Fatalf("desktop base items = %+v", beforeClear.Items)
+	}
+	if _, ok := beforeClear.Items[0].Extra["purpose_short"]; ok {
+		t.Fatal("test setup must start from a desktop copy without purpose_short")
+	}
+	androidCopy, err := decryptVault(androidBlob, testVaultKey)
+	if err != nil {
+		t.Fatalf("decrypt android divergent vault: %v", err)
+	}
+	if len(androidCopy.Items) != 1 || string(androidCopy.Items[0].Extra["purpose_short"]) != `"安卓新用途"` {
+		t.Fatalf("android divergent copy does not carry the updated purpose_short: %+v", androidCopy.Items)
+	}
+
+	if err := app.SetItemPurpose("OPENAI_API_KEY", ""); err != nil {
+		t.Fatalf("SetItemPurpose clear: %v", err)
+	}
+	clearedPlain, err := decryptVault(fb.currentVault().Blob, testVaultKey)
+	if err != nil {
+		t.Fatalf("decrypt uploaded vault: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		local, remote vaultwrite.Plaintext
+	}{
+		{name: "clear-local-android-remote", local: clearedPlain, remote: androidCopy},
+		{name: "android-local-clear-remote", local: androidCopy, remote: clearedPlain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := vaultwrite.Merge(tc.local, tc.remote).Plaintext
+			if len(merged.Items) != 1 {
+				t.Fatalf("merged items = %+v", merged.Items)
+			}
+			extra := merged.Items[0].Extra
+			for _, key := range []string{"purpose", "purpose_short", "purpose_source"} {
+				if string(extra[key]) != `""` {
+					t.Fatalf("merged %s = %s, want empty-string sentinel; all extra=%v", key, extra[key], extra)
+				}
+			}
+		})
+	}
+}
+
+func TestSetItemPurposeWritesPurposeShort(t *testing.T) {
+	isolateConfig(t)
+	fb := newFakeBroker(t)
+	fb.revMode = "json"
+	plain := `{"vault_id":"v-purpose-write","items":[` +
+		`{"id":"1","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-fixture","note":"","updated_at":100}` +
+		`]}`
+	blob := sealTestBlob(t, testVaultKey, plain)
+	fb.setVault(blob, "wrap-fixture")
+	app := unlockedTestApp(t, fb.URL(), blob)
+
+	if err := app.SetItemPurpose("OPENAI_API_KEY", "新用途。第二句"); err != nil {
+		t.Fatalf("SetItemPurpose write: %v", err)
+	}
+	written, err := decryptVault(fb.currentVault().Blob, testVaultKey)
+	if err != nil {
+		t.Fatalf("decrypt uploaded vault: %v", err)
+	}
+	if len(written.Items) != 1 {
+		t.Fatalf("written items = %+v", written.Items)
+	}
+	extra := written.Items[0].Extra
+	if string(extra["purpose"]) != `"新用途。第二句"` || string(extra["purpose_short"]) != `"新用途"` || string(extra["purpose_source"]) != `"user"` {
+		t.Fatalf("purpose write extra = %v", extra)
 	}
 }
 
@@ -360,6 +490,9 @@ func TestImportEnvFullFlowReadOnlyNoLeakAndCommit(t *testing.T) {
 	}
 	if byName["ANTHROPIC_API_KEY"]["origin"] != "dotenv" || byName["ANTHROPIC_API_KEY"]["category"] != "api" {
 		t.Fatalf("ANTHROPIC_API_KEY missing origin/category: %v", byName["ANTHROPIC_API_KEY"])
+	}
+	if byName["ANTHROPIC_API_KEY"]["purpose"] != "ANTHROPIC 接口密钥" || byName["ANTHROPIC_API_KEY"]["purpose_short"] != "ANTHROPIC 接口密钥" || byName["ANTHROPIC_API_KEY"]["purpose_source"] != "auto" {
+		t.Fatalf("ANTHROPIC_API_KEY missing synchronized purpose metadata: %v", byName["ANTHROPIC_API_KEY"])
 	}
 	if ts, _ := byName["ANTHROPIC_API_KEY"]["updated_at"].(float64); int64(ts) < beforeCommit {
 		t.Fatalf("ANTHROPIC_API_KEY updated_at = %v, want >= %d", ts, beforeCommit)
