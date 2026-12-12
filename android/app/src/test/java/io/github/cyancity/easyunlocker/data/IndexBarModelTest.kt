@@ -73,4 +73,12 @@ class IndexBarModelTest {
         }
         assertEquals(4, jumps)
     }
+
+    /** 审查 P1-5：内容一样的索引条相等，后台重建不会让 pointerInput 重启、打断拖动。 */
+    @Test fun sameContentModelsAreEqual() {
+        val a = IndexBarModel(SortLetters.ALL, mapOf('A' to 2, 'C' to 1))
+        val b = IndexBarModel(SortLetters.ALL.toList(), mapOf('C' to 1, 'A' to 2))
+        assertEquals(a, b)
+        assertEquals(a.hashCode(), b.hashCode())
+    }
 }
