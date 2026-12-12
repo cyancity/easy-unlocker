@@ -1,7 +1,9 @@
 package io.github.cyancity.easyunlocker.crypto
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -46,6 +48,17 @@ class BoxPayloadTest {
         } finally {
             other.clear()
         }
+    }
+
+    @Test
+    fun validPublicKeyAcceptsRealKeyAndRejectsLowOrderPoints() {
+        assertTrue(BoxPayload.isValidPublicKey(IntakeKey.b64url(recipientPk)))
+        // All-zero u-coordinate is a low-order X25519 point; agreement must fail.
+        assertFalse(BoxPayload.isValidPublicKey(IntakeKey.b64url(ByteArray(32))))
+        // u = 1 (p-1 form) is also low-order.
+        assertFalse(BoxPayload.isValidPublicKey(IntakeKey.b64url(ByteArray(32).also { it[0] = 1 })))
+        assertFalse(BoxPayload.isValidPublicKey("not-base64!!"))
+        assertFalse(BoxPayload.isValidPublicKey(""))
     }
 
     private fun String.hexToBytes(): ByteArray = ByteArray(length / 2) { i -> substring(i * 2, i * 2 + 2).toInt(16).toByte() }
