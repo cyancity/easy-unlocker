@@ -167,7 +167,12 @@ fun DrawScope.drawRims(shape: Shape, c: EuColors, top: Boolean = true, bottom: B
         if (top) band(0f, px, c.rimTop)
         if (bottom) band(0f, -px, c.rimBottom)
         // 四周 1dp：外形减去内缩 1dp 的同形
-        val innerOutline = shape.createOutline(Size(size.width - 2 * px, size.height - 2 * px), layoutDirection, this)
+        // 比 2dp 还窄或还矮时内缩尺寸会变负，有的 Shape 会直接抛异常，所以夹到 0。
+        val innerOutline = shape.createOutline(
+            Size((size.width - 2 * px).coerceAtLeast(0f), (size.height - 2 * px).coerceAtLeast(0f)),
+            layoutDirection,
+            this,
+        )
         val inner = Path().apply { addPath(innerOutline.toPath(), Offset(px, px)) }
         drawPath(Path().apply { op(base, inner, PathOperation.Difference) }, c.rimEdge)
     }
