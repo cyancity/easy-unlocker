@@ -7,8 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/cyancity/easy-unlocker/internal/protocol"
 )
 
 // TestMCPExecHelperProcess is the child program for exec tests: it echoes the
@@ -59,13 +63,23 @@ func TestMCPExecBannedCommands(t *testing.T) {
 		`{"argv":["cat","/etc/passwd"]}`,
 		`{"argv":["base64","file"]}`,
 		`{"argv":["powershell","-Command","x"]}`,
+		`{"argv":["CMD.EXE","/c","set"],"bindings":[{"ref":"eu_ref_x","env":"X"}]}`,
+		`{"argv":["PowerShell.EXE","-Command","x"],"bindings":[{"ref":"eu_ref_x","env":"X"}]}`,
+		`{"argv":["build.bat"],"bindings":[{"ref":"eu_ref_x","env":"X"}]}`,
+		`{"argv":["C:/tools/run.CMD"],"bindings":[{"ref":"eu_ref_x","env":"X"}]}`,
+		`{"argv":["git","status"]}`,
 	}
 	for _, raw := range banned {
 		if _, _, _, _, _, _, _, _, _, err := parseMCPExecArguments(json.RawMessage(raw)); err == nil {
 			t.Fatalf("expected rejection for %s", raw)
 		}
 	}
-	if _, _, _, _, _, _, _, _, _, err := parseMCPExecArguments(json.RawMessage(`{"argv":["git","status"]}`)); err != nil {
+	if runtime.GOOS == "windows" {
+		if _, _, _, _, _, _, _, _, _, err := parseMCPExecArguments(json.RawMessage(`{"argv":["C:\\Windows\\System32\\cmd.exe","/c","set"],"bindings":[{"ref":"eu_ref_x","env":"X"}]}`)); err == nil {
+			t.Fatal("expected rejection for backslash path to cmd.exe")
+		}
+	}
+	if _, _, _, _, _, _, _, _, _, err := parseMCPExecArguments(json.RawMessage(`{"argv":["git","status"],"bindings":[{"ref":"eu_ref_x","env":"X"}]}`)); err != nil {
 		t.Fatalf("ordinary argv rejected: %v", err)
 	}
 }
@@ -119,9 +133,22 @@ func TestMCPExecApprovalThenLeaseRedactsLeakyChild(t *testing.T) {
 	}
 	mb.mu.Lock()
 	requestCalls := len(mb.requestCalls)
+	var firstReq protocol.Request
+	if requestCalls > 0 {
+		firstReq = mb.requestCalls[0]
+	}
 	mb.mu.Unlock()
 	if requestCalls != 1 {
 		t.Fatalf("broker calls=%d, want 1", requestCalls)
+	}
+	if !strings.Contains(firstReq.CommandDisplay, strconv.Quote(os.Args[0])) {
+		t.Fatalf("approval must carry the full argv display, got %q", firstReq.CommandDisplay)
+	}
+	if !strings.Contains(firstReq.Purpose, "MCP exec") || !strings.Contains(firstReq.Purpose, "无沙箱") {
+		t.Fatalf("approval purpose must state the exec threat model, got %q", firstReq.Purpose)
+	}
+	if !strings.Contains(firstReq.Purpose, firstReq.CommandDisplay) {
+		t.Fatalf("approval purpose must show the full command until approvers render command_display, got %q", firstReq.Purpose)
 	}
 
 	second, err := h.callCredentialsExec(context.Background(), args)
@@ -207,5 +234,28 @@ func TestMCPExecRedactsHexAndReverseEncodings(t *testing.T) {
 		if res.RedactedCount < 1 {
 			t.Fatalf("mode=%s expected redaction, got %+v", mode, res)
 		}
+	}
+}
+
+func TestMCPExecTruncatedOutputDropsPartialSecretTail(t *testing.T) {
+	secret := []byte("sk-partial-secret-0123456789")
+	c := &limitedCapture{}
+	filler := strings.Repeat("x", mcpExecMaxOutputBytes-10)
+	_, _ = c.Write([]byte(filler))
+	_, _ = c.Write(secret) // only the first 10 bytes fit under the cap
+	if !c.truncated {
+		t.Fatal("capture must report truncation")
+	}
+	out, _ := redactMCPOutput(dropTruncatedTail(c, []mcpRedactSecret{{item: "K", value: secret}}), []mcpRedactSecret{{item: "K", value: secret}})
+	if strings.Contains(out, string(secret[:10])) {
+		t.Fatal("partial secret prefix cut by the output cap reached the result")
+	}
+}
+
+func TestMCPExecRefusesOverlongCommandDisplay(t *testing.T) {
+	long := strings.Repeat("a", mcpExecCommandDisplayLimit)
+	raw := fmt.Sprintf(`{"argv":["git",%q],"bindings":[{"ref":"eu_ref_x","env":"X"}]}`, long)
+	if _, _, _, _, _, _, _, _, _, err := parseMCPExecArguments(json.RawMessage(raw)); err == nil {
+		t.Fatal("argv too long to show in full on the approval card must be refused, not truncated")
 	}
 }

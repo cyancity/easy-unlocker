@@ -97,6 +97,14 @@ type Request struct {
 
 	// LeaseMode 可选，仅允许 "revocable"（2-of-2 可吊销租约）。
 	LeaseMode string `json:"lease_mode,omitempty"`
+
+	// CommandDisplay is an optional human-readable rendering of the exact
+	// command the requester will run with the released credential (MCP
+	// credentials_exec sets it to the full quoted argv). Approvers must show
+	// it verbatim so consent covers the actual command, not a generic hint.
+	// Broker only forwards it; approvers treat it as display text, never as
+	// an instruction to execute.
+	CommandDisplay string `json:"command_display,omitempty"`
 }
 
 func (r Request) Validate(maxTTL int) error {
@@ -138,6 +146,9 @@ func (r Request) Validate(maxTTL int) error {
 	}
 	if len(r.SSHUser) > 256 {
 		return errors.New("ssh_user is too long")
+	}
+	if err := validateNoControl(r.CommandDisplay, "command_display", 4096); err != nil {
+		return err
 	}
 	if len(r.SealPublicKey) > 128 {
 		return errors.New("seal_public_key is too long")

@@ -222,7 +222,10 @@ func (h *easygetMCPHandler) callCredentialsRequest(ctx context.Context, argument
 	if scopeDir == "" {
 		scopeDir, _ = os.Getwd()
 	}
-	resolved, err := h.resolveMCPItems(ctx, items, purpose, leaseTTL, scopeDir)
+	// The approver must see the exec threat model on the card itself, not
+	// only in agent-facing tool docs: prefix every MCP approval purpose.
+	purpose = "MCP request（批准后凭据将交给后续 exec 命令在本机执行，无沙箱；脱敏只防意外回显）: " + purpose
+	resolved, err := h.resolveMCPItems(ctx, items, purpose, leaseTTL, scopeDir, "")
 	if err != nil {
 		clearResolved(resolved)
 		return mcpRequestResult{}, err
@@ -284,7 +287,7 @@ func clearResolved(resolved []mcpResolved) {
 
 // resolveMCPItems mirrors the env/run resolution order: local revocable lease,
 // legacy memory-agent cache, then one bundle approval for everything missing.
-func (h *easygetMCPHandler) resolveMCPItems(ctx context.Context, items []mcpItemRequest, purpose string, leaseTTL int, scopeDir string) ([]mcpResolved, error) {
+func (h *easygetMCPHandler) resolveMCPItems(ctx context.Context, items []mcpItemRequest, purpose string, leaseTTL int, scopeDir string, commandDisplay string) ([]mcpResolved, error) {
 	resolved := make([]mcpResolved, len(items))
 	for i, it := range items {
 		resolved[i].req = it
@@ -347,14 +350,15 @@ func (h *easygetMCPHandler) resolveMCPItems(ctx context.Context, items []mcpItem
 		})
 	}
 	req := protocol.Request{
-		Item:      protocol.ReservedBundleItem,
-		Mode:      protocol.ModeWrite,
-		Purpose:   purpose,
-		TTL:       h.ttl,
-		Requester: h.requester,
-		Delivery:  protocol.DeliveryEphemeral,
-		Items:     bundleItems,
-		LeaseTTL:  leaseTTL,
+		Item:           protocol.ReservedBundleItem,
+		Mode:           protocol.ModeWrite,
+		Purpose:        purpose,
+		TTL:            h.ttl,
+		Requester:      h.requester,
+		Delivery:       protocol.DeliveryEphemeral,
+		Items:          bundleItems,
+		LeaseTTL:       leaseTTL,
+		CommandDisplay: commandDisplay,
 	}
 	if leaseTTL > 0 {
 		req.LeaseMode = protocol.LeaseModeRevocable
