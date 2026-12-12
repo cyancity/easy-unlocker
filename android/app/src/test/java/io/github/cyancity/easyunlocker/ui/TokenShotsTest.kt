@@ -17,9 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.unit.dp
 import org.junit.Rule
 import org.junit.Test
@@ -35,18 +33,14 @@ import org.robolectric.annotation.GraphicsMode
 class TokenShotsTest {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
 
-    /** 审查 P2-6.4：比 2dp 还小的玻璃面，内缩描边的尺寸夹到 0，画的时候不崩。 */
-    @Test fun tinyGlassDraws() {
-        rule.setContent {
-            UnlockerTheme(darkTheme = false) {
-                Row {
-                    Box(Modifier.size(1.dp).euGlass(RoundedCornerShape(12.dp)))
-                    Box(Modifier.size(0.dp).euGlass(RoundedCornerShape(12.dp), GlassKind.Thick, float = true))
-                    Box(Modifier.size(1.dp).lens(RoundedCornerShape(50), Eu.c))
-                }
-            }
+    /** 审查 P2-6.4：比 2dp 还小的玻璃面，内缩描边的尺寸夹到 0，画的时候不崩。用截图的整窗绘制来真画一遍。 */
+    @Test fun tinyGlassDraws() = rule.shoot("pr1a-tiny-glass", listOf(ShotVariant(360, 800, false))) {
+        Row(Modifier.padding(40.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.size(1.dp).euGlass(RoundedCornerShape(12.dp)))
+            Box(Modifier.size(0.dp).euGlass(RoundedCornerShape(12.dp), GlassKind.Thick, float = true))
+            Box(Modifier.size(1.dp).lens(RoundedCornerShape(50), Eu.c))
+            Box(Modifier.size(1.5.dp).euGlass(RoundedCornerShape(12.dp), GlassKind.Thick))
         }
-        rule.onRoot().captureToImage()
     }
 
     @Test fun tokens() = rule.shoot("pr1a-tokens") {
