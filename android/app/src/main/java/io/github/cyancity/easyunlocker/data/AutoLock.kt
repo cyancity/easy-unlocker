@@ -1,25 +1,36 @@
 package io.github.cyancity.easyunlocker.data
 
-/** 切到后台多久后锁库。key 存进 SharedPreferences，别改已有的值。 */
+/**
+ * 切到后台多久后锁库。key 存进 SharedPreferences，别改已有的值；改的只是显示文字。
+ * 顺序就是设置里的顺序，最松的「直到关闭 App」放最后。
+ */
 enum class AutoLockTimeout(val key: String, val millis: Long?, val label: String) {
     IMMEDIATE("immediate", 0L, "立即"),
     ONE_MINUTE("1m", 60_000L, "1 分钟"),
     FIVE_MINUTES("5m", 5 * 60_000L, "5 分钟"),
     FIFTEEN_MINUTES("15m", 15 * 60_000L, "15 分钟"),
-    NEVER("never", null, "永不");
+    NEVER("never", null, "直到关闭 App");
 
     /** 设置页那一行右边的值。 */
-    val summary: String get() = if (this == NEVER) "直到关闭 App" else label
+    val summary: String get() = label
 
-    /** 条目详情页底部那句。 */
+    /** 条目详情页底部那句的前半句。 */
     val hint: String get() = when (this) {
         IMMEDIATE -> "切到后台立即上锁"
-        NEVER -> "关闭 App 前保持解锁"
+        NEVER -> "关掉 App 才会上锁"
         else -> "切到后台 ${label}后上锁"
     }
 
+    /** 条目详情页底部整句。 */
+    val detailFooter: String get() = if (this == NEVER) "$hint，已屏蔽截屏" else "$hint · 已屏蔽截屏"
+
     companion object {
-        val DEFAULT = FIVE_MINUTES
+        /**
+         * 默认：关掉 App（划掉、被系统杀、重启手机）前不用再验证。不做「手机锁屏就上锁」。
+         * 只在用户主动选过时才写 SharedPreferences，没选过的老用户读到的是 null，升级后自然跟着新默认走；
+         * 主动选过的（包括选过 5 分钟）原样保留。
+         */
+        val DEFAULT = NEVER
 
         fun fromKey(key: String?): AutoLockTimeout = entries.firstOrNull { it.key == key } ?: DEFAULT
     }

@@ -34,15 +34,24 @@ class AutoLockTest {
     private fun repoAt(dir: File) = VaultRepository(dir, null, FakeKeyWrap(), PasswordWrap(File(dir, "password.wrap")))
 
     @Test
-    fun defaultIsFiveMinutesAndKeysRoundTrip() {
-        assertEquals(AutoLockTimeout.FIVE_MINUTES, AutoLockTimeout.DEFAULT)
-        assertEquals(AutoLockTimeout.DEFAULT, AutoLockTimeout.fromKey(null))
+    fun defaultIsUntilAppClosedAndKeysRoundTrip() {
+        assertEquals(AutoLockTimeout.NEVER, AutoLockTimeout.DEFAULT)
+        // 没主动选过的老用户：SharedPreferences 里没有 auto_lock，升级后读到新默认。
+        assertEquals(AutoLockTimeout.NEVER, AutoLockTimeout.fromKey(null))
         assertEquals(AutoLockTimeout.DEFAULT, AutoLockTimeout.fromKey("garbage"))
+        // 主动选过的原样保留，包括旧默认 5 分钟。
+        assertEquals(AutoLockTimeout.FIVE_MINUTES, AutoLockTimeout.fromKey("5m"))
         AutoLockTimeout.entries.forEach { assertEquals(it, AutoLockTimeout.fromKey(it.key)) }
+        // 已存的 key 一个都不能改。
         assertEquals(
-            listOf("立即", "1 分钟", "5 分钟", "15 分钟", "永不"),
+            listOf("immediate", "1m", "5m", "15m", "never"),
+            AutoLockTimeout.entries.map { it.key },
+        )
+        assertEquals(
+            listOf("立即", "1 分钟", "5 分钟", "15 分钟", "直到关闭 App"),
             AutoLockTimeout.entries.map { it.label },
         )
+        assertEquals(AutoLockTimeout.entries.map { it.label }, AutoLockTimeout.entries.map { it.summary })
     }
 
     @Test
@@ -78,7 +87,7 @@ class AutoLockTest {
         assertNull(timer.remaining(aYearLater, AutoLockTimeout.NEVER))
         assertFalse(timer.isExpired(aYearLater, AutoLockTimeout.NEVER))
         assertFalse(timer.onForeground(aYearLater, AutoLockTimeout.NEVER))
-        assertEquals("关闭 App 前保持解锁", AutoLockTimeout.NEVER.hint)
+        assertEquals("关掉 App 才会上锁，已屏蔽截屏", AutoLockTimeout.NEVER.detailFooter)
     }
 
     @Test
@@ -112,6 +121,7 @@ class AutoLockTest {
         assertEquals("切到后台 1 分钟后上锁", AutoLockTimeout.ONE_MINUTE.hint)
         assertEquals("切到后台 5 分钟后上锁", AutoLockTimeout.FIVE_MINUTES.hint)
         assertEquals("切到后台 15 分钟后上锁", AutoLockTimeout.FIFTEEN_MINUTES.hint)
+        assertEquals("切到后台 5 分钟后上锁 · 已屏蔽截屏", AutoLockTimeout.FIVE_MINUTES.detailFooter)
     }
 
     @Test
