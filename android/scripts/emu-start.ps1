@@ -11,12 +11,15 @@
 # 用法（PowerShell）：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File android/scripts/emu-start.ps1 -Avd eu_test -Port 5554
 #   powershell -NoProfile -ExecutionPolicy Bypass -File android/scripts/emu-start.ps1 -Avd eu_test -Port 5558 -NoWait
+#   ... -WaitSec 600（排队等前面那个退出；默认 0 = 直接拒绝）
 #
-# 端口要求：先跑 `adb devices` 看哪些端口已经在用，别抢别人的（本机常见 5554 / 5556
-# 是别人起的）。同一 AVD 已经在跑时用别的端口起会失败，换一个空闲 AVD。
+# 整机同时只许一个模拟器（负责人 2026-12-13）。已经有一个在跑（不管谁的）就拒绝启动，
+# 并列出它的设备 / 进程；要排队就加 -WaitSec。不得为了自己起而停别人的。
 #
-# 停：只用 emu-stop.ps1 -Port <同一个端口>。它只按这个端口自己的 PID 文件停，
-# 不会误伤别人的模拟器。别人的模拟器不许停。
+# 不得发声、不得抢焦点：参数固定带 -no-audio -no-window，进程也不分配控制台。
+#
+# 停：只用 emu-stop.ps1 -Port <同一个端口>（用完马上停，不留后台）。它只按这个端口
+# 自己的 PID 文件停，不会误伤别人的模拟器。别人的模拟器不许停。
 #
 # 输出：日志在 %TEMP%\easy-unlocker-emu-<port>.log，PID 文件在 %TEMP%\easy-unlocker-emu-<port>.pid。
 
@@ -27,6 +30,7 @@ param(
     [string]$Sdk = '',
     [int]$TimeoutSec = 300,
     [string]$LogPath = '',
+    [int]$WaitSec = 0,
     [switch]$NoWait
 )
 
@@ -54,10 +58,17 @@ if ($existing -and $existing.pid) {
     Remove-Item $pidFile -ErrorAction SilentlyContinue
 }
 
-# 端口上已经有模拟器（不是本脚本起的）：不动它，换个端口。
-$devices = Invoke-EuAdb -Sdk $Sdk -Arguments @('devices')
-if ($devices -match "(?m)^$([regex]::Escape($serial))\s") {
-    throw "$serial 已经有模拟器在跑（不是这个脚本起的）。别停它，换一个空闲 -Port，或换 -Avd。"
+# 端口上已经有模拟器（不是本脚本起的）：不动它。
+# 整机同时只许一个模拟器（负责人 2026-12-13）：有人占着就拒绝，除非显式 -WaitSec 等着。
+$deadline = (Get-Date).AddSeconds($WaitSec)
+while ($true) {
+    $running = @(Get-EuEmulatorOccupancy -Sdk $Sdk)
+    if ($running.Count -eq 0) { break }
+    if ($WaitSec -le 0 -or (Get-Date) -ge $deadline) {
+        throw "整机同时只许一个模拟器：现在有 $($running -join '、') 在跑。等对方用完自己停（emu-stop.ps1 -Port <端口>），别停别人的；要排队就加 -WaitSec <秒>。"
+    }
+    Write-Output "等前面的模拟器退出（现有 $($running -join '、')），最多再等 $([int]((($deadline - (Get-Date)).TotalSeconds))) 秒……"
+    Start-Sleep -Seconds 10
 }
 
 $arguments = @(

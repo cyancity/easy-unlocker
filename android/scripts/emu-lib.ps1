@@ -267,6 +267,20 @@ function Read-EuPidFile {
     try { return (Get-Content -Raw -Encoding UTF8 $path | ConvertFrom-Json) } catch { return $null }
 }
 
+# 整机同时只许一个模拟器：返回正在跑的（adb 设备 + 进程两条线索，任一命中就算）。
+function Get-EuEmulatorOccupancy {
+    param([string]$Sdk)
+    $found = @()
+    try {
+        $devices = Invoke-EuAdb -Sdk $Sdk -Arguments @('devices')
+        $found += @($devices -split "`n" | Where-Object { $_ -match '^(emulator-\d+)\s+' } | ForEach-Object { $matches[1] })
+    } catch { }
+    foreach ($p in @(Get-Process -Name emulator, qemu-system-x86_64-headless, qemu-system-x86_64 -ErrorAction SilentlyContinue)) {
+        $found += "$($p.ProcessName)(pid=$($p.Id))"
+    }
+    return @($found | Where-Object { $_ })
+}
+
 # adb 也走隐藏方式：它自己还会 fork 出 adb server，一样是控制台程序。
 # 调用方拿到的就是 adb 的原样输出（stdout+stderr 合一）。
 function Invoke-EuAdb {

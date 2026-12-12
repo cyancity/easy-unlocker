@@ -299,11 +299,16 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 **模拟器（Windows 宿主）**：主机 YOLO 上**不许**起模拟器（负责人 2026-12-13 定：只在测试虚拟机 `testvm-win11` 或 `omini` 上跑）；本机 SDK 里的 `emulator` 已改名 `emulator.blocked-on-host`，从机制上禁止——别改回来，`emu-start.ps1` 会直接报错提醒。在允许的 Windows 机器上用 [`android/scripts/emu-start.ps1`](../android/scripts/emu-start.ps1)，别手敲 emulator 命令，也别用 `nohup`。
 
 ```powershell
-# 起（先 adb devices 看哪些端口有人用；5554 / 5556 常是别人起的）
+# 起（整机已经被别人占着时直接拒绝；要排队加 -WaitSec 600）
 powershell -NoProfile -ExecutionPolicy Bypass -File android/scripts/emu-start.ps1 -Avd eu_test -Port 5558
-# 停（只停自己的 PID 文件，不误伤别人）
+# 用完马上停（只停自己的 PID 文件，不误伤别人）
 powershell -NoProfile -ExecutionPolicy Bypass -File android/scripts/emu-stop.ps1 -Port 5558
 ```
+
+整机同时只许一个模拟器（负责人 2026-12-13）：`emu-start.ps1` 会先看 `adb devices` 和
+`emulator.exe` / `qemu-*` 进程，已经有模拟器（不管是谁的）就拒绝并列出它；不许为了自己起而停别人的，
+要排队就加 `-WaitSec <秒>`。用完立即 `emu-stop.ps1` 关掉，不留后台。自验 / 验收脚本不许抢焦点、
+不许发声（模拟器固定带 `-no-window -no-audio`）。
 
 为什么不再 `nohup emulator ...`：`emulator.exe` / `adb.exe` 是控制台程序，从没有控制台的
 上下文（Git Bash 的 nohup、agent 的命令工具）拉起时 Windows 会为它新建一个控制台窗口，
