@@ -33,12 +33,16 @@ func (a *App) watchPending() {
 			a.seenReqs = map[string]struct{}{}
 		}
 		now := map[string]struct{}{}
+		manualNow := map[string]struct{}{}
 		var fresh []pendingView
 		for _, p := range list {
 			if p.State != "waiting" {
 				continue
 			}
 			now[p.RequestID] = struct{}{}
+			if !isPutPendingView(p) {
+				manualNow[p.RequestID] = struct{}{}
+			}
 			if _, ok := a.seenReqs[p.RequestID]; !ok {
 				fresh = append(fresh, p)
 			}
@@ -57,7 +61,9 @@ func (a *App) watchPending() {
 		if len(manualFresh) > 0 {
 			wailsRuntime.EventsEmit(a.ctx, "pending:new")
 		}
-		if len(now) == 0 {
+		// settle is driven by manual approvals only: a lingering put (auto
+		// processing or waiting for the phone) must not pin the window.
+		if len(manualNow) == 0 {
 			a.settleAfterDecide()
 		}
 	}
