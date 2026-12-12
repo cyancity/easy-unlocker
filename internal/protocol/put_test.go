@@ -3,6 +3,8 @@ package protocol
 import (
 	"encoding/json"
 	"os"
+
+	"github.com/cyancity/easy-unlocker/internal/boxpayload"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -373,15 +375,22 @@ func TestPutPayloadCrossEndFixtureVector(t *testing.T) {
 		CreatedAt:     1700000000,
 		OnConflict:    PutConflictFail,
 		Origin:        "agent-put",
-		SealPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		// A real X25519 public key (not the all-zero low-order placeholder),
+		// so the fixture can reach approver-side public-key policy checks.
+		SealPublicKey: "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4",
 	}
 	raw, err := EncodePutPayload(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = `{"v":2,"kind":"put","item":"OPENAI_API_KEY","aliases":["oai"],"category":"api","field":"password","value":"sk-fixture-value","created_at":1700000000,"on_conflict":"fail","origin":"agent-put","seal_public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}`
+	const want = `{"v":2,"kind":"put","item":"OPENAI_API_KEY","aliases":["oai"],"category":"api","field":"password","value":"sk-fixture-value","created_at":1700000000,"on_conflict":"fail","origin":"agent-put","seal_public_key":"asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"}`
 	if string(raw) != want {
 		t.Fatalf("wire shape drifted:\n got %s\nwant %s", raw, want)
+	}
+	// The fixture key must be a usable X25519 public key (sealing to it
+	// performs an agreement and fails for low-order points).
+	if _, err := boxpayload.Seal(mustParsePubForFixture(t, payload.SealPublicKey), "fixture", []byte("x")); err != nil {
+		t.Fatalf("fixture seal_public_key is not a valid X25519 public key: %v", err)
 	}
 	decoded, err := DecodePutPayload([]byte(want))
 	if err != nil {
@@ -395,4 +404,13 @@ func TestPutPayloadCrossEndFixtureVector(t *testing.T) {
 	if _, err := DecodePutPayload([]byte(v1)); err == nil {
 		t.Fatal("v1 payload accepted, want explicit version rejection")
 	}
+}
+
+func mustParsePubForFixture(t *testing.T, encoded string) [32]byte {
+	t.Helper()
+	pub, err := boxpayload.ParsePublic(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub
 }
