@@ -171,6 +171,12 @@ func (a *App) ensurePutJournalLoadedLocked() {
 	if err != nil {
 		return
 	}
+	// A leftover .corrupt file from a previous run keeps automatic put
+	// processing disabled across restarts until a human removes/repairs it;
+	// otherwise the fail-closed state would silently lapse on restart.
+	if _, serr := os.Stat(path + ".corrupt"); serr == nil {
+		a.putJournalBroken = true
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return
