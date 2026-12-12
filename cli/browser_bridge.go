@@ -197,7 +197,14 @@ func (c *browserBridgeCore) writeAndShutdown(w http.ResponseWriter, status int, 
 		flusher.Flush()
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		// The listener is already closed, so no new work can arrive. Give a
+		// committed response a bounded but generous window to drain instead
+		// of force-closing it after 200ms: under -race the handler-side
+		// zeroization of a large payload plus the transfer can exceed that,
+		// and server.Close() would truncate the chunked tail of a response
+		// that already committed. A stalled client delays only this
+		// goroutine (bounded by the deadline), never the caller.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if c.server != nil {
 			_ = c.server.Shutdown(ctx)
@@ -221,7 +228,9 @@ func (c *browserBridgeCore) validateTransport(w http.ResponseWriter, r *http.Req
 			// its shutdown; this late rejection must not close the server.
 			code := c.errCode
 			if code == "" {
-				code = c.timeoutCode
+				// Match the replay branch in validateAndConsume: a healthy
+				// committed consume is not a timeout.
+				code = ErrCodeBridgeRejected
 			}
 			c.mu.Unlock()
 			writeJSONError(w, http.StatusGone, code)
