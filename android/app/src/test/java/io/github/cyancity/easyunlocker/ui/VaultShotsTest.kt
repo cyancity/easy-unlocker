@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
@@ -106,15 +107,17 @@ class VaultShotsTest {
         bar.performTouchInput { moveBy(Offset(0f, 40f)) }
         rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertExists()
         bar.performTouchInput { up() }
-        rule.mainClock.advanceTimeBy(1_500)
-        rule.waitForIdle()
-        rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertDoesNotExist()
+        waitBubbleGone()
 
         bar.performTouchInput { down(Offset(center.x, 4f)); moveBy(Offset(0f, 80f)) }
         rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertExists()
         bar.performTouchInput { cancel() }
-        rule.mainClock.advanceTimeBy(1_500)
-        rule.waitForIdle()
+        waitBubbleGone()
+    }
+
+    /** 松手后气泡停 400ms 再淡出；这段 delay 走真实时间，不跟测试时钟走，所以轮询等它收起。 */
+    private fun waitBubbleGone() {
+        rule.waitUntil(5_000) { rule.onAllNodesWithTag(INDEX_BUBBLE_TAG).fetchSemanticsNodes().isEmpty() }
         rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertDoesNotExist()
     }
 
