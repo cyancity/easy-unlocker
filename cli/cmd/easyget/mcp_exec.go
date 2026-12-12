@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/cyancity/easy-unlocker/cli"
 	"github.com/cyancity/easy-unlocker/internal/protocol"
@@ -209,6 +210,14 @@ func parseMCPExecArguments(raw json.RawMessage) (argv []string, bindings []mcpEx
 		if len(purpose) > 1024 {
 			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec purpose is too long")
 		}
+		// The purpose is shown after the real command on the approval card;
+		// line breaks or bidi/zero-width characters could fake a second
+		// command line there.
+		for _, r := range purpose {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec purpose contains control or format characters")
+			}
+		}
 	}
 	if value, present := fields["cwd"]; present {
 		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || json.Unmarshal(value, &cwd) != nil || len(cwd) > 1024 {
@@ -323,6 +332,12 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 	}
 	if scopeDir == "" {
 		scopeDir = cwd
+	}
+	// A bare name can resolve through PATHEXT to a .cmd/.bat shim (npm, npx,
+	// yarn, ...) that Windows runs through cmd.exe; refuse it before asking
+	// the phone, exactly like a literal script path.
+	if resolved, lerr := exec.LookPath(argv[0]); lerr == nil && mcpExecShellScriptTarget(resolved) {
+		return mcpExecResult{}, fmt.Errorf("credentials_exec refuses command %q: it resolves to a shell script (%s)", argv[0], filepath.Base(resolved))
 	}
 
 	var injections []mcpExecInjection
