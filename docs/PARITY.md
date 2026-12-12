@@ -84,7 +84,7 @@
 | 本机内存租约（`agent` / `lease ls\|revoke` / `--lease` / 配置 `lease`） | ✅ | Unix 走私有目录 AF_UNIX（Linux `SO_PEERCRED` / macOS `LOCAL_PEERCRED` 同 uid）；Windows 经 `SIO_AF_UNIX_GETPEERPID` 校验对端进程 Token SID；租约读写失败明确报错并回退正常审批；默认仅这次，配置 `lease = 2h` 才启用；只存内存不落盘 |
 | 推送式接入（`easyGet join`、`install.sh --join`、`install.ps1 -Join`） | ✅ | 本地计算 6 位 SAS，轮询密封 grant 后无损写入配置；grant 携带 `intake_pub` 时同步写入本机 pin |
 | `.env` 批量导入（`easyGet import-env <file>`） | ✅ | 仅限负责人主力机：需 approver 令牌（`EASY_UNLOCKER_APPROVER_TOKEN`）和库的解锁密码。源文件只读打开、导入后原样保留；`internal/dotenv` 严格解析（引号、注释、`export`、BOM、CRLF，拒绝非法键名/控制符/超过 1MiB）；本地解密合并后重新加密，带 `expected_rev` 上传，409 只提示不覆盖；`--dry-run` 只打印去向账本（键名、6 类分组建议 login/totp/api/token/db/key，对齐 v2 设计稿分类色、新增/更新/未变/跳过），任何输出都不含值；冲突策略 `--on-conflict skip\|overwrite\|fail`，`.env` 内重复键不分大小写；overwrite 只改带 `origin:"dotenv"` 的单栏条目，不经别名、不碰手工条目，单行与多行互换时清空另一栏；写入条目带单调 `updated_at` 并清掉对应 `deleted` 墓碑；FIFO 等非普通文件直接拒绝不阻塞 |
-| `easyGet put`（agent 自助写入保险库） | ✅ | 只能从 `--from-file`/`--stdin`/`--from-env` 读值，刻意无 `--value`；本机 pin/校验 intake 公钥并显示 6 位指纹，`intake.json` 私有权限/非软链/目录锁保护，`--expect-intake-fingerprint` 可在首次 pin 和发送密文前强制核对；put payload 端到端密封、receipt 只含元数据；默认 `--on-conflict fail`，`skip` 不删源文件，`overwrite` 留给批准端手机生物识别；`--delete-source` 仅在 confirmed added/updated 后保持原句柄、校验文件身份/未变字节/非硬链接并在同一句柄零化+fsync 后删除（CoW/SSD 上为尽力删除），清理失败退出 2；put 永不签租约，后续读取走正常审批；成功后无损更新本地 items 名缓存，任何 stdout/stderr 不含值；本行只表示 CLI 客户端完成，批准端自动写入仍待 Desktop/Android PR |
+| `easyGet put`（agent 自助写入保险库） | ✅ | 只能从 `--from-file`/`--stdin`/`--from-env` 读值，刻意无 `--value`；本机 pin/校验 intake 公钥并显示 6 位指纹，`intake.json` 私有权限/非软链/目录锁保护，`--expect-intake-fingerprint` 可在首次 pin 和发送密文前强制核对；put payload 端到端密封、receipt 只含元数据；默认 `--on-conflict fail`，`skip` 不删源文件，`overwrite` 留给批准端手机生物识别；`--delete-source` 仅在 confirmed added/updated 后保持原句柄、校验文件身份/未变字节/非硬链接并在同一句柄零化+fsync 后删除（CoW/SSD 上为尽力删除），清理失败退出 2；put 永不签租约，后续读取走正常审批；成功后无损更新本地 items 名缓存，任何 stdout/stderr 不含值；本行只表示 CLI 客户端完成；Desktop 批准端自动新增已接入，Android 批准端仍待后续 PR |
 
 ## Desktop（Wails，Windows/macOS）
 
@@ -94,6 +94,7 @@
 | QR 配对（生成码 + 轮询 offer） | ✅ | 一次性 X25519 密钥对；密封 grant 解出令牌，轮询 2s，5min TTL；手动输码仍兜底 |
 | 发起 write 请求（GUI 当 requester） | ✅ | 批准结果进剪贴板，不落盘 |
 | 待批准轮询 + 批准/拒绝（approver） | ✅ | 3s 轮询；仅允许批准不落盘（`ephemeral`）与 `#items` 请求；落盘请求（`delivery != "ephemeral"`）由 UI 与后端双重拦截、仅允许拒绝并提示在手机上批准；批准卡展示 `delivery`/`target`/`lease_ttl`/`items`；单条不落盘租约封装为 `BundlePayload`；明文库读取全在锁内防锁屏竞态 |
+| `mode=put` 自动新增入库 | ✅ | 解锁后登记/轮换 `intake_pub`；全新条目自动写入并先发 metadata-only vault-write 审计再发密封 `put_receipt`；`skip` 不写库，`fail`/坏载荷拒绝，覆盖一律留给 Android 手机指纹；已提交写入到审计/回执之间用内存元数据幂等恢复，进程重启窗口的局限见 wip 文档 |
 | vault 密文同步下载 + 本地解锁 | ✅ | 密码 wrap 先试，恢复码兜底；明文只活内存；`desktop.json` 与 `vault-cache.json` 写入时和启动时均调用 `HardenPrivateFile` 设私有 ACL |
 | 条目浏览 + 复制 | ✅ | 只列名字/形状；值只在复制时过内存 |
 | 设备列表/撤销/改名（approver） | ✅ | |

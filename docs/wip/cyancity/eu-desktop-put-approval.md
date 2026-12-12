@@ -14,8 +14,13 @@
 - [x] 后台 pending 轮询自动处理 mode=put，按 request_id 防重入；put 不再弹桌面通知打扰。
 - [x] 新增自动调用 shared `vaultwrite` 入库，保留 category/aliases/filename/content_type/origin metadata，随后上报审计并密封 `put_receipt`。
 - [x] `skip` 返回 metadata-only skipped receipt；`fail` 冲突、坏信封、过期 payload、item mismatch 拒绝；overwrite 留给手机。
-- [ ] 本地/CI 全量 Desktop 测试与 Windows 编译。
+- [x] 本地/CI 全量 Desktop 测试与 Windows 编译。
 
 ## 取舍
 - `on_conflict=fail` 的冲突目前以 deny 结束请求；协议首版没有 conflict receipt action，不为一处 UX 扩大 wire schema。
-- 审计上报失败不会回滚已写入的 vault（也无法回滚）；Broker request_id 幂等吸收正常重试，桌面只记录无敏感信息失败事实。
+- 审计或回执发送失败不会回滚已写入的 vault（也无法回滚）；桌面保留仅含 item id/revision/time 的内存 completion，重试时不二次写入，Broker request_id 幂等吸收重复审计/推送，回执被 Broker 接受后清掉 completion。
+
+## 2026-12-12 收尾状态
+- [x] 幂等恢复补丁已推送 PR #78，HEAD `dedf0cc14683a470ba47599fe6325978626acdda`。
+- [x] `go test -count=1 . -run TestDesktopPut -v` 与 `go test -count=1 ./... && go vet ./...` 均在 desktop module 内通过；Windows Go CI 在同一个 head 经一次无关 flaky 重跑后转绿。
+- 残余局限：completion 只存在内存中。若桌面在 vault commit 后、审计/回执完成前重启，重试会看到条目已存在并按请求自己的 conflict policy 处理；持久写入日志尚未做。
