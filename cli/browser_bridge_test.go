@@ -405,3 +405,31 @@ func TestFillBridgeMalformedJSONDoesNotConsumeOrClose(t *testing.T) {
 		t.Fatalf("malformed response mismatch err=%v", err)
 	}
 }
+
+// The capture direction's post-consume 410 must carry the capture code, not
+// the fill code, so a capture failure never reports ERR_BRIDGE_REJECTED.
+func TestBrowserBridgeCaptureRejectAfterConsumeUsesCaptureCode(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	core, err := newBrowserBridgeCore("/probe", handler, time.Second, time.Second, ErrCodeBridgeTimeout, ErrCodeCaptureRejected, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.shutdownListener()
+	core.start()
+	core.mu.Lock()
+	core.consumed = true
+	core.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodPost, "http://"+core.addr+"/probe", strings.NewReader("{}"))
+	req.Host = "evil.example"
+	rec := httptest.NewRecorder()
+	if core.validateTransport(rec, req) {
+		t.Fatal("bad-Host request passed transport validation after consume")
+	}
+	if rec.Code != http.StatusGone {
+		t.Fatalf("status=%d, want 410", rec.Code)
+	}
+	if got := rec.Body.String(); got != `{"error_code":"ERR_CAPTURE_REJECTED"}` {
+		t.Fatalf("410 body=%s, want ERR_CAPTURE_REJECTED", got)
+	}
+}
