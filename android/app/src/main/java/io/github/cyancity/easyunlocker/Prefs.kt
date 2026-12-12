@@ -49,7 +49,7 @@ class Prefs(context: Context) {
         get() = sp.getInt("auto_close_seconds", 3)
         set(value) { sp.edit().putInt("auto_close_seconds", value.coerceIn(0, 60)).apply() }
 
-    /** 切到后台多久后锁库；默认 5 分钟。 */
+    /** 切到后台多久后锁库；没存过值时走 AutoLockTimeout.DEFAULT（直到关闭 App）。 */
     var autoLock: AutoLockTimeout
         get() = AutoLockTimeout.fromKey(sp.getString("auto_lock", null))
         set(value) { sp.edit().putString("auto_lock", value.key).apply() }
