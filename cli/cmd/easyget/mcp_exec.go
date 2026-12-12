@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +25,16 @@ import (
 // credentials injected as environment variables or private-tempdir file
 // mounts, captures bounded output, redacts every injected secret (and its
 // common encodings) from that output, and returns only exit status + the
-// redacted output. Shells and direct-dump commands are refused outright;
-// output redaction is a backstop, not a sandbox.
+// redacted output.
+//
+// Threat model (read before approving): the agent chooses argv and the child
+// can read its own environment/files, so approving an exec with a credential
+// is approving that the command may access that credential. The command ban
+// list (shells, env/printenv, cat/base64/...) and output redaction only
+// reduce accidental leakage into transcripts; they cannot stop a determined
+// command from encoding, splitting, writing out, or networking the secret
+// away. There is no sandbox. Only inject credentials into commands whose
+// behavior the approver trusts; the phone approval shows the purpose.
 
 const (
 	mcpExecDefaultTimeoutSeconds = 300
@@ -61,6 +70,29 @@ type mcpExecResult struct {
 	RedactedCount  int    `json:"redacted_count"`
 	LeaseUsed      bool   `json:"lease_used"`
 	TimedOut       bool   `json:"timed_out,omitempty"`
+}
+
+// mcpExecInheritedEnvKeys is the exact allowlist of parent variables a child
+// may inherit (matched case-insensitively). Everything else from the MCP
+// process environment (cloud credentials, tokens, proxy secrets) is withheld;
+// injected credential variables are added on top.
+var mcpExecInheritedEnvKeys = map[string]bool{
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true, "SHELL": true,
+	"LANG": true, "LC_ALL": true, "LC_CTYPE": true, "TERM": true, "TZ": true,
+	"TMPDIR": true, "TMP": true, "TEMP": true,
+	"SYSTEMROOT": true, "SYSTEMDRIVE": true, "WINDIR": true, "PATHEXT": true,
+	"COMSPEC": true, "USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true,
+}
+
+func mcpExecBaseEnv() []string {
+	env := make([]string, 0, 8)
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		if mcpExecInheritedEnvKeys[strings.ToUpper(key)] {
+			env = append(env, kv)
+		}
+	}
+	return env
 }
 
 type mcpExecInjection struct {
@@ -280,7 +312,7 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 		if b.Ref == "" {
 			continue
 		}
-		handle, ok := h.takeHandle(b.Ref)
+		handle, ok := h.takeHandleFor(b.Ref, "credentials_exec")
 		if !ok {
 			return mcpExecResult{}, errors.New("credentials_exec unknown or expired credential handle (request it again)")
 		}
@@ -291,8 +323,28 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 		injections[idx].source = handle.Source
 		switch handle.Source {
 		case "approved":
-			injections[idx].value = handle.value
-			handle.value = nil
+			if handle.LeaseID != "" {
+				// The approval also issued a revocable lease: re-check it at
+				// exec time so a revoked lease invalidates the handle instead
+				// of serving the in-memory copy for its remaining TTL.
+				unlockPurpose := purpose
+				if unlockPurpose == "" {
+					unlockPurpose = "mcp exec"
+				}
+				unlocked, hit, uerr := tryUnlockRevocableLease(h.settings, h.configPath, protocol.DeliveryEphemeral, handle.Item, handle.Field, handle.ScopeDir, unlockPurpose)
+				cli.ClearBytes(handle.value)
+				handle.value = nil
+				if uerr != nil {
+					return mcpExecResult{}, uerr
+				}
+				if !hit {
+					return mcpExecResult{}, errors.New("credentials_exec lease-backed handle is no longer valid (request it again)")
+				}
+				injections[idx].value = unlocked
+			} else {
+				injections[idx].value = handle.value
+				handle.value = nil
+			}
 		case "lease":
 			unlockPurpose := purpose
 			if unlockPurpose == "" {
@@ -321,7 +373,7 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 		seenEnv[injections[i].env] = true
 	}
 
-	env := os.Environ()
+	env := mcpExecBaseEnv()
 	setEnv := func(key, value string) {
 		prefix := key + "="
 		for i, kv := range env {
@@ -358,6 +410,8 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	cmd.Dir = cwd
 	cmd.Env = env
+	configureExecProcessGroup(cmd)
+	cmd.WaitDelay = 10 * time.Second
 	var stdout, stderr limitedCapture
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -422,7 +476,15 @@ func redactMCPOutput(text string, secrets []mcpRedactSecret) (string, int) {
 			base64.URLEncoding.EncodeToString(s.value),
 			base64.RawURLEncoding.EncodeToString(s.value),
 			url.QueryEscape(raw),
+			hex.EncodeToString(s.value),
 		)
+		if trimmed := strings.TrimSpace(raw); len(trimmed) >= 8 {
+			runes := []rune(trimmed)
+			for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
+				runes[i], runes[j] = runes[j], runes[i]
+			}
+			candidates = append(candidates, string(runes))
+		}
 		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
 			line = strings.TrimSpace(line)
 			if len(line) >= 8 {
@@ -463,7 +525,9 @@ func mcpCredentialsExecTool() cli.MCPTool {
 	return cli.MCPTool{
 		Name: "credentials_exec",
 		Description: "Run a command (argv array, never a shell) with credentials injected as env vars or private temp-dir file mounts. " +
-			"Shells and direct-dump commands (cat/env/printenv/base64/...) are refused. Output is captured bounded and secret-redacted; plaintext is never returned. " +
+			"THREAT MODEL: the chosen command can read its own environment/files, so approving exec with a credential approves that command's access to it. " +
+			"The shell/dump-command refusal list and output redaction only reduce accidental leakage into transcripts; they do NOT stop a determined command from encoding or exfiltrating the secret, and there is no sandbox. " +
+			"Only inject credentials into commands you trust. The child inherits a minimal allowlisted environment, never the MCP process's full environment. " +
 			"Bindings take either a credentials_request ref or an item name (item bindings may need one phone approval).",
 		InputSchema: map[string]any{
 			"type":                 "object",

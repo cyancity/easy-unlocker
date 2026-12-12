@@ -76,12 +76,12 @@ func TestMCPRequestApprovalThenLeaseHandles(t *testing.T) {
 		t.Fatalf("broker request calls=%d, want 1 bundle approval", requestCalls)
 	}
 
-	approved, ok := h.takeHandle(handle.Ref)
+	approved, ok := h.takeHandleFor(handle.Ref, "credentials_exec")
 	if !ok || string(approved.value) != secret {
 		t.Fatal("approved handle must carry the value exactly once in-process")
 	}
 	cli.ClearBytes(approved.value)
-	if _, ok := h.takeHandle(handle.Ref); ok {
+	if _, ok := h.takeHandleFor(handle.Ref, "credentials_exec"); ok {
 		t.Fatal("handle must be single-use")
 	}
 
@@ -98,7 +98,7 @@ func TestMCPRequestApprovalThenLeaseHandles(t *testing.T) {
 	if requestCalls != 1 {
 		t.Fatalf("lease hit must not ask the phone again, broker calls=%d", requestCalls)
 	}
-	leaseHandle, ok := h.takeHandle(second.Handles[0].Ref)
+	leaseHandle, ok := h.takeHandleFor(second.Handles[0].Ref, "credentials_exec")
 	if !ok {
 		t.Fatal("lease handle missing")
 	}
@@ -119,14 +119,31 @@ func TestMCPHandleExpiry(t *testing.T) {
 	h.handleMu.Lock()
 	h.initHandlesLocked()
 	h.handles["eu_ref_expired"] = &mcpHandle{
-		Ref:       "eu_ref_expired",
-		Item:      "x",
-		Source:    "approved",
-		ExpiresAt: time.Now().Add(-time.Minute),
-		value:     []byte("sk-expired-probe"),
+		Ref:          "eu_ref_expired",
+		Item:         "x",
+		Source:       "approved",
+		ExpiresAt:    time.Now().Add(-time.Minute),
+		AllowedTools: []string{"credentials_exec"},
+		value:        []byte("sk-expired-probe"),
+	}
+	h.handles["eu_ref_live"] = &mcpHandle{
+		Ref:          "eu_ref_live",
+		Item:         "x",
+		Source:       "approved",
+		ExpiresAt:    time.Now().Add(time.Minute),
+		AllowedTools: []string{"credentials_exec"},
+		value:        []byte("sk-live-probe"),
 	}
 	h.handleMu.Unlock()
-	if _, ok := h.takeHandle("eu_ref_expired"); ok {
+	if _, ok := h.takeHandleFor("eu_ref_expired", "credentials_exec"); ok {
 		t.Fatal("expired handle must not be usable")
 	}
+	if _, ok := h.takeHandleFor("eu_ref_live", "credentials_fill"); ok {
+		t.Fatal("handle must not be consumable by a tool it was not issued for")
+	}
+	got, ok := h.takeHandleFor("eu_ref_live", "credentials_exec")
+	if !ok || string(got.value) != "sk-live-probe" {
+		t.Fatal("wrong-tool attempt must not consume the handle")
+	}
+	cli.ClearBytes(got.value)
 }
