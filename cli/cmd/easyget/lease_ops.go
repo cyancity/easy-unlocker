@@ -158,8 +158,14 @@ func saveRevocableLeases(
 // Reporting errors warn to stderr without failing the completed file write
 // (the Broker's 30s unconfirmed fallback alarm covers missed reports).
 func reportDiskWriteAudit(settings cli.Settings, requestID, target, envKey string) {
+	_ = reportDiskWriteAuditResult(settings, requestID, target, envKey)
+}
+
+// reportDiskWriteAuditResult is reportDiskWriteAudit plus an honest success
+// flag for callers (MCP) that must not claim an audit that never landed.
+func reportDiskWriteAuditResult(settings cli.Settings, requestID, target, envKey string) bool {
 	if strings.TrimSpace(requestID) == "" || strings.TrimSpace(settings.BrokerURL) == "" || strings.TrimSpace(settings.PairingToken) == "" {
-		return
+		return false
 	}
 	absPath := target
 	if resolved, err := filepath.Abs(target); err == nil {
@@ -180,5 +186,7 @@ func reportDiskWriteAudit(settings cli.Settings, requestID, target, envKey strin
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "easyGet: 落盘审计上报失败（%v），文件已写入，服务端将触发未回报兜底告警\n", err)
+		return false
 	}
+	return true
 }

@@ -55,6 +55,8 @@ func (h *easygetMCPHandler) Tools() []cli.MCPTool {
 		mcpCredentialsListTool(),
 		mcpCredentialsRequestTool(),
 		mcpCredentialsExecTool(),
+		mcpCredentialsWriteFileTool(),
+		mcpCredentialsPutTool(),
 	}
 }
 
@@ -121,6 +123,10 @@ func (h *easygetMCPHandler) CallTool(ctx context.Context, name string, arguments
 		return h.callCredentialsRequest(ctx, arguments)
 	case "credentials_exec":
 		return h.callCredentialsExec(ctx, arguments)
+	case "credentials_write_file":
+		return h.callCredentialsWriteFile(ctx, arguments)
+	case "credentials_put":
+		return h.callCredentialsPut(ctx, arguments)
 	default:
 		return nil, errors.New("unknown tool")
 	}
