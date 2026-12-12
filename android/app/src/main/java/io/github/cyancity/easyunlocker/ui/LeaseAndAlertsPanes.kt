@@ -38,6 +38,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.vector.ImageVector
 import io.github.cyancity.easyunlocker.ItemLeasePrompt
@@ -99,6 +100,7 @@ internal fun SubPage(
     onRefresh: (() -> Unit)? = null,
     backIcon: ImageVector = EuIcons.Left,
     actions: (@Composable RowScope.() -> Unit)? = null,
+    bottomPad: Dp = 0.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     var barH by remember { mutableStateOf(0.dp) }
@@ -109,7 +111,7 @@ internal fun SubPage(
                 .fillMaxSize()
                 .imePadding()
                 .verticalScroll(rememberScrollState())
-                .padding(top = barH + 12.dp, bottom = navBottom + 24.dp)
+                .padding(top = barH + 12.dp, bottom = maxOf(navBottom + 24.dp, bottomPad + 16.dp))
                 .padding(horizontal = EuDimens.page),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             content = content,

@@ -162,7 +162,8 @@ fun AppScreen(
     val fullBleed = vaultShown || state.screen == Screen.Item || state.screen == Screen.Edit ||
         state.screen == Screen.Pending || state.screen == Screen.Approved || state.screen == Screen.Settings ||
         state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail ||
-        state.screen == Screen.Devices || state.screen == Screen.Pair || state.screen == Screen.Pairings
+        state.screen == Screen.Devices || state.screen == Screen.Pair || state.screen == Screen.Pairings ||
+        state.screen == Screen.Scan || state.screen == Screen.Import || state.screen == Screen.History || state.screen == Screen.HistoryDetail
     val showBiometricBanner = VaultAuthFlow.shouldShowBiometricSealBanner(
         isUnlocked = state.screen != Screen.Setup && state.screen != Screen.Unlock,
         isOnboarding = state.screen == Screen.SetupSecurity,
@@ -287,6 +288,32 @@ fun AppScreen(
                 onPassword = { sheet = Sheet.Password },
             )
         }
+        if (state.screen == Screen.Scan) {
+            ScanPane(
+                onBack = { onGo(Screen.Devices) },
+                onCode = onPairOffer,
+            )
+        }
+        if (state.screen == Screen.Import) {
+            ImportPane(
+                state = state,
+                onToggle = onToggleImport,
+                onToggleAll = onToggleAllImport,
+                onConfirm = onConfirmImport,
+                onCancel = onCancelImport,
+            )
+        }
+        if (state.screen == Screen.History) {
+            HistoryPane(state.history, onOpen = onOpenHistory) { onGo(Screen.Settings) }
+        }
+        if (state.screen == Screen.HistoryDetail) {
+            val entry = state.history.firstOrNull { it.requestId == state.openHistoryId }
+            if (entry != null) {
+                HistoryDetailPane(entry) { onGo(Screen.History) }
+            } else {
+                HistoryPane(state.history, onOpen = onOpenHistory) { onGo(Screen.Settings) }
+            }
+        }
         if (state.screen == Screen.Devices) {
             DevicesPane(
                 state = state,
@@ -402,33 +429,17 @@ fun AppScreen(
                 Screen.Edit -> {}
                 Screen.Pending -> {}
                 Screen.Approved -> {}
-                Screen.Scan -> ScanPane(
-                    onBack = { onGo(Screen.Devices) },
-                    onCode = onPairOffer,
-                )
+                Screen.Scan -> {}
                 Screen.Devices -> {}
                 Screen.Leases -> {}
                 Screen.DiskWrites -> {}
                 Screen.DiskWriteDetail -> {}
                 Screen.Settings -> {}
-                Screen.Import -> ImportPane(
-                    state = state,
-                    onToggle = onToggleImport,
-                    onToggleAll = onToggleAllImport,
-                    onConfirm = onConfirmImport,
-                    onCancel = onCancelImport,
-                )
+                Screen.Import -> {}
                 Screen.Pair -> {}
                 Screen.Pairings -> {}
-                Screen.History -> HistoryPane(state.history, onOpen = onOpenHistory) { onGo(Screen.Settings) }
-                Screen.HistoryDetail -> {
-                    val entry = state.history.firstOrNull { it.requestId == state.openHistoryId }
-                    if (entry != null) {
-                        HistoryDetailPane(entry) { onGo(Screen.History) }
-                    } else {
-                        HistoryPane(state.history, onOpen = onOpenHistory) { onGo(Screen.Settings) }
-                    }
-                }
+                Screen.History -> {}
+                Screen.HistoryDetail -> {}
             }
         }
         if (tabbed) {
