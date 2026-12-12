@@ -156,7 +156,10 @@ export async function safeVerifyOrigins(page, target, cfg, navState) {
 // Buffer; strings are rejected because they cannot be zeroized. This helper
 // synchronously copies the input into an internal Buffer and zeroizes that
 // copy when the request settles. The caller still owns and must zeroize the
-// original Buffer after the returned promise resolves or rejects.
+// original Buffer after the returned promise resolves or rejects. Note the
+// internal copy is cleared at settle time, so body integrity after settle is
+// not guaranteed (a bridge that rejects early may settle before every byte
+// was written); the server must validate whatever it received.
 export function postLoopback({ bridgeUrl, nonce, body, contentType, extraHeaders = {}, sensitiveBody = false }) {
   return new Promise((resolve, reject) => {
     const u = new URL(bridgeUrl);
