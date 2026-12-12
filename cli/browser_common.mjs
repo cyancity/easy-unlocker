@@ -169,7 +169,8 @@ export function postLoopback({ bridgeUrl, nonce, body, contentType, extraHeaders
       reject(new Error('sensitive bridge body must be a zeroizable Buffer'));
       return;
     }
-    const source = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+    const callerOwnedBuffer = Buffer.isBuffer(body);
+    const source = callerOwnedBuffer ? body : Buffer.from(String(body), 'utf8');
     const payload = Buffer.alloc(source.length);
     source.copy(payload);
     const chunks = [];
@@ -180,55 +181,69 @@ export function postLoopback({ bridgeUrl, nonce, body, contentType, extraHeaders
       }
       chunks.length = 0;
     };
+    const zeroRequestBodies = () => {
+      payload.fill(0);
+      if (!callerOwnedBuffer) source.fill(0);
+    };
     const settleReject = (err) => {
       if (settled) return;
       settled = true;
-      payload.fill(0);
+      zeroRequestBodies();
       zeroChunks();
       reject(err);
     };
     const settleResolve = (value) => {
       if (settled) return;
       settled = true;
-      payload.fill(0);
+      zeroRequestBodies();
       zeroChunks();
       resolve(value);
     };
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port,
-        path: u.pathname,
-        method: 'POST',
-        agent: false,
-        headers: {
-          Host: `127.0.0.1:${u.port}`,
-          'Content-Type': contentType,
-          'Content-Length': payload.length,
-          'X-EasyGet-Nonce': nonce,
-          ...extraHeaders,
+    let req;
+    try {
+      req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: u.pathname,
+          method: 'POST',
+          agent: false,
+          headers: {
+            Host: `127.0.0.1:${u.port}`,
+            'Content-Type': contentType,
+            'Content-Length': payload.length,
+            'X-EasyGet-Nonce': nonce,
+            ...extraHeaders,
+          },
         },
-      },
-      (res) => {
-        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        res.on('error', settleReject);
-        res.on('close', () => {
-          if (!settled) settleReject(new Error('bridge response closed before completion'));
-        });
-        res.on('end', () => {
-          const raw = Buffer.concat(chunks);
-          let text = '';
-          try {
-            text = raw.toString('utf8');
-          } finally {
-            raw.fill(0);
-          }
-          settleResolve({ status: res.statusCode || 0, text });
-        });
-      },
-    );
+        (res) => {
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('error', settleReject);
+          res.on('close', () => {
+            if (!settled) settleReject(new Error('bridge response closed before completion'));
+          });
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks);
+            let text = '';
+            try {
+              text = raw.toString('utf8');
+            } finally {
+              raw.fill(0);
+            }
+            settleResolve({ status: res.statusCode || 0, text });
+          });
+        },
+      );
+    } catch (err) {
+      settleReject(err);
+      return;
+    }
     req.on('error', settleReject);
-    req.write(payload);
-    req.end();
+    try {
+      req.write(payload);
+      req.end();
+    } catch (err) {
+      settleReject(err);
+    }
   });
 }
