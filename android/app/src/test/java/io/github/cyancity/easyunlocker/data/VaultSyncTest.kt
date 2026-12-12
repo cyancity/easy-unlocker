@@ -103,6 +103,33 @@ class VaultSyncTest {
     }
 
     @Test
+    fun phonePurposeEditSyncsAndKeepsOtherDesktopKeys() {
+        val phone = phone()
+        phone.add("OPENAI_API_KEY", "sk-1")
+        val broker = FakeBroker(blobOf(phone))
+        val desk = desk(broker.blob!!)
+        clock = 2_000
+        val deskId = desk.items().single().id
+        desk.updateExtra(deskId) { it + mapOf("category" to "\"api\"", "usages" to "[]") }
+        broker.overwrite(blobOf(desk))
+        VaultSyncer(phone).pull("gw", broker)
+        clock = 3_000
+        val id = phone.items().single().id
+
+        phone.updateExtra(id) { ItemMeta.withPurpose(it, "Sellerpen 起草回信。还有第二句") }
+        VaultSyncer(phone).pull("gw", broker)
+
+        val synced = desk(broker.blob!!).items().single()
+        val meta = ItemMeta.of(synced)
+        assertEquals("sk-1", synced.secret)
+        assertEquals("Sellerpen 起草回信。还有第二句", meta.purpose)
+        assertEquals("Sellerpen 起草回信", meta.purposeShort)
+        assertEquals("user", meta.purposeSource)
+        assertEquals(CredCategory.API, meta.category)
+        assertEquals("[]", synced.extra["usages"])
+    }
+
+    @Test
     fun newerPhoneEditIsNotSilentlyOverwrittenByOlderRemote() {
         val phone = phone()
         phone.add("github", "gh-1")

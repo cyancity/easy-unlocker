@@ -166,6 +166,7 @@ class MainActivity : FragmentActivity() {
                 AppScreen(
                     state = state,
                     skipUnlockVisual = skipUnlockVisual && state.fromNotification && state.canFingerprint,
+                    secureScreen = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0,
                     onCreate = {
                         confirmBiometric(
                             title = "启用指纹封存并创建保险库",
@@ -248,6 +249,17 @@ class MainActivity : FragmentActivity() {
                     onClearFormError = vm::clearFormError,
                     onDelete = vm::deleteItem,
                     onCopy = { field -> copySecret(state, field) },
+                    onSavePurpose = { text ->
+                        val id = vm.state.value.openItemId
+                        if (id != null) {
+                            confirmBiometric(
+                                title = "指纹确认修改条目",
+                                subtitle = "改写已有条目每次都需指纹确认",
+                                requireBiometric = true,
+                                strongMissing = "修改已有条目必须通过指纹确认，请先在系统设置中录入指纹",
+                            ) { via -> vm.savePurpose(id, text, via) }
+                        }
+                    },
                     onPair = vm::pair,
                     onSwitchGateway = { id -> vm.switchPairing(id) },
                     onSwitchToPending = vm::switchPairingForPending,

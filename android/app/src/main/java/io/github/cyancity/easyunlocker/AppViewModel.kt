@@ -10,6 +10,7 @@ import io.github.cyancity.easyunlocker.crypto.SshCert
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.data.ActiveLease
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
+import io.github.cyancity.easyunlocker.data.ItemMeta
 import io.github.cyancity.easyunlocker.data.ApprovalValidation
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
@@ -873,6 +874,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openItem(id: String) {
         _state.value = _state.value.copy(screen = Screen.Item, openItemId = id, formError = "")
+        // 详情页要显示「有 N 台机器拿着这条的免批租约」：配对了就静默拉一次。
+        if (_state.value.paired) loadLeases(silent = true)
+    }
+
+    /**
+     * 详情页原地改用途：只动 extra 里 purpose、purpose_short、purpose_source 三个键。
+     * 改的是已有条目、要写盘，和覆盖值一样每次都要强指纹（[via] 必须是 biometric）。
+     */
+    fun savePurpose(id: String, purpose: String, via: String) {
+        if (!repo.isUnlocked()) return
+        ApprovalPolicy.checkItemSave(overwriting = true, via = via)?.let {
+            _state.value = _state.value.copy(toast = it)
+            return
+        }
+        runCatching {
+            repo.updateExtra(id) { ItemMeta.withPurpose(it, purpose) }
+            _state.value = _state.value.copy(
+                items = repo.items(),
+                toast = if (purpose.isBlank()) "已清空用途" else "已保存用途",
+            )
+        }.onFailure { _state.value = _state.value.copy(toast = it.message ?: "无法保存") }
     }
 
     fun openHistory(id: String) {

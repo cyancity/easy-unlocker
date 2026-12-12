@@ -10,13 +10,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -51,6 +51,8 @@ private sealed class Sheet {
 fun AppScreen(
     state: UiState,
     skipUnlockVisual: Boolean,
+    /** 正式包设了 FLAG_SECURE；调试包没设，详情页就不说「已屏蔽截屏」。 */
+    secureScreen: Boolean,
     onCreate: () -> Unit,
     onEnableBiometricSeal: () -> Unit,
     onCompleteOnboardingPassword: (String, String) -> Unit,
@@ -70,6 +72,7 @@ fun AppScreen(
     onClearFormError: () -> Unit,
     onDelete: (String) -> Unit,
     onCopy: (String) -> Unit,
+    onSavePurpose: (String) -> Unit,
     onPair: (String, String, String) -> Unit,
     onSwitchGateway: (String) -> Unit,
     onSwitchToPending: (String) -> Unit,
@@ -149,8 +152,8 @@ fun AppScreen(
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
     // 已换成 v2 的页面自己处理状态栏和手势条（玻璃顶栏铺到状态栏后面），不走下面那个留边的 Column。
-    val vaultShown = state.screen == Screen.Vault || (state.screen == Screen.Item && openItem == null)
-    val fullBleed = vaultShown
+    val vaultShown = state.screen == Screen.Vault
+    val fullBleed = vaultShown || state.screen == Screen.Item
     val showBiometricBanner = VaultAuthFlow.shouldShowBiometricSealBanner(
         isUnlocked = state.screen != Screen.Setup && state.screen != Screen.Unlock,
         isOnboarding = state.screen == Screen.SetupSecurity,
@@ -209,6 +212,19 @@ fun AppScreen(
                 onOpenLegacyRecovery = onOpenLegacyRecovery,
             )
         }
+        if (state.screen == Screen.Item) {
+            ItemScreen(
+                state = state,
+                item = openItem,
+                secureScreen = secureScreen,
+                onBack = { onGo(Screen.Vault) },
+                onMenu = { openItem?.let { sheet = Sheet.Menu(it.id) } },
+                onCopy = onCopy,
+                onGoPending = { onGo(Screen.Pending) },
+                onGoLeases = onOpenLeases,
+                purposeSlot = { meta -> PurposeSection(meta, onSavePurpose) },
+            )
+        }
         if (!fullBleed) Column(
             Modifier
                 .fillMaxSize()
@@ -247,17 +263,7 @@ fun AppScreen(
                 )
                 Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
                 Screen.Vault -> {}
-                Screen.Item -> {
-                    if (openItem != null) {
-                        ItemPane(
-                            item = openItem,
-                            autoLock = state.autoLock,
-                            onBack = { onGo(Screen.Vault) },
-                            onMenu = { sheet = Sheet.Menu(openItem.id) },
-                            onCopy = onCopy,
-                        )
-                    }
-                }
+                Screen.Item -> {}
                 Screen.Edit -> EditPane(
                     isNew = state.editingId == null,
                     initialName = editItem?.name.orEmpty(),
