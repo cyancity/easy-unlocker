@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func configureFillCmd(cmd *exec.Cmd) {
+func configureBrowserCmd(cmd *exec.Cmd) {
 	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
