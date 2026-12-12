@@ -408,12 +408,21 @@ func applyFields(it *Item, fields map[string]string) {
 
 func applyPurpose(it *Item, raw string) {
 	if purpose := strings.TrimSpace(raw); purpose == "" {
-		delete(it.Extra, "purpose")
-		delete(it.Extra, "purpose_source")
+		ClearPurposeExtra(it.Extra)
 	} else {
 		ex := ensureExtra(it)
 		ex["purpose"], _ = json.Marshal(purpose)
 		ex["purpose_source"], _ = json.Marshal("user")
+	}
+}
+
+// ClearPurposeExtra 清空已存在的用途元数据键。条目级合并会补上败方独有键，
+// 所以清空必须写 JSON 空串哨兵，不能删键；原来就没有的键不补。
+func ClearPurposeExtra(extra map[string]json.RawMessage) {
+	for _, key := range []string{"purpose", "purpose_short", "purpose_source"} {
+		if _, ok := extra[key]; ok {
+			extra[key], _ = json.Marshal("")
+		}
 	}
 }
 

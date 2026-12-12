@@ -88,6 +88,7 @@
 - `items[].updated_at`：该条目最后一次被改动的时间，Unix epoch 毫秒整数（≥0）。任何一端新增或改动条目时写入 `max(当前毫秒, 原 updated_at + 1)`，保证单调递增；缺省按 0 处理。
 - 顶层 `deleted`：墓碑表 `{ "<item id>": <删除时的 Unix epoch 毫秒> }`。删除条目时把它的 `id` 记进来。某一端重新写入这个 `id` 的条目时，必须把它从 `deleted` 里移除。按 `updated_at` 与墓碑合并的具体规则以 Android 同步实现为准，各端照它对齐。
 - `items[].origin`：可选。`"dotenv"` 表示条目由 `easyGet import-env` 创建；`import-env --on-conflict overwrite` 只覆写带这个标记、按主名命中、且只有一栏有值的条目，经别名命中或手工条目一律跳过并在账本里写明命中了哪条。
+- 需要跨端覆盖旧值的元数据键（如 `purpose` / `purpose_short` / `purpose_source` / `sort_letter`）清空时必须写 JSON 空串 `""`，不得删键；条目级合并会补回败方独有键，删键会让旧值复活。
 - 端上必须原样保留自己不认识的字段（条目内与顶层都是），否则跨端往返会丢数据。
 - Go 版在同一把锁内比较并写入，落盘失败回滚内存；worker 版在 Durable Object 的 `storage.transaction` 内比较并写入。
 

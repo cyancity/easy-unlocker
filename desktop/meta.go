@@ -248,8 +248,7 @@ func (a *App) SetItemPurpose(name, text string) error {
 			item.Extra = map[string]json.RawMessage{}
 		}
 		if purpose == "" {
-			delete(item.Extra, "purpose")
-			delete(item.Extra, "purpose_source")
+			vaultwrite.ClearPurposeExtra(item.Extra)
 		} else {
 			item.Extra["purpose"], _ = json.Marshal(purpose)
 			item.Extra["purpose_source"], _ = json.Marshal("user")

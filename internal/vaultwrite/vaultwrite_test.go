@@ -161,11 +161,44 @@ func TestAddAndUpdateItemSingleMultiFieldAndMultilineJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateItem clear purpose: %v", err)
 	}
-	if _, ok := cleared.Extra["purpose"]; ok {
-		t.Fatal("purpose must be deleted when set to empty string")
+	if string(cleared.Extra["purpose"]) != `""` || string(cleared.Extra["purpose_source"]) != `""` {
+		t.Fatalf("clearing purpose must write empty-string sentinels: %v", cleared.Extra)
+	}
+	if _, ok := cleared.Extra["purpose_short"]; ok {
+		t.Fatal("purpose_short must not be created when it did not exist before")
 	}
 	if _, err := UpdateItem(&p, "NO_SUCH_ITEM", ItemInput{Fields: map[string]string{"secret": "x"}}, 320); !errors.Is(err, ErrItemNotFound) {
 		t.Fatalf("missing item err = %v, want ErrItemNotFound", err)
+	}
+}
+
+// Regression: a desktop-side purpose clear must survive merging with a stale copy that still has the old metadata.
+func TestClearedPurposeSurvivesMergeWithStaleCopy(t *testing.T) {
+	stale := Plaintext{
+		VaultID: "v-purpose",
+		Items: []Item{{
+			ID: "id-purpose", Name: "OPENAI_API_KEY", Aliases: []string{}, Secret: "secret", UpdatedAt: 100,
+			Extra: map[string]json.RawMessage{
+				"purpose":        json.RawMessage(`"旧用途"`),
+				"purpose_short":  json.RawMessage(`"旧短用途"`),
+				"purpose_source": json.RawMessage(`"user"`),
+			},
+		}},
+	}
+	cleared := ClonePlaintext(stale)
+	if _, err := UpdateItem(&cleared, "OPENAI_API_KEY", ItemInput{Purpose: strPtr("")}, 200); err != nil {
+		t.Fatalf("UpdateItem clear purpose: %v", err)
+	}
+
+	merged := Merge(cleared, stale).Plaintext
+	if len(merged.Items) != 1 {
+		t.Fatalf("merged items = %+v", merged.Items)
+	}
+	extra := merged.Items[0].Extra
+	for _, key := range []string{"purpose", "purpose_short", "purpose_source"} {
+		if string(extra[key]) != `""` {
+			t.Fatalf("merged %s = %s, want empty-string sentinel; all extra=%v", key, extra[key], extra)
+		}
 	}
 }
 

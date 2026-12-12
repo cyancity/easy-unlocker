@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cyancity/easy-unlocker/internal/vaultwrite"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -129,6 +130,43 @@ func TestItemDetailRevealPurposeAndClearClipboard(t *testing.T) {
 	}
 	if err := app.SetItemPurpose("OPENAI_API_KEY", "x"); err == nil {
 		t.Fatal("locked vault must refuse SetItemPurpose")
+	}
+}
+
+// Regression: desktop SetItemPurpose("") must write empty-string sentinels so a stale
+// device copy cannot resurrect purpose metadata through item-level merge.
+func TestSetItemPurposeClearSurvivesMergeWithStaleCopy(t *testing.T) {
+	isolateConfig(t)
+	fb := newFakeBroker(t)
+	fb.revMode = "json"
+	plain := `{"vault_id":"v-purpose-clear","items":[` +
+		`{"id":"1","name":"OPENAI_API_KEY","aliases":[],"secret":"sk-fixture","note":"","updated_at":100,` +
+		`"purpose":"旧用途","purpose_short":"旧短用途","purpose_source":"user"}` +
+		`]}`
+	staleBlob := sealTestBlob(t, testVaultKey, plain)
+	fb.setVault(staleBlob, "wrap-fixture")
+	app := unlockedTestApp(t, fb.URL(), staleBlob)
+
+	if err := app.SetItemPurpose("OPENAI_API_KEY", ""); err != nil {
+		t.Fatalf("SetItemPurpose clear: %v", err)
+	}
+	clearedPlain, err := decryptVault(fb.currentVault().Blob, testVaultKey)
+	if err != nil {
+		t.Fatalf("decrypt uploaded vault: %v", err)
+	}
+	stalePlain, err := decryptVault(staleBlob, testVaultKey)
+	if err != nil {
+		t.Fatalf("decrypt stale vault: %v", err)
+	}
+	merged := vaultwrite.Merge(clearedPlain, stalePlain).Plaintext
+	if len(merged.Items) != 1 {
+		t.Fatalf("merged items = %+v", merged.Items)
+	}
+	extra := merged.Items[0].Extra
+	for _, key := range []string{"purpose", "purpose_short", "purpose_source"} {
+		if string(extra[key]) != `""` {
+			t.Fatalf("merged %s = %s, want empty-string sentinel; all extra=%v", key, extra[key], extra)
+		}
 	}
 }
 
