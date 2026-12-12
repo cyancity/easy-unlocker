@@ -72,7 +72,7 @@
 | 能力 | 状态 |
 |---|---|
 | env / list / sign 请求 | ✅ |
-| `easyGet mcp` 本地 stdio MCP 服务 | 🚧 | 首个切片仅暴露 metadata-only `credentials_list`（条目名/别名、缓存新旧、本机活跃租约元数据），stdio stdout 只承载 newline-delimited JSON-RPC，诊断走 stderr；不提供任何明文读取工具。`credentials_request/exec/write_file/put/fill` 后续小切片接入 |
+| `easyGet mcp` 本地 stdio MCP 服务 | ✅ | stdio stdout 只承载 newline-delimited JSON-RPC，诊断走 stderr；六个工具的响应都不含明文：`credentials_list`（条目名/别名、缓存新旧、本机活跃租约元数据）、`credentials_request`（租约优先、缺失走一次批量审批，返回 5 分钟一次性不透明句柄，租约句柄不留明文、执行时在线换片）、`credentials_exec`（argv 直跑禁 shell 与吐值命令，子进程只给最小白名单环境加注入项，环境变量/私有临时目录挂载，输出对注入秘密及其 base64/hex/URL/JSON 转义与倒序变体脱敏；威胁模型：批准 exec 等同批准该命令访问凭据，命令名单与脱敏只减少意外泄露、无沙箱）、`credentials_write_file`（落盘走 delivery=file 每次手机批 + 落盘审计如实回报）、`credentials_put`（仅工作区内文件或 `EU_MCP_` 前缀 env 来源、无 value 参数、MCP 永不删来源）、`credentials_fill`（回环桥填充白名单结果） |
 | `--write-env-key <KEY>`（`.env` 单键原子更新） | ✅ | 配合 `--write-to <path>` 使用，保留原文件其它行与注释，临时文件 + 原子替换（Windows 用 `MoveFileEx`），私有权限/ACL；`delivery=file` 每次必经手机确认且禁用 `--lease` |
 | `--field password\|note`（点名放哪栏） | ✅ | 请求方的建议，批准端可改；空 = 批准端按「有密码放密码、没密码放备注」自己定 |
 | `--ssh-user`/`--cert-ttl`/`--identity` | ✅ |
