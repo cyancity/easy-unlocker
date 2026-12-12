@@ -12,7 +12,7 @@ class PutProtocolTest {
 
     private fun payloadJson(mutate: (JSONObject) -> Unit = {}): String {
         val o = JSONObject()
-            .put("v", 1)
+            .put("v", 2)
             .put("kind", "put")
             .put("item", "android-google-services")
             .put("aliases", org.json.JSONArray().put("google-services.json"))
@@ -24,8 +24,27 @@ class PutProtocolTest {
             .put("content_type", "application/json")
             .put("on_conflict", PutProtocol.CONFLICT_FAIL)
             .put("origin", "agent-put")
+            .put("seal_public_key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
         mutate(o)
         return o.toString()
+    }
+
+    // Exact wire literal produced by Go's EncodePutPayload (see
+    // TestPutPayloadCrossEndFixtureVector in internal/protocol). If either
+    // side drifts in field names, encoding, or version, one test goes red.
+    @Test
+    fun decodeAcceptsGoCrossEndFixtureVector() {
+        val raw = """{"v":2,"kind":"put","item":"OPENAI_API_KEY","aliases":["oai"],"category":"api","field":"password","value":"sk-fixture-value","created_at":1700000000,"on_conflict":"fail","origin":"agent-put","seal_public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"""
+        val p = PutProtocol.decodePayload(raw.toByteArray(Charsets.UTF_8))
+        assertEquals("OPENAI_API_KEY", p.item)
+        assertEquals(VaultField.PASSWORD, p.field)
+        assertEquals("sk-fixture-value", p.value)
+        assertEquals(1700000000L, p.createdAt)
+        assertEquals("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", p.sealPublicKey)
+        // The pre-binding v1 shape must be rejected explicitly.
+        assertThrows(IllegalArgumentException::class.java) {
+            PutProtocol.decodePayload(raw.replace("\"v\":2", "\"v\":1").toByteArray(Charsets.UTF_8))
+        }
     }
 
     @Test
