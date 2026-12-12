@@ -150,7 +150,14 @@ export async function safeVerifyOrigins(page, target, cfg, navState) {
 
 // postLoopback is intentionally node:http-based: global fetch/undici may honor
 // proxy environment variables, while this bridge must only ever reach 127.0.0.1.
-export function postLoopback({ bridgeUrl, nonce, body, contentType, extraHeaders = {} }) {
+//
+// Body ownership contract: non-secret metadata may be a string. A sensitive
+// body (capture plaintext) must set sensitiveBody and pass a caller-owned
+// Buffer; strings are rejected because they cannot be zeroized. This helper
+// synchronously copies the input into an internal Buffer and zeroizes that
+// copy when the request settles. The caller still owns and must zeroize the
+// original Buffer after the returned promise resolves or rejects.
+export function postLoopback({ bridgeUrl, nonce, body, contentType, extraHeaders = {}, sensitiveBody = false }) {
   return new Promise((resolve, reject) => {
     const u = new URL(bridgeUrl);
     const port = Number(u.port);
@@ -158,7 +165,35 @@ export function postLoopback({ bridgeUrl, nonce, body, contentType, extraHeaders
       reject(new Error('non-loopback bridge'));
       return;
     }
-    const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+    if (sensitiveBody && !Buffer.isBuffer(body)) {
+      reject(new Error('sensitive bridge body must be a zeroizable Buffer'));
+      return;
+    }
+    const source = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+    const payload = Buffer.alloc(source.length);
+    source.copy(payload);
+    const chunks = [];
+    let settled = false;
+    const zeroChunks = () => {
+      for (const c of chunks) {
+        if (Buffer.isBuffer(c)) c.fill(0);
+      }
+      chunks.length = 0;
+    };
+    const settleReject = (err) => {
+      if (settled) return;
+      settled = true;
+      payload.fill(0);
+      zeroChunks();
+      reject(err);
+    };
+    const settleResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      payload.fill(0);
+      zeroChunks();
+      resolve(value);
+    };
     const req = http.request(
       {
         hostname: '127.0.0.1',
@@ -175,32 +210,24 @@ export function postLoopback({ bridgeUrl, nonce, body, contentType, extraHeaders
         },
       },
       (res) => {
-        const chunks = [];
-        const zeroChunks = () => {
-          for (const c of chunks) {
-            if (Buffer.isBuffer(c)) c.fill(0);
-          }
-          chunks.length = 0;
-        };
         res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        res.on('error', (err) => {
-          zeroChunks();
-          reject(err);
+        res.on('error', settleReject);
+        res.on('close', () => {
+          if (!settled) settleReject(new Error('bridge response closed before completion'));
         });
         res.on('end', () => {
           const raw = Buffer.concat(chunks);
-          zeroChunks();
           let text = '';
           try {
             text = raw.toString('utf8');
           } finally {
             raw.fill(0);
           }
-          resolve({ status: res.statusCode || 0, text });
+          settleResolve({ status: res.statusCode || 0, text });
         });
       },
     );
-    req.on('error', reject);
+    req.on('error', settleReject);
     req.write(payload);
     req.end();
   });
