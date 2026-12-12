@@ -5,6 +5,7 @@ import androidx.core.app.NotificationCompat
 import io.github.cyancity.easyunlocker.data.DiskWriteEvent
 import io.github.cyancity.easyunlocker.data.Pairing
 import io.github.cyancity.easyunlocker.data.VaultAuthFlow
+import io.github.cyancity.easyunlocker.data.VaultWriteEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -23,6 +24,8 @@ class DiskWriteNotificationTest {
             ActiveNotificationRef(id = 201, tag = Notifications.DISK_WRITE_NOTIFICATION_TAG, channelId = Notifications.DISK_WRITE_CHANNEL_ID),
             ActiveNotificationRef(id = 202, tag = null, channelId = Notifications.DISK_WRITE_CHANNEL_ID),
             ActiveNotificationRef(id = 203, tag = Notifications.DISK_WRITE_NOTIFICATION_TAG, channelId = "other"),
+            ActiveNotificationRef(id = 301, tag = null, channelId = Notifications.VAULT_WRITE_CHANNEL_ID),
+            ActiveNotificationRef(id = 302, tag = Notifications.VAULT_WRITE_NOTIFICATION_TAG, channelId = "other"),
         )
         val toCancel = Notifications.selectApprovalNotificationsToCancel(active)
         assertEquals(listOf(101, 102), toCancel.map { it.id })
@@ -199,6 +202,107 @@ class DiskWriteNotificationTest {
         assertEquals("解锁手机查看详情", pub.shortText)
         assertFalse(pub.shortText.contains("/"))
         assertFalse(pub.bigText.contains(".env"))
+    }
+
+    @Test
+    fun formatVaultWriteNotificationUsesOnlyMetadataAndSafeFallback() {
+        val event = VaultWriteEvent(
+            id = "vw-1",
+            requestId = "req-put-1",
+            writerDeviceId = "dev-phone",
+            writerDeviceName = "手机批准端",
+            item = "OPENAI_API_KEY",
+            field = "password",
+            action = "added",
+            vaultItemId = "item-1",
+            vaultRev = 7,
+            requesterDeviceId = "dev-agent",
+            requesterDeviceName = "arm-free",
+            writtenAt = "2026-12-11T08:05:00Z",
+            createdAt = "2026-12-11T08:05:01Z",
+        )
+        val c = Notifications.formatVaultWriteNotification(event, ZoneOffset.UTC)
+        assertEquals("新凭据已入库", c.title)
+        assertTrue(c.shortText.contains("arm-free"))
+        assertTrue(c.shortText.contains("OPENAI_API_KEY"))
+        assertTrue(c.bigText.contains("手机批准端"))
+        assertTrue(c.bigText.contains("保险库版本：7"))
+        assertFalse(c.bigText.contains("secret"))
+        assertFalse(c.bigText.contains("value"))
+
+        val fallback = Notifications.formatVaultWriteNotification(null, ZoneOffset.UTC)
+        assertEquals(Notifications.FALLBACK_VAULT_WRITE_TITLE, fallback.title)
+        assertEquals(Notifications.FALLBACK_VAULT_WRITE_BODY, fallback.shortText)
+    }
+
+    @Test
+    fun vaultWritePushHandlerFetchesMatchingGatewayAndRejectsInvalidEventId() {
+        val p1 = Pairing("id-1", "Main", "https://gw1.example.com/", "tok-1")
+        val p2 = Pairing("id-2", "Backup", "https://gw2.example.com", "tok-2")
+        val event = VaultWriteEvent(
+            id = "vw-42",
+            requestId = "req-42",
+            item = "OPENAI_API_KEY",
+            requesterDeviceName = "arm-free",
+        )
+        var ignoredShown = 0
+        val ignored = VaultWritePushHandler.handleDataMessage(
+            data = mapOf("kind" to "request", "request_id" to "req-1"),
+            pairings = listOf(p1),
+            fetchEvent = { _, _ -> error("must not fetch") },
+            showNotification = { _, _, _ -> ignoredShown++ },
+        )
+        assertFalse(ignored)
+        assertEquals(0, ignoredShown)
+
+        val queried = mutableListOf<String>()
+        var captured: VaultWriteEvent? = null
+        val handled = VaultWritePushHandler.handleDataMessage(
+            data = mapOf(
+                Notifications.EXTRA_KIND to Notifications.KIND_VAULT_WRITE,
+                Notifications.EXTRA_EVENT_ID to "vw-42",
+                Notifications.EXTRA_GATEWAY to "HTTPS://GW1.EXAMPLE.COM",
+            ),
+            pairings = listOf(p1, p2),
+            fetchEvent = { pairing, eventId ->
+                queried += pairing.url
+                assertEquals("vw-42", eventId)
+                event
+            },
+            showNotification = { _, _, ev -> captured = ev },
+        )
+        assertTrue(handled)
+        assertEquals(listOf("https://gw1.example.com/"), queried)
+        assertEquals("arm-free", captured?.requesterDeviceName)
+
+        var fetchCalled = false
+        var strippedId = "sentinel"
+        val invalidHandled = VaultWritePushHandler.handleDataMessage(
+            data = mapOf(
+                Notifications.EXTRA_KIND to Notifications.KIND_VAULT_WRITE,
+                Notifications.EXTRA_EVENT_ID to "../bad",
+                Notifications.EXTRA_GATEWAY to "https://gw1.example.com",
+            ),
+            pairings = listOf(p1),
+            fetchEvent = { _, _ ->
+                fetchCalled = true
+                null
+            },
+            showNotification = { eventId, _, _ -> strippedId = eventId },
+        )
+        assertTrue(invalidHandled)
+        assertFalse(fetchCalled)
+        assertEquals("", strippedId)
+    }
+
+    @Test
+    fun vaultWriteNotificationUsesPrivateVisibilityAndSanitizedLockscreenPublicVersion() {
+        assertEquals(Notification.VISIBILITY_PRIVATE, Notifications.VAULT_WRITE_CHANNEL_VISIBILITY)
+        assertEquals(NotificationCompat.VISIBILITY_PRIVATE, Notifications.VAULT_WRITE_NOTIFICATION_VISIBILITY)
+        val pub = Notifications.publicVaultWriteNotificationContent()
+        assertEquals("新凭据已入库", pub.title)
+        assertEquals("解锁手机查看详情", pub.shortText)
+        assertFalse(pub.bigText.contains("OPENAI"))
     }
 
     @Test

@@ -444,6 +444,47 @@ class VaultRepository internal constructor(
         }
     }
 
+    /** 当前明文结构（不可变数据类）；只给 VaultSyncer 做乐观锁写入，UI 仍走具体 add/update。 */
+    @Synchronized
+    fun plaintextIfUnlocked(): VaultPlaintext? = if (key == null) null else cache
+
+    /**
+     * 用当前 vault key 加密一份候选明文但不落盘、不改缓存。
+     * 乐观锁推送必须先拿远端确认；直接改本地再上传会在 409 时无法干净重放写入意图。
+     */
+    @Synchronized
+    fun encodePayloadIfUnlocked(next: VaultPlaintext): String? {
+        val k = key ?: return null
+        val parsed = if (file.exists()) readFile() else VaultFile(salt = VaultCrypto.b64(ByteArray(16)), nonce = "", ciphertext = "")
+        val salt = if (file.exists()) VaultCrypto.unb64(parsed.salt) else ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        val plain = VaultCodec.encodePlain(next).toByteArray(Charsets.UTF_8)
+        val (nonce, ct) = try {
+            VaultCrypto.encryptVault(k, plain)
+        } finally {
+            plain.fill(0)
+        }
+        return VaultCodec.encodeFile(
+            VaultCrypto.b64(salt),
+            VaultCrypto.b64(nonce),
+            VaultCrypto.b64(ct),
+            parsed.ops.takeIf { file.exists() } ?: 3,
+            parsed.memKiB.takeIf { file.exists() } ?: 64 * 1024,
+        )
+    }
+
+    /**
+     * 远端已接受 [encoded] 后采纳候选明文。返回 null = 已锁；false = 期间有别的本地写入，
+     * 调用方要重新同步/合并，绝不能直接覆盖那份更新。
+     */
+    @Synchronized
+    fun adoptEncodedIfUnlocked(expectedBase: VaultPlaintext, next: VaultPlaintext, encoded: String): Boolean? {
+        if (key == null) return null
+        if (cache != expectedBase) return false
+        file.writeText(encoded)
+        cache = next
+        return true
+    }
+
     /** password.wrap 原文（密文 JSON），桌面端同步解锁用；没设密码时给空串。 */
     fun passwordWrapJson(): String = passwordWrap.wrapJson()
 

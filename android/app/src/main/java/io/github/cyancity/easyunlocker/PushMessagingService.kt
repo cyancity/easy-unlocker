@@ -6,6 +6,7 @@ import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.DiskWriteEvent
 import io.github.cyancity.easyunlocker.data.Pairing
 import io.github.cyancity.easyunlocker.data.PairingStore
+import io.github.cyancity.easyunlocker.data.VaultWriteEvent
 import io.github.cyancity.easyunlocker.data.normalizeGatewayUrl
 
 /**
@@ -60,6 +61,48 @@ internal object DiskWritePushHandler {
         ).diskWriteEvent(eventId)
 }
 
+/** kind=vault_write 的后台拉取与本地通知；data-only 推送本身不含任何条目元数据。 */
+internal object VaultWritePushHandler {
+    private const val FETCH_TIMEOUT_MS = 5000
+
+    fun handleDataMessage(
+        data: Map<String, String>,
+        pairings: List<Pairing>,
+        fetchEvent: (Pairing, String) -> VaultWriteEvent?,
+        showNotification: (eventId: String, gateway: String, event: VaultWriteEvent?) -> Unit,
+    ): Boolean {
+        if (data[Notifications.EXTRA_KIND]?.trim() != Notifications.KIND_VAULT_WRITE) {
+            return false
+        }
+        val rawEventId = data[Notifications.EXTRA_EVENT_ID].orEmpty()
+        val safeEventId = if (BrokerClient.isValidEventId(rawEventId)) rawEventId else ""
+        val gateway = data[Notifications.EXTRA_GATEWAY]?.trim().orEmpty()
+        var fetched: VaultWriteEvent? = null
+        var resolvedGateway = gateway
+        if (safeEventId.isNotEmpty()) {
+            val targets = DiskWritePushHandler.resolveTargetPairings(gateway, pairings)
+            for (pairing in targets) {
+                val ev = runCatching { fetchEvent(pairing, safeEventId) }.getOrNull()
+                if (ev != null) {
+                    fetched = ev
+                    if (resolvedGateway.isBlank()) resolvedGateway = pairing.url
+                    break
+                }
+            }
+        }
+        runCatching { showNotification(safeEventId, resolvedGateway, fetched) }
+        return true
+    }
+
+    fun fetchWithTimeout(pairing: Pairing, eventId: String): VaultWriteEvent? =
+        BrokerClient(
+            brokerUrl = pairing.url,
+            deviceToken = pairing.deviceToken,
+            connectTimeoutMs = FETCH_TIMEOUT_MS,
+            readTimeoutMs = FETCH_TIMEOUT_MS,
+        ).vaultWriteEvent(eventId)
+}
+
 /**
  * 处理 data-only 高优先级 FCM 推送（方案 N2：落盘审计通知）。
  *
@@ -89,7 +132,7 @@ class PushMessagingService : FirebaseMessagingService() {
             val data = message.data
             if (data.isEmpty()) return
             val pairings = PairingStore(applicationContext).load()
-            DiskWritePushHandler.handleDataMessage(
+            val handledDisk = DiskWritePushHandler.handleDataMessage(
                 data = data,
                 pairings = pairings,
                 fetchEvent = { pairing, eventId -> DiskWritePushHandler.fetchWithTimeout(pairing, eventId) },
@@ -97,6 +140,16 @@ class PushMessagingService : FirebaseMessagingService() {
                     Notifications.showDiskWriteNotification(applicationContext, eventId, gateway, event)
                 },
             )
+            if (!handledDisk) {
+                VaultWritePushHandler.handleDataMessage(
+                    data = data,
+                    pairings = pairings,
+                    fetchEvent = { pairing, eventId -> VaultWritePushHandler.fetchWithTimeout(pairing, eventId) },
+                    showNotification = { eventId, gateway, event ->
+                        Notifications.showVaultWriteNotification(applicationContext, eventId, gateway, event)
+                    },
+                )
+            }
         }
     }
 }

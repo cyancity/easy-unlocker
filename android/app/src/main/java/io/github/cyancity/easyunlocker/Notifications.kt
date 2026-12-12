@@ -15,6 +15,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.DiskWriteEvent
+import io.github.cyancity.easyunlocker.data.VaultField
+import io.github.cyancity.easyunlocker.data.VaultWriteEvent
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -35,13 +37,24 @@ data class DiskWriteNotificationContent(
 object Notifications {
     const val CHANNEL_ID = "unlock_v2"
     const val DISK_WRITE_CHANNEL_ID = "disk_write_v1"
+    const val VAULT_WRITE_CHANNEL_ID = "vault_write_v1"
     const val DISK_WRITE_NOTIFICATION_TAG = "disk_write"
+    const val VAULT_WRITE_NOTIFICATION_TAG = "vault_write"
 
     const val ACTION_OPEN_DISK_WRITE = "OPEN_DISK_WRITE"
+    const val ACTION_OPEN_VAULT_WRITE = "OPEN_VAULT_WRITE"
     const val EXTRA_KIND = "kind"
     const val EXTRA_EVENT_ID = "event_id"
     const val EXTRA_GATEWAY = "gateway"
     const val KIND_DISK_WRITE = "disk_write"
+    const val KIND_VAULT_WRITE = "vault_write"
+
+    const val FALLBACK_VAULT_WRITE_TITLE = "新凭据已入库"
+    const val FALLBACK_VAULT_WRITE_BODY = "有设备写入新的保险库条目，点开查看详情"
+    const val PUBLIC_VAULT_WRITE_TITLE = "新凭据已入库"
+    const val PUBLIC_VAULT_WRITE_BODY = "解锁手机查看详情"
+    const val VAULT_WRITE_CHANNEL_VISIBILITY = Notification.VISIBILITY_PRIVATE
+    const val VAULT_WRITE_NOTIFICATION_VISIBILITY = NotificationCompat.VISIBILITY_PRIVATE
 
     const val FALLBACK_DISK_WRITE_TITLE = "凭据已写入磁盘"
     const val FALLBACK_DISK_WRITE_BODY = "有设备写入磁盘凭据，点开查看详情"
@@ -56,7 +69,8 @@ object Notifications {
     internal fun selectApprovalNotificationsToCancel(
         active: List<ActiveNotificationRef>,
     ): List<ActiveNotificationRef> = active.filter { ref ->
-        ref.channelId != DISK_WRITE_CHANNEL_ID && ref.tag != DISK_WRITE_NOTIFICATION_TAG
+        ref.channelId != DISK_WRITE_CHANNEL_ID && ref.channelId != VAULT_WRITE_CHANNEL_ID &&
+            ref.tag != DISK_WRITE_NOTIFICATION_TAG && ref.tag != VAULT_WRITE_NOTIFICATION_TAG
     }
 
     /**
@@ -118,6 +132,22 @@ object Notifications {
             }
             nm.createNotificationChannel(diskWriteChannel)
         }
+        if (nm.getNotificationChannel(VAULT_WRITE_CHANNEL_ID) == null) {
+            val vaultWriteChannel = NotificationChannel(
+                VAULT_WRITE_CHANNEL_ID,
+                "入库审计提醒",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Agent 新增凭据入库时的实时审计提醒"
+                lockscreenVisibility = VAULT_WRITE_CHANNEL_VISIBILITY
+                setShowBadge(true)
+                enableLights(true)
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 180, 90, 180)
+                setSound(sound, audio)
+            }
+            nm.createNotificationChannel(vaultWriteChannel)
+        }
     }
 
     internal fun formatEventTime(stamp: String, zoneId: ZoneId = ZoneId.systemDefault()): String {
@@ -165,6 +195,90 @@ object Notifications {
             shortText = PUBLIC_DISK_WRITE_BODY,
             bigText = PUBLIC_DISK_WRITE_BODY,
         )
+
+    internal fun formatVaultWriteNotification(
+        event: VaultWriteEvent?,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): DiskWriteNotificationContent {
+        if (event == null) {
+            return DiskWriteNotificationContent(
+                title = FALLBACK_VAULT_WRITE_TITLE,
+                shortText = FALLBACK_VAULT_WRITE_BODY,
+                bigText = FALLBACK_VAULT_WRITE_BODY,
+            )
+        }
+        val requester = event.requesterDeviceName.ifBlank { event.requesterDeviceId.ifBlank { "未知设备" } }
+        val writer = event.writerDeviceName.ifBlank { event.writerDeviceId.ifBlank { "未知批准端" } }
+        val fieldLabel = if (event.field == VaultField.NOTE) "备注" else "密码"
+        val time = formatEventTime(event.writtenAt.ifBlank { event.createdAt }, zoneId)
+        val timeSuffix = if (time.isNotBlank()) " ($time)" else ""
+        return DiskWriteNotificationContent(
+            title = FALLBACK_VAULT_WRITE_TITLE,
+            shortText = "$requester · ${event.item}$timeSuffix",
+            bigText = "请求设备：$requester\n写入批准端：$writer\n条目：${event.item}\n栏位：$fieldLabel\n保险库版本：${event.vaultRev}${if (time.isNotBlank()) "\n时间：$time" else ""}\n只含元数据；通知和网关都不包含条目值。",
+        )
+    }
+
+    /** 锁屏脱敏版本：绝不暴露设备名或条目名。 */
+    internal fun publicVaultWriteNotificationContent(): DiskWriteNotificationContent =
+        DiskWriteNotificationContent(
+            title = PUBLIC_VAULT_WRITE_TITLE,
+            shortText = PUBLIC_VAULT_WRITE_BODY,
+            bigText = PUBLIC_VAULT_WRITE_BODY,
+        )
+
+    fun showVaultWriteNotification(
+        context: Context,
+        eventId: String,
+        gateway: String,
+        event: VaultWriteEvent?,
+    ) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        ensureChannel(context)
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        val safeEventId = if (BrokerClient.isValidEventId(eventId)) eventId else ""
+        val content = formatVaultWriteNotification(event)
+        val publicContent = publicVaultWriteNotificationContent()
+        val notifId = notificationIdForEvent(safeEventId)
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_VAULT_WRITE
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_KIND, KIND_VAULT_WRITE)
+            if (safeEventId.isNotEmpty()) putExtra(EXTRA_EVENT_ID, safeEventId)
+            if (gateway.isNotBlank()) putExtra(EXTRA_GATEWAY, gateway)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            notifId,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val publicVersion = NotificationCompat.Builder(context, VAULT_WRITE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_unlocker)
+            .setContentTitle(publicContent.title)
+            .setContentText(publicContent.shortText)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+        val notification = NotificationCompat.Builder(context, VAULT_WRITE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_unlocker)
+            .setContentTitle(content.title)
+            .setContentText(content.shortText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(content.bigText))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(VAULT_WRITE_NOTIFICATION_VISIBILITY)
+            .setPublicVersion(publicVersion)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        runCatching { nm.notify(VAULT_WRITE_NOTIFICATION_TAG, notifId, notification) }
+    }
 
     internal fun notificationIdForEvent(eventId: String): Int {
         val clean = if (BrokerClient.isValidEventId(eventId)) eventId else ""
