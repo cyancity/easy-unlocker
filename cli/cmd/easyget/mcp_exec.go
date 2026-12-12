@@ -13,10 +13,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/cyancity/easy-unlocker/cli"
 	"github.com/cyancity/easy-unlocker/internal/protocol"
@@ -150,8 +150,8 @@ func parseMCPExecArguments(raw json.RawMessage) (argv []string, bindings []mcpEx
 			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec argv entry is too long")
 		}
 	}
-	if command := mcpExecBaseCommand(argv[0]); command == "" || mcpExecBannedCommands[command] {
-		return nil, nil, "", "", "", 0, 0, false, nil, fmt.Errorf("credentials_exec refuses command %q (shells and direct-dump commands are not allowed)", argv[0])
+	if command := mcpExecBaseCommand(argv[0]); command == "" || mcpExecBannedCommands[command] || mcpExecShellScriptTarget(argv[0]) {
+		return nil, nil, "", "", "", 0, 0, false, nil, fmt.Errorf("credentials_exec refuses command %q (shells, shell scripts and direct-dump commands are not allowed)", argv[0])
 	}
 	if value, present := fields["bindings"]; present {
 		var rawBindings []json.RawMessage
@@ -231,6 +231,12 @@ func parseMCPExecArguments(raw json.RawMessage) (argv []string, bindings []mcpEx
 		leasePresent = true
 		leaseRaw = value
 	}
+	if len(bindings) == 0 {
+		return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec needs at least one binding (it only runs commands that use a credential)")
+	}
+	if _, derr := mcpExecCommandDisplay(argv); derr != nil {
+		return nil, nil, "", "", "", 0, 0, false, nil, derr
+	}
 	for _, b := range bindings {
 		if b.Item != "" && strings.TrimSpace(purpose) == "" {
 			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec requires purpose when a binding names an item directly (shown on the phone)")
@@ -239,34 +245,65 @@ func parseMCPExecArguments(raw json.RawMessage) (argv []string, bindings []mcpEx
 	return argv, bindings, purpose, cwd, scopeDir, timeoutSeconds, 0, leasePresent, leaseRaw, nil
 }
 
+// mcpExecCommandDisplayLimit keeps the full argv rendering plus the exec
+// threat prefix and the agent's purpose inside the protocol's 4096-byte
+// purpose field, so the approval card always shows the whole command.
+const mcpExecCommandDisplayLimit = 2560
+
 // mcpExecCommandDisplay renders the full argv (each argument Go-quoted so
-// boundaries are unambiguous) for the approver card's command_display field.
-// Overlong renderings are truncated with an explicit marker at the protocol
-// limit; approvers must treat this as display text only.
-func mcpExecCommandDisplay(argv []string) string {
+// boundaries are unambiguous and control/format characters are escaped).
+// A command too long to show in full is refused instead of truncated: the
+// approver must never consent to a command whose tail is hidden.
+func mcpExecCommandDisplay(argv []string) (string, error) {
 	parts := make([]string, len(argv))
 	for i, arg := range argv {
 		parts[i] = strconv.Quote(arg)
 	}
 	display := strings.Join(parts, " ")
-	if len(display) <= 4096 {
-		return display
+	if len(display) > mcpExecCommandDisplayLimit {
+		return "", fmt.Errorf("credentials_exec argv is too long to show in full on the approval card (%d > %d bytes)", len(display), mcpExecCommandDisplayLimit)
 	}
-	const marker = " …(truncated)"
-	cut := display[:4096-len(marker)]
-	for len(cut) > 0 && !utf8.ValidString(cut) {
-		cut = cut[:len(cut)-1]
-	}
-	return cut + marker
+	return display, nil
+}
+
+// mcpExecApprovalPurpose is what the phone shows for an exec approval: the
+// threat model, the exact command, then the agent's stated purpose.
+// Approver apps do not render command_display yet, so the command must be
+// in the purpose text itself.
+func mcpExecApprovalPurpose(display, purpose string) string {
+	return "MCP exec（批准即允许该命令读取凭据值，无沙箱）命令: " + display + "；用途: " + purpose
 }
 
 func mcpExecBaseCommand(argv0 string) string {
-	base := path.Base(strings.TrimSpace(argv0))
-	if base == "." || base == "/" {
-		base = filepath.Base(strings.TrimSpace(argv0))
+	trimmed := strings.TrimSpace(argv0)
+	var base string
+	if runtime.GOOS == "windows" {
+		// filepath.Base splits on both / and \ on Windows.
+		base = filepath.Base(trimmed)
+	} else {
+		base = path.Base(trimmed)
 	}
-	base = strings.ToLower(strings.TrimSuffix(base, ".exe"))
+	if base == "." || base == "/" || base == `\` {
+		return ""
+	}
+	base = strings.ToLower(base)
+	for _, ext := range []string{".exe", ".com"} {
+		base = strings.TrimSuffix(base, ext)
+	}
 	return base
+}
+
+// mcpExecShellScriptTarget reports argv[0] values that Windows runs through
+// cmd.exe or a script host, which would re-introduce shell interpretation of
+// the arguments.
+func mcpExecShellScriptTarget(argv0 string) bool {
+	lower := strings.ToLower(strings.TrimSpace(argv0))
+	for _, ext := range []string{".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments json.RawMessage) (mcpExecResult, error) {
@@ -313,8 +350,11 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 		for i, b := range itemBindings {
 			reqs[i] = mcpItemRequest{Item: b.Item, Field: b.Field, Env: b.Env}
 		}
-		display := mcpExecCommandDisplay(argv)
-		execPurpose := "MCP exec（批准即允许该命令读取凭据值，无沙箱）: " + purpose
+		display, derr := mcpExecCommandDisplay(argv)
+		if derr != nil {
+			return mcpExecResult{}, derr
+		}
+		execPurpose := mcpExecApprovalPurpose(display, purpose)
 		resolved, rerr := h.resolveMCPItems(ctx, reqs, execPurpose, leaseTTL, scopeDir, display)
 		if rerr != nil {
 			clearResolved(resolved)
@@ -465,8 +505,8 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 			leaseUsed = true
 		}
 	}
-	outStdout, n1 := redactMCPOutput(stdout.buf.String(), secrets)
-	outStderr, n2 := redactMCPOutput(stderr.buf.String(), secrets)
+	outStdout, n1 := redactMCPOutput(dropTruncatedTail(&stdout, secrets), secrets)
+	outStderr, n2 := redactMCPOutput(dropTruncatedTail(&stderr, secrets), secrets)
 	return mcpExecResult{
 		ExitCode:      exitCode,
 		Stdout:        outStdout,
@@ -481,6 +521,29 @@ func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments j
 type mcpRedactSecret struct {
 	item  string
 	value []byte
+}
+
+// dropTruncatedTail returns the captured text, and when the capture hit the
+// output cap it first drops the last bytes that could hold the start of a
+// secret (or one of its encodings) cut off by the cap, so a partial secret
+// that redaction can no longer match never reaches the transcript.
+func dropTruncatedTail(c *limitedCapture, secrets []mcpRedactSecret) string {
+	text := c.buf.String()
+	if !c.truncated {
+		return text
+	}
+	longest := 0
+	for _, s := range secrets {
+		// JSON unicode escaping can grow a byte sixfold; hex and URL
+		// escaping stay below that.
+		if n := 6 * len(s.value); n > longest {
+			longest = n
+		}
+	}
+	if longest >= len(text) {
+		return ""
+	}
+	return text[:len(text)-longest]
 }
 
 // redactMCPOutput replaces each secret and its common encodings in captured
