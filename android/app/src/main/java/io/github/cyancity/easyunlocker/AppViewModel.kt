@@ -154,6 +154,8 @@ data class UiState(
     val activePairingId: String = "",
     val canFingerprint: Boolean = false,
     val hasPassword: Boolean = false,
+    /** 指纹试太多次被系统暂时锁住：解锁页出提示并展开密码表单（复核 M08）。 */
+    val fingerprintLockedOut: Boolean = false,
     val biometricSealError: String = "",
     val biometricSealRequestId: Int = 0,
     val onboardingSource: OnboardingSource = OnboardingSource.CREATE,
@@ -511,6 +513,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!VaultSession.autoLock.held) VaultSession.lockAll()
     }
 
+    /** 指纹被系统锁住：解锁页出一条说明，解锁成功或上锁时清掉。 */
+    fun onFingerprintLockedOut() {
+        _state.value = _state.value.copy(fingerprintLockedOut = true)
+    }
+
     /** 库已锁（任一路径）：清界面上所有解锁后才有的东西。 */
     private fun applyLocked() {
         lockGen.incrementAndGet()
@@ -520,6 +527,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         pendingVaultBytes = null
         _state.value = scrubForLock(_state.value).copy(
             screen = if (repo.exists()) Screen.Unlock else Screen.Setup,
+            fingerprintLockedOut = false,
             message = when {
                 _state.value.pendingOpenDiskWrites -> "有落盘审计通知待查看"
                 _state.value.pending.isNotEmpty() || _state.value.fromNotification -> "有请求待批准"
@@ -822,6 +830,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun openVault(preferred: Screen? = null) {
         if (!repo.isUnlocked()) return
+        _state.value = _state.value.copy(fingerprintLockedOut = false)
         // 开库即同步一次：先拉网关上的库按条目合并，再把本地有而网关没有的推上去。
         syncVault()
         val pendingDw = _state.value.pendingOpenDiskWrites
@@ -2345,7 +2354,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 broker.decide(pending.request_id, "approve", envelope, prepared.grants)
                 val summary = prepared.items.joinToString(", ") { it.env }
-                val leaseLabel = if (approvedLease > 0) " · 租约 ${BundleWire.formatLeaseDuration(approvedLease)}" else ""
+                val leaseLabel = if (approvedLease > 0) "，租约 ${BundleWire.formatLeaseDuration(approvedLease)}" else ""
                 main.post {
                     rememberDecision(
                         pending,

@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -198,7 +199,11 @@ fun PendingScreen(
         }
         EuTopBar(
             title = "待批准",
-            sub = if (state.paired) "网关 ${state.deviceName}" else null,
+            sub = when {
+                !state.paired -> null
+                state.loading -> "正在连接网关 ${state.deviceName}"
+                else -> "网关 ${state.deviceName}"
+            },
             onHeight = { barH = it },
         )
     }
@@ -270,7 +275,7 @@ private fun Countdown(remain: Int, warn: Boolean) {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(EuIcons.Clock, null, tint = tint, modifier = Modifier.size(18.dp))
-        Text(mmss(remain), style = Eu.t.mono.copy(fontSize = 15.sp), color = tint)
+        Text(mmss(remain), style = Eu.t.mono, color = tint)
     }
 }
 
@@ -509,7 +514,7 @@ private fun NamePreview(items: List<VaultItem>) {
         if (items.isEmpty()) Text("读不到条目：库可能是空的，也可能还没解锁。", style = Eu.t.small, color = c.muted)
         items.take(NAME_PREVIEW_CAP).forEach { item ->
             Text(item.name, style = Eu.t.mono, color = c.fg)
-            if (item.aliases.isNotEmpty()) Text("别名 ${item.aliases.joinToString("，")}", style = Eu.t.mono.copy(fontSize = 12.sp), color = c.muted)
+            if (item.aliases.isNotEmpty()) Text("别名 ${item.aliases.joinToString("，")}", style = Eu.t.mono, color = c.muted)
         }
         if (items.size > NAME_PREVIEW_CAP) Text("还有 ${items.size - NAME_PREVIEW_CAP} 个", style = Eu.t.small, color = c.muted)
     }
@@ -544,7 +549,7 @@ private fun SignCard(
     val chosen = state.items.firstOrNull { it.id == req.selectedItemId }
     val key = chosen?.let { caKeyOf(it) }
     RequestCardFrame {
-        CardHead("${who(req)} 想签发", "SSH 证书", req.remainingSeconds(p.now), req.ttl)
+        CardHead("${who(req)} 想签发", "SSH 证书", req.remainingSeconds(p.now), req.ttl, monoTitle = false)
         InfoList(
             buildList {
                 if (req.purpose.isNotBlank()) add("用途" to { Text(req.purpose, style = Eu.t.body, color = c.fg) })
@@ -690,17 +695,14 @@ private fun BundleRow(
                 contentAlignment = Alignment.Center,
             ) { CheckMark(row.checked) }
             Column(Modifier.weight(1f).padding(start = 4.dp)) {
-                Text(row.env, style = Eu.t.mono.copy(fontWeight = FontWeight.SemiBold), color = c.fg)
+                Text(row.env, style = Eu.t.mono.copy(fontWeight = FontWeight.Medium), color = c.fg)
                 Text(
-                    if (matched != null) "放出 ${matched.name}" else "没匹配上，要你选一条",
+                    if (matched != null) "放出 ${ItemMeta.displayName(matched)}" else "没匹配上，要你选一条",
                     style = Eu.t.small,
                     color = if (matched != null) c.okText else c.warnText,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
             SmallTextButton(if (matched != null) "换一条" else "选条目", onPick)
-            if (matched == null) SmallTextButton("新建", onAddNew)
         }
         if (matched != null && row.checked && (matched.note.isNotBlank() || row.selectedField == VaultField.NOTE)) {
             EuSegmented(
@@ -719,9 +721,10 @@ private fun SmallTextButton(text: String, onClick: () -> Unit) {
     Box(
         Modifier
             .heightIn(min = EuDimens.touch)
+            .widthIn(min = EuDimens.touch)
             .clip(RoundedCornerShape(EuDimens.rCtrl))
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) { Text(text, style = Eu.t.body.copy(fontWeight = FontWeight.Medium), color = Eu.c.accentText) }
 }
@@ -738,7 +741,7 @@ private fun JoinCard(req: JoinRequest, now: Long, duplicate: Boolean, onApprove:
         Text(
             // 分组照 CLI 终端上的写法（4 位 + 2 位），两边一眼对得上。
             sas,
-            style = Eu.t.mono.copy(fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp),
+            style = Eu.t.mono.copy(fontSize = 28.sp, lineHeight = 36.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 2.sp),
             color = c.fg,
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp).semantics { contentDescription = "校验码 ${sas.filter { it.isDigit() }.toList().joinToString(" ")}" },
@@ -797,7 +800,7 @@ private fun PickRow(item: VaultItem?, emptyText: String, sub: String?, subMono: 
                 overflow = TextOverflow.Ellipsis,
             )
             if (!sub.isNullOrBlank()) {
-                Text(sub, style = if (subMono) Eu.t.mono.copy(fontSize = 12.sp) else Eu.t.small, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(sub, style = if (subMono) Eu.t.mono else Eu.t.small, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         Text(action, style = Eu.t.body.copy(fontWeight = FontWeight.Medium), color = if (warn && item == null) c.warnText else c.accentText)
@@ -969,20 +972,25 @@ private fun SkeletonRequestCard() {
 // ---------- 已放行 ----------
 
 /**
- * 队列清空后的「已放行」：对勾、条目 → 请求方、值是怎么封的；设了自动关闭就说几秒后关。
+ * 队列清空后的「已放行」：和待批准页同一套外壳（玻璃顶栏 + 标签栏，「待批准」选中）。
+ * 对勾、条目 → 请求方、值是怎么封的；设了自动关闭就说几秒后关。
  */
 @Composable
-fun ApprovedScreen(item: String, requester: String, autoCloseSeconds: Int, onBack: () -> Unit) {
+fun ApprovedScreen(item: String, requester: String, autoCloseSeconds: Int, gateway: String? = null, onBack: () -> Unit) {
     val c = Eu.c
     val list = ReservedItem.isListRequest(item)
     val reduce = LocalReduceMotion.current
     val pop = remember { Animatable(if (reduce) 1f else 0.6f) }
     LaunchedEffect(Unit) { if (!reduce) pop.animateTo(1f, EuMotion.spec(EuMotion.DONE, false)) }
+    var barH by remember { mutableStateOf(0.dp) }
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     EuPage {
         Column(
-            Modifier.fillMaxSize().padding(horizontal = EuDimens.page).padding(bottom = navBottom + 24.dp),
-            verticalArrangement = Arrangement.Center,
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(top = barH + 12.dp, bottom = EuDimens.contentBottom + navBottom)
+                .padding(horizontal = EuDimens.page),
         ) {
             Column(
                 Modifier.fillMaxWidth().euCard(RoundedCornerShape(EuDimens.rCard), c).padding(horizontal = 20.dp, vertical = 28.dp),
@@ -991,28 +999,33 @@ fun ApprovedScreen(item: String, requester: String, autoCloseSeconds: Int, onBac
                 Box(
                     Modifier.size(88.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value }.clip(CircleShape).background(c.okQuiet),
                     contentAlignment = Alignment.Center,
-                ) { Icon(EuIcons.Check, null, tint = c.okText, modifier = Modifier.size(44.dp)) }
-                Text("已放行", style = Eu.t.display, color = c.fg, modifier = Modifier.padding(top = 18.dp).semantics { heading() })
+                ) { Icon(EuIcons.Check, null, tint = c.okText, modifier = Modifier.size(48.dp)) }
+                Text("已放行", style = Eu.t.detail, color = c.fg, modifier = Modifier.padding(top = 18.dp).semantics { heading() })
                 Text(
                     "${if (list) "名单" else item} → $requester",
                     style = Eu.t.mono,
-                    color = c.muted,
+                    color = c.fg,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(top = 8.dp),
                 )
                 Text(
                     if (list) "只有条目名，没有任何值离开手机。" else "值已用这次请求的临时公钥封好，网关只转发、解不开。",
                     style = Eu.t.body,
-                    color = c.fg,
+                    color = c.muted,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(top = 14.dp),
                 )
                 if (autoCloseSeconds > 0) {
                     Text("$autoCloseSeconds 秒后自动关闭 App", style = Eu.t.small, color = c.muted, modifier = Modifier.padding(top = 8.dp))
                 }
-                EuButton("回凭据库", onBack, style = BtnStyle.Soft, wide = true, modifier = Modifier.padding(top = 22.dp))
+                EuButton("回凭据库", onBack, style = BtnStyle.Soft, modifier = Modifier.padding(top = 16.dp))
             }
         }
+        EuTopBar(
+            title = "待批准",
+            sub = gateway?.let { "网关 $it" },
+            onHeight = { barH = it },
+        )
     }
 }
 

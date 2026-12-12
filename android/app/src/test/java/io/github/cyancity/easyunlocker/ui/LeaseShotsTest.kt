@@ -105,7 +105,7 @@ class LeaseShotsTest {
         rule.setContent { UnlockerTheme(darkTheme = false) { Leases(base(), onAll = { all++ }) } }
         rule.onNodeWithText("全部吊销（4 条）").performClick()
         assertEquals(0, all)
-        rule.onNodeWithText("再点一次，吊销全部 4 条").performClick()
+        rule.onNodeWithText("确认吊销全部 4 条").performClick()
         assertEquals(1, all)
     }
 

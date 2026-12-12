@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
@@ -168,6 +170,8 @@ internal fun SkeletonCards() {
  * [resetKey] 是这次确认针对的目标（租约 id、设备 id、事件 id 之类）：目标一换，确认态就清掉。
  * 在列表里用时外面还要包 `key(目标 id)`，不然 Compose 按位置复用状态，前一行点过的确认态
  * 会落到挪上来的另一行上，点一次就吊销错目标（审查 P1-1）。
+ *
+ * 外面要控制同屏只能有一个待确认（M11/J52）时传 [armedState] + [onArmedChange]。
  */
 @Composable
 internal fun InlineConfirm(
@@ -178,47 +182,43 @@ internal fun InlineConfirm(
     wide: Boolean = false,
     timeoutMs: Long = 5000,
     resetKey: Any? = Unit,
+    armedState: Boolean? = null,
+    onArmedChange: ((Boolean) -> Unit)? = null,
 ) {
-    var armed by remember(resetKey) { mutableStateOf(false) }
+    var localArmed by remember(resetKey) { mutableStateOf(false) }
+    val armed = armedState ?: localArmed
+    fun setArmed(value: Boolean) {
+        localArmed = value
+        onArmedChange?.invoke(value)
+    }
     LaunchedEffect(armed, resetKey) {
         if (armed) {
             delay(timeoutMs)
-            armed = false
+            setArmed(false)
         }
     }
     if (!armed) {
         if (wide) {
-            EuButton(label, { armed = true }, modifier, style = BtnStyle.GhostDanger, wide = true)
+            EuButton(label, { setArmed(true) }, modifier, style = BtnStyle.GhostDanger, wide = true)
         } else {
-            TextDangerButton(label, modifier) { armed = true }
+            EuButton(label, { setArmed(true) }, modifier, style = BtnStyle.TextDanger)
         }
     } else {
         Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             EuButton(
                 confirmLabel,
                 {
-                    armed = false
+                    setArmed(false)
                     onConfirm()
                 },
                 if (wide) Modifier.weight(1f) else Modifier,
                 style = BtnStyle.Danger,
                 wide = wide,
+                maxLines = 2,
             )
-            EuIconButton(EuIcons.X, "先不$label", { armed = false }, tint = Eu.c.muted)
+            EuIconButton(EuIcons.X, "先不$label", { setArmed(false) }, tint = Eu.c.muted)
         }
     }
-}
-
-@Composable
-private fun TextDangerButton(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Box(
-        modifier
-            .heightIn(min = EuDimens.touch)
-            .clip(RoundedCornerShape(EuDimens.rCtrl))
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) { Text(text, style = Eu.t.body.copy(fontWeight = FontWeight.Medium), color = Eu.c.dangerText) }
 }
 
 // ---------- 已授权租约（7.8） ----------
@@ -277,7 +277,7 @@ fun LeasesPane(
                 } }
                 InlineConfirm(
                     "全部吊销（${state.leases.size} 条）",
-                    "再点一次，吊销全部 ${state.leases.size} 条",
+                    "确认吊销全部 ${state.leases.size} 条",
                     onRevokeAll,
                     wide = true,
                     timeoutMs = 3000,
@@ -303,7 +303,7 @@ private fun LeaseRow(lease: ActiveLease, state: UiState, now: Long, onRevoke: ()
     ) {
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(title, style = Eu.t.name, color = c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Text(title, style = Eu.t.name, color = c.fg, modifier = Modifier.weight(1f, fill = false))
                 StatusChip(leaseFieldLabel(lease))
             }
             val storedName = item?.name ?: lease.vaultItem
@@ -360,6 +360,7 @@ private fun DiskWriteStatus(event: DiskWriteEvent) {
     if (event.isUnconfirmed) StatusChip("没收到回执", Tone.Warn, icon = EuIcons.Alert) else StatusChip("已落盘", Tone.Ok, icon = EuIcons.Check)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DiskWriteRow(event: DiskWriteEvent, onClick: () -> Unit) {
     val c = Eu.c
@@ -377,14 +378,12 @@ private fun DiskWriteRow(event: DiskWriteEvent, onClick: () -> Unit) {
                     Text(event.envKey, style = Eu.t.mono.copy(fontSize = Eu.t.small.fontSize), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 DiskWriteStatus(event)
                 Text(
                     "${deviceOf(event)}，${formatAuditTimestamp(event.writtenAt.ifBlank { event.createdAt }, short = true)}",
                     style = Eu.t.small,
                     color = c.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Text(event.path, style = Eu.t.mono, color = c.fg, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -437,7 +436,7 @@ fun DiskWriteDetailPane(
                             add("凭据" to { Text(event.item, style = Eu.t.body, color = c.fg) })
                             if (event.envKey.isNotBlank()) add("变量名" to { Text(event.envKey, style = Eu.t.mono, color = c.fg) })
                             add("写到" to { Text(event.path.ifBlank { "--" }, style = Eu.t.mono, color = c.fg) })
-                            add("写入时间" to { Text(formatAuditTimestamp(event.writtenAt.ifBlank { event.createdAt }), style = Eu.t.body, color = c.fg) })
+                            add("写入时间" to { Text(if (event.isUnconfirmed || event.writtenAt.isBlank()) "没收到" else formatAuditTimestamp(event.writtenAt), style = Eu.t.body, color = c.fg) })
                             add("批准时间" to { Text(formatAuditTimestamp(event.approvedAt), style = Eu.t.body, color = c.fg) })
                             add("状态" to { DiskWriteStatus(event) })
                         },
@@ -448,8 +447,8 @@ fun DiskWriteDetailPane(
                     // 不知道是哪台机器时不给吊销整机。
                     if (event.deviceId.isNotBlank()) {
                         InlineConfirm(
-                            cjkJoin("吊销", deviceOf(event), "的全部租约"),
-                            cjkJoin("确认吊销", deviceOf(event), "的全部租约"),
+                            "吊销这台机器的全部租约",
+                            "确认吊销这台机器的全部租约",
                             { onRevokeDeviceLeases(event.deviceId) },
                             wide = true,
                             resetKey = event.id to event.deviceId,

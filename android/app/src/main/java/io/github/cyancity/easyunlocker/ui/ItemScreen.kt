@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -53,9 +54,12 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.cyancity.easyunlocker.UiState
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
@@ -124,6 +128,7 @@ fun ItemScreen(
             }
         } else {
             val meta = remember(item) { ItemMeta.of(item) }
+            val ca = remember(item.note, item.secret) { OpenSshKey.parseOrNull(item.note) ?: OpenSshKey.parseOrNull(item.secret) }
             Column(
                 Modifier
                     .fillMaxSize()
@@ -146,8 +151,20 @@ fun ItemScreen(
                         icon = EuIcons.Clock,
                     ) { NoticeButton("去批准", onGoPending) }
                 }
-                FieldsCard(item, meta, onCopy)
-                val ca = remember(item.note, item.secret) { OpenSshKey.parseOrNull(item.note) ?: OpenSshKey.parseOrNull(item.secret) }
+                val linkedTotp = remember(item, state.items) {
+                    if (meta.category != CredCategory.LOGIN) null else {
+                        state.items.firstOrNull { other ->
+                            other.id != item.id && run {
+                                val m = ItemMeta.of(other)
+                                m.category == CredCategory.TOTP && (
+                                    (meta.site.isNotBlank() && m.site.equals(meta.site, ignoreCase = true)) ||
+                                        (meta.vendor.isNotBlank() && m.vendor.equals(meta.vendor, ignoreCase = true))
+                                    )
+                            }
+                        }?.let { ItemMeta.displayName(it) }
+                    }
+                }
+                FieldsCard(item, meta, ca, linkedTotp, onCopy)
                 if (ca != null) CaSection(ca)
                 purposeSlot(meta)
                 if (meta.usages.isNotEmpty()) UsageSection(meta)
@@ -199,15 +216,18 @@ private fun DetailHead(item: VaultItem, meta: ItemMeta) {
     }
 }
 
-/** 字段卡：一张白卡，行间 1dp 线。 */
+/** 字段卡：一张白卡，行间 1dp 线。CA 条目的私钥在备注里，只出「私钥」说明行，不再当备注露出（M01）。 */
 @Composable
-private fun FieldsCard(item: VaultItem, meta: ItemMeta, onCopy: (String) -> Unit) {
+private fun FieldsCard(item: VaultItem, meta: ItemMeta, ca: OpenSshKey.Private?, linkedTotp: String?, onCopy: (String) -> Unit) {
     val c = Eu.c
     val clipboard = LocalClipboardManager.current
     val plainCopy: (String) -> Unit = { clipboard.setText(AnnotatedString(it)) }
     val rows = mutableListOf<@Composable () -> Unit>()
     val cat = meta.category
-    if (item.secret.isNotEmpty()) {
+    // 私钥被写进了备注：私钥不出现在屏幕上，也不出「备注」行；复制走和密码同一条敏感剪贴板。
+    val privateKeyInNote = cat == CredCategory.KEY && item.secret.isEmpty() && OpenSshKey.looksLikePrivateKey(item.note)
+    // 两步验证的 secret 是种子，不是验证码：不给通用遮罩行，上面出当前验证码和剩余秒数（M17/TOTP）。
+    if (item.secret.isNotEmpty() && cat != CredCategory.TOTP) {
         rows += {
             if (cat == CredCategory.KEY) {
                 SecretRow(cat.secretLabel, "私钥不在屏幕上显示", item.secret, reveal = false, hint = "复制后 30 秒自动清空剪贴板") { onCopy(VaultField.PASSWORD) }
@@ -215,13 +235,26 @@ private fun FieldsCard(item: VaultItem, meta: ItemMeta, onCopy: (String) -> Unit
                 SecretRow(cat.secretLabel, maskedSecret(item.secret, cat), item.secret, reveal = true) { onCopy(VaultField.PASSWORD) }
             }
         }
+    } else if (privateKeyInNote) {
+        rows += {
+            SecretRow("私钥", "私钥不在屏幕上显示", item.note, reveal = false, hint = "复制后 30 秒自动清空剪贴板") { onCopy(VaultField.PASSWORD) }
+        }
     }
     fun text(label: String, value: String, mono: Boolean = false, copy: Boolean = false) {
         if (value.isNotBlank()) rows += { TextRow(label, value, mono, if (copy) ({ plainCopy(value) }) else null) }
     }
     when (cat) {
-        CredCategory.LOGIN -> { text("用户名", meta.username, copy = true); text("网站", meta.site) }
-        CredCategory.TOTP -> {}
+        CredCategory.LOGIN -> {
+            text("用户名", meta.username, copy = true)
+            text("网站", meta.site)
+            rows += { TextRow("两步验证", linkedTotp?.let { "已关联“$it”" } ?: "没开，建议在网站上打开", mono = false, onCopy = null) }
+        }
+        CredCategory.TOTP -> {
+            if (item.secret.isNotBlank()) rows += { TotpCodeRow(item.secret) }
+            text("账号", meta.username, copy = true)
+            text("网站", meta.site)
+            if (meta.recoveryCodes.isNotEmpty()) rows += { RecoveryCodesRow(meta.recoveryCodes) }
+        }
         CredCategory.API -> text("变量名", meta.varName, mono = true, copy = true)
         CredCategory.TOKEN -> {
             text("变量名", meta.varName, mono = true, copy = true)
@@ -235,13 +268,14 @@ private fun FieldsCard(item: VaultItem, meta: ItemMeta, onCopy: (String) -> Unit
             text("库名", meta.database, mono = true)
         }
         CredCategory.KEY -> {
-            text("公钥指纹", meta.fingerprint, mono = true, copy = true)
+            val fp = meta.fingerprint.ifBlank { ca?.fingerprint().orEmpty() }
+            text("公钥指纹", fp, mono = true, copy = true)
             text("类型", meta.keyType)
             text("文件位置", meta.keyPath, mono = true)
         }
     }
     if (item.aliases.isNotEmpty()) rows += { AliasRow(item.aliases) }
-    if (item.note.isNotEmpty()) rows += { NoteRow(item.note) { onCopy(VaultField.NOTE) } }
+    if (item.note.isNotEmpty() && !privateKeyInNote) rows += { NoteRow(item.note) { onCopy(VaultField.NOTE) } }
     if (rows.isEmpty()) return
     Column(Modifier.fillMaxWidth().euCard(RoundedCornerShape(EuDimens.rCard), c)) {
         rows.forEachIndexed { i, row ->
@@ -346,7 +380,10 @@ private fun SecretRow(label: String, masked: String, real: String, reveal: Boole
 @Composable
 private fun TextRow(label: String, value: String, mono: Boolean, onCopy: (() -> Unit)?) {
     val c = Eu.c
-    Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 6.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 18.dp, end = if (onCopy != null) 6.dp else 18.dp, top = 12.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Column(Modifier.weight(1f)) {
             Text(label, style = Eu.t.small, color = c.muted)
             Text(value, style = if (mono) Eu.t.mono else Eu.t.body, color = c.fg, modifier = Modifier.padding(top = 2.dp))
@@ -359,6 +396,95 @@ private fun TextRow(label: String, value: String, mono: Boolean, onCopy: (() -> 
 private fun CopyIcon(label: String, onCopy: () -> Unit) {
     val (copied, mark) = rememberCopiedFlag()
     EuIconButton(if (copied) EuIcons.Check else EuIcons.Copy, if (copied) "已复制" else label, { onCopy(); mark() }, tint = if (copied) Eu.c.okText else Eu.c.muted)
+}
+
+/** 两步验证：当前 6 位码 + 还剩几秒（每秒重算）。种子本身不上屏。 */
+@Composable
+private fun TotpCodeRow(secret: String) {
+    val c = Eu.c
+    val clipboard = LocalClipboardManager.current
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            now = System.currentTimeMillis()
+        }
+    }
+    val code = remember(now, secret) { io.github.cyancity.easyunlocker.data.Totp.code(secret, now) }
+    val left = io.github.cyancity.easyunlocker.data.Totp.secondsLeft(now)
+    Column(rowPad) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("验证码", style = Eu.t.small.copy(fontWeight = FontWeight.SemiBold), color = c.fg, modifier = Modifier.weight(1f))
+            if (code != null) Text("还剩 $left 秒", style = Eu.t.small, color = c.muted)
+        }
+        if (code == null) {
+            Text("种子不是标准的 Base32，算不出验证码。", style = Eu.t.body, color = c.muted, modifier = Modifier.padding(top = 6.dp))
+        } else {
+            Text(
+                code.chunked(3).joinToString(" "),
+                style = Eu.t.title.copy(fontFamily = FontFamily.Monospace, letterSpacing = 3.sp),
+                color = c.fg,
+                modifier = Modifier.padding(top = 6.dp).semantics { contentDescription = "验证码 ${code.toList().joinToString(" ")}" },
+            )
+            Row(Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("每 30 秒换一次，只在屏幕上短暂显示", style = Eu.t.small, color = c.muted, modifier = Modifier.weight(1f))
+                CopyIcon("复制验证码") { clipboard.setText(AnnotatedString(code)) }
+            }
+        }
+    }
+}
+
+/** 恢复码：默认不露，按住显示；两列，用过的划线。 */
+@Composable
+private fun RecoveryCodesRow(codes: List<io.github.cyancity.easyunlocker.data.RecoveryCode>) {
+    val c = Eu.c
+    val (shown, holdMod) = rememberHoldReveal()
+    Column(rowPad) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("恢复码", style = Eu.t.small.copy(fontWeight = FontWeight.SemiBold), color = c.fg, modifier = Modifier.weight(1f))
+            Text("每个只能用一次", style = Eu.t.small, color = c.muted)
+        }
+        Box(Modifier.padding(top = 8.dp)) {
+            Flip(
+                shown,
+                { Text("已存 ${codes.size} 个，按住显示", style = Eu.t.body, color = c.fg) },
+                {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        codes.chunked(2).forEach { line ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                line.forEach { rc ->
+                                    Text(
+                                        rc.code,
+                                        style = Eu.t.mono,
+                                        color = if (rc.used) c.muted else c.fg,
+                                        textDecoration = if (rc.used) TextDecoration.LineThrough else null,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (line.size == 1) Box(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                },
+            )
+        }
+        Row(Modifier.padding(top = 10.dp)) {
+            Row(
+                Modifier
+                    .height(EuDimens.button)
+                    .clip(RoundedCornerShape(EuDimens.rCtrl))
+                    .background(c.fgSoft)
+                    .then(holdMod)
+                    .padding(horizontal = 16.dp)
+                    .semantics(mergeDescendants = true) { contentDescription = "按住显示恢复码"; role = Role.Button },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(EuIcons.Eye, null, tint = c.fg, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("按住显示", style = Eu.t.name.copy(fontWeight = FontWeight.SemiBold), color = c.fg)
+            }
+        }
+    }
 }
 
 @Composable
@@ -462,7 +588,22 @@ private fun UsageSection(meta: ItemMeta) {
                 }
                 val path = if (u.line > 0) "${u.path}:${u.line}" else u.path
                 if (path.isNotBlank()) {
-                    Text(path, style = Eu.t.mono, color = c.muted, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                    // 目录从末尾省、文件名和行号保住：先丢的不能是「哪一行」（J18）。
+                    val dir = path.substringBeforeLast('/', "")
+                    val file = if (dir.isEmpty()) path else path.removePrefix("$dir/")
+                    Row(Modifier.padding(top = 4.dp)) {
+                        if (dir.isNotEmpty()) {
+                            Text(
+                                "$dir/",
+                                style = Eu.t.mono,
+                                color = c.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                        Text(file, style = Eu.t.mono, color = c.muted, maxLines = 1)
+                    }
                 }
             }
         }

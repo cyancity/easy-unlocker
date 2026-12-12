@@ -12,6 +12,9 @@ import java.time.temporal.ChronoUnit
 /** 「谁在用它」：项目里的只读位置，不含值。 */
 data class ItemUsage(val project: String, val path: String, val line: Int, val machine: String)
 
+/** 两步验证恢复码：一次性，用过的不删只划线（桌面写 Extra["recovery_codes"]）。 */
+data class RecoveryCode(val code: String, val used: Boolean)
+
 /**
  * 桌面 v2 写进条目 extra 的元数据（键名照桌面 meta.go 的 buildItemMeta），只读解析。
  * 不改 VaultItem 结构：合并、回写都还走原来的 extra 原样保留。
@@ -39,6 +42,8 @@ data class ItemMeta(
     val fingerprint: String,
     val keyType: String,
     val keyPath: String,
+    /** 两步验证的恢复码；别的类别为空。 */
+    val recoveryCodes: List<RecoveryCode>,
     /** 用户手改的排序首字母（A 到 Z 或 #）；null = 按读音自动算。 */
     val sortLetter: Char?,
 ) {
@@ -88,6 +93,7 @@ data class ItemMeta(
                 fingerprint = str(x, "fingerprint"),
                 keyType = str(x, "key_type"),
                 keyPath = str(x, "key_path"),
+                recoveryCodes = recoveryCodes(x),
                 sortLetter = SortLetters.parseManual(str(x, KEY_SORT_LETTER)),
             )
         }
@@ -164,6 +170,18 @@ data class ItemMeta(
             return (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 ItemUsage(o.optString("project"), o.optString("path"), o.optInt("line"), o.optString("machine"))
+            }
+        }
+
+        private fun recoveryCodes(extra: Map<String, String>): List<RecoveryCode> {
+            val raw = extra["recovery_codes"] ?: extra["recovery"] ?: return emptyList()
+            val arr = value(raw) as? JSONArray ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { i ->
+                when (val v = arr.opt(i)) {
+                    is JSONObject -> v.optString("code").trim().takeIf { it.isNotEmpty() }?.let { RecoveryCode(it, v.optBoolean("used")) }
+                    is String -> v.trim().takeIf { it.isNotEmpty() }?.let { RecoveryCode(it, false) }
+                    else -> null
+                }
             }
         }
 

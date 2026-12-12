@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -129,13 +130,18 @@ private fun HistoryRow(entry: HistoryEntry, onClick: () -> Unit) {
     ) {
         Column(Modifier.weight(1f)) {
             Text(entry.item, style = Eu.t.name, color = c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                "${entry.requester.ifBlank { "不知道是哪台" }}，${historyWhen(entry.at)}",
-                style = Eu.t.small,
-                color = c.muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row {
+                Text(
+                    entry.requester.ifBlank { "不知道是哪台" },
+                    style = Eu.t.small,
+                    color = c.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                // 时间不能截：机器名可省，时间整段保留（M09）。
+                Text("，${historyWhen(entry.at)}", style = Eu.t.small, color = c.muted, maxLines = 1, softWrap = false)
+            }
         }
         DecisionChip(entry.decision)
         Icon(EuIcons.Right, null, tint = c.muted, modifier = Modifier.size(20.dp))
@@ -159,7 +165,7 @@ fun HistoryDetailPane(entry: HistoryEntry, onBack: () -> Unit) {
                     }
                     DecisionChip(entry.decision)
                 }
-                Text(entry.item, style = Eu.t.title, color = c.fg)
+                Text(entry.item, style = Eu.t.detail, color = c.fg)
                 if (entry.purpose.isNotBlank()) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         SectionLabel("用途")
@@ -178,7 +184,6 @@ fun HistoryDetailPane(entry: HistoryEntry, onBack: () -> Unit) {
         CardBox {
             InfoList(
                 listOf(
-                    "结果" to { DecisionChip(entry.decision) },
                     "批准方式" to { Text(viaText(entry.via), style = Eu.t.body, color = c.fg) },
                     "交付字段" to { Text(entry.field.ifBlank { "--" }, style = Eu.t.body, color = c.fg) },
                     "耗时" to { Text(tookText(entry), style = Eu.t.body, color = c.fg) },
@@ -304,6 +309,7 @@ private fun ImportRow(option: ImportOption, selected: Boolean, onToggle: () -> U
     Row(
         Modifier
             .fillMaxWidth()
+            .heightIn(min = EuDimens.settingRow)
             .toggleable(selected, role = Role.Checkbox) { onToggle() }
             .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

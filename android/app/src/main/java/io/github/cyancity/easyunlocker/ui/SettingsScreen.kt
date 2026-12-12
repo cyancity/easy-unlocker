@@ -319,10 +319,10 @@ private fun EuSettingRow(
         }
         if (onClick != null) {
             Icon(
-                if (expanded != null) EuIcons.Down else EuIcons.Right,
+                EuIcons.Right,
                 null,
                 tint = c.muted,
-                modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = if (expanded == true) 180f else 0f },
+                modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = if (expanded == true) 90f else 0f },
             )
         }
     }

@@ -92,23 +92,6 @@ private fun BrandRow(sub: String) {
     }
 }
 
-/** 勾选行：整行可点，左边方形勾。 */
-@Composable
-private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(EuDimens.rCtrl))
-            .toggleable(checked, role = Role.Checkbox, onValueChange = onChange)
-            .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        CheckMark(checked)
-        Text(label, style = Eu.t.body.copy(fontWeight = FontWeight.Medium), color = Eu.c.fg)
-    }
-}
-
 /** 恢复码按 4 位一组、mono、raised 底；一行放 4 组。 */
 @Composable
 private fun RecoveryCodeBlock(code: String) {
@@ -155,7 +138,7 @@ fun SetupPane(
             "没有它，换机或重装后库打不开",
             body = "恢复码不会自动写进外部 Documents 或明文文件，建好后不再显示。先抄下、复制或自己导出到安全的地方。它不上传、不联网。",
         )
-        CheckRow("我已抄下或导出这份恢复码", savedConfirmed) { savedConfirmed = it }
+        CheckRow("我已抄下或导出这份恢复码", savedConfirmed, { savedConfirmed = it }, labelWeight = FontWeight.Medium)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             EuButton("下一步：按指纹建库", onCreate, style = BtnStyle.Primary, wide = true, enabled = savedConfirmed, icon = EuIcons.Finger)
             Text("下一步会引导你开指纹封存、设解锁密码，之后日常就能直接按指纹。", style = Eu.t.small, color = c.muted, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
@@ -228,7 +211,7 @@ fun LegacyRecoveryMigrationSheet(
         if (failedPaths.isNotEmpty()) {
             Notice(Tone.Danger, "上次没删掉，检查权限或手动删", body = failedPaths.joinToString("\n"))
         }
-        CheckRow("我已抄下或导出这份恢复码", savedConfirmed) { savedConfirmed = it }
+        CheckRow("我已抄下或导出这份恢复码", savedConfirmed, { savedConfirmed = it }, labelWeight = FontWeight.Medium)
         EuButton("清零并删除旧明文文件", onDelete, style = BtnStyle.Danger, wide = true, height = EuDimens.mainButton, enabled = savedConfirmed)
         EuButton("稍后处理", onClose, wide = true, height = EuDimens.mainButton)
     }
@@ -267,6 +250,10 @@ fun UnlockPane(
     var password by remember { mutableStateOf("") }
     // 提交后等结果：出错时 bg 会把原因写进 message（同时 toast），这里接到输入框下面。
     var submitted by remember { mutableStateOf(UnlockForm.None) }
+    // 指纹被系统锁住后直接把密码表单展开：提示让用户改用密码，别让他再找入口（M08）。
+    LaunchedEffect(state.fingerprintLockedOut) {
+        if (state.fingerprintLockedOut) showPassword = true
+    }
     LaunchedEffect(auto) {
         if (auto && !asked) {
             asked = true
@@ -343,6 +330,9 @@ fun UnlockPane(
                     }
                 }
             }
+        }
+        if (state.fingerprintLockedOut) {
+            Notice(Tone.Danger, "指纹试了太多次", body = "系统暂时锁住了指纹。改用锁屏密码或解锁密码。")
         }
         if (plan.fingerprintUnavailableHint.isNotBlank()) {
             Notice(Tone.Neutral, plan.fingerprintUnavailableHint)
