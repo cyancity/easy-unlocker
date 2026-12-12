@@ -17,6 +17,7 @@ import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
+import io.github.cyancity.easyunlocker.data.BrokerHttpException
 import io.github.cyancity.easyunlocker.data.BundleGrantInput
 import io.github.cyancity.easyunlocker.data.BundleRowState
 import io.github.cyancity.easyunlocker.data.BundleWire
@@ -224,6 +225,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val historyStore = HistoryStore(app)
     private val pairingStore = PairingStore(app)
     private val syncer = VaultSyncer(repo)
+    @Volatile private var intakeKeySyncedFor = ""
+    @Volatile private var intakeKeyInFlightFor = ""
     private val main = Handler(Looper.getMainLooper())
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
@@ -1494,7 +1497,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun pushVaultQuiet() = runVaultSync(VaultSyncer::push)
 
     /** 手动刷新 / 开库 / 回前台：从网关拉库按条目合并，网络失败保留本地库。 */
-    fun syncVault() = runVaultSync(VaultSyncer::pull)
+    fun syncVault() {
+        val pairing = _state.value.activePairing
+        if (pairing != null && pairing.deviceToken.isNotBlank()) {
+            syncIntakeKeyAsync(pairing, BrokerClient(pairing.url, pairing.deviceToken))
+        }
+        runVaultSync(VaultSyncer::pull)
+    }
 
     /** 不走 bg{}——同步失败不该弹全局错误、更不该锁库。 */
     private fun runVaultSync(op: VaultSyncer.(String, VaultRemote) -> SyncResult) {
@@ -1644,6 +1653,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = _state.value.copy(
                     otherPending = found.filter { it.pairingId in alive && it.pairingId != nowActive },
                 )
+            }
+        }.start()
+    }
+
+    /** 解锁后的批准端登记租户写入入口公钥；异键替换显式 replace:true。 */
+    private fun syncIntakeKeyAsync(pairing: Pairing, broker: BrokerClient) {
+        if (!repo.isUnlocked() || repo.vaultId().isBlank() || pairing.deviceToken.isBlank()) return
+        // The derived public key itself is part of the cache identity: if the
+        // vault key rotates (same vaultId), the cache must not skip re-registering.
+        val pubNow = runCatching { repo.intakePublicKey() }.getOrNull() ?: return
+        val key = pairing.id + "|" + pairing.url + "|" + repo.vaultId() + "|" + pubNow
+        if (intakeKeySyncedFor == key || intakeKeyInFlightFor == key) return
+        intakeKeyInFlightFor = key
+        Thread {
+            try {
+                val pub = repo.intakePublicKey()
+                val current = broker.intakeKey()
+                when {
+                    current == null -> broker.putIntakeKey(pub, replace = false)
+                    current != pub -> {
+                        // Local cache may lag the remote vault: pull first, then
+                        // re-derive from the refreshed vault and re-check before
+                        // any replace:true, so a stale local key cannot overwrite
+                        // a fresher registration made elsewhere.
+                        val pulled = syncer.pull(pairing.id + "|" + pairing.url, broker)
+                        if (pulled.failed || pulled == SyncResult.Locked) return@Thread
+                        if (pulled == SyncResult.Unauthorized) {
+                            main.post { remoteLock(UNBOUND_REASON) }
+                            return@Thread
+                        }
+                        val freshPub = repo.intakePublicKey()
+                        val latest = broker.intakeKey()
+                        when {
+                            latest == freshPub -> Unit
+                            latest == null -> broker.putIntakeKey(freshPub, replace = false)
+                            else -> broker.putIntakeKey(freshPub, replace = true)
+                        }
+                    }
+                }
+                intakeKeySyncedFor = key
+            } catch (e: BrokerHttpException) {
+                if (e.unauthorized) main.post { remoteLock(UNBOUND_REASON) }
+            } catch (e: Exception) {
+                // 入口登记失败只影响 put 入站；下一次解锁/同步会重试，不打断保险库使用。
+            } finally {
+                if (intakeKeyInFlightFor == key) intakeKeyInFlightFor = ""
             }
         }.start()
     }
