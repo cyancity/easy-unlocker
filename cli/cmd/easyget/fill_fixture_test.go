@@ -8,6 +8,7 @@ import (
 )
 
 const fillE2ESentinelPassword = "E2E_SENTINEL_PASS_42"
+const fillE2ESentinelCaptureToken = "E2E_CAPTURE_SENTINEL_73"
 
 // newFillFixtureServers starts two loopback-only HTTP servers matching the MVP E2E fixture spec:
 // primary serves /login, /ambiguous, /redirect, and /text-token; secondary serves the redirect target
@@ -64,6 +65,19 @@ func newFillFixtureServers(t *testing.T) (primary *httptest.Server, redirectTarg
   <input id="token" name="token" type="text">
 </form>
 </body></html>`)
+	})
+	mux.HandleFunc("/capture-token", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><body>
+<input id="token" type="text" readonly value=%q>
+</body></html>`, fillE2ESentinelCaptureToken)
+	})
+	mux.HandleFunc("/capture-redirect", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><body>
+<script>setTimeout(function(){ window.location.href = %q; }, 250);</script>
+<input id="token" type="text" readonly value=%q>
+</body></html>`, redirectTarget.URL, fillE2ESentinelCaptureToken)
 	})
 
 	primary = httptest.NewServer(mux)
