@@ -71,7 +71,7 @@ import kotlinx.coroutines.delay
 fun lockFooterText(autoLock: AutoLockTimeout, secureScreen: Boolean): String {
     val lock = when (autoLock) {
         AutoLockTimeout.IMMEDIATE -> "离开 App 立即上锁"
-        AutoLockTimeout.NEVER -> "关掉 App 前不会自动上锁"
+        AutoLockTimeout.NEVER -> "关掉 App 才会上锁"
         else -> "离开 App ${autoLock.label}后上锁"
     }
     return if (secureScreen) "$lock，已屏蔽截屏" else lock
