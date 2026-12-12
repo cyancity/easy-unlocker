@@ -31,6 +31,10 @@ easyGet lease revoke --all
 
 # push-join a new machine from the phone's join link (no copying 8-char codes)
 easyGet join https://broker.example.com/j/<join_id>
+
+# store one token already visible in an agent-owned Ego Lite page (metadata-only output)
+easyGet capture OPENAI_API_KEY --origin https://platform.openai.com --selector '#api-key' \
+  --space-id <ego-task-space-id> --for 'store openai token'
 ```
 
 `--write-to` and `--exec` are mutually exclusive — exactly one is required. On success `easyGet` prints only `已完成` (with `--exec` you see the child's own output).
@@ -83,6 +87,22 @@ Each item has two fields: **password** (short values — tokens, passwords) and 
 Windows `--exec` uses `cmd.exe` syntax (`%NAME%`), even when the outer terminal is PowerShell. For PowerShell code use `--exec 'powershell.exe -NoProfile -File job.ps1'`, then read `$env:EASYGET_SECRET` or `$env:EASYGET_SECRET_FD` inside that script. Pass native Windows paths directly to `--write-to`; WSL path conversion is unnecessary with an updated native binary. Windows keeps the temporary carrier on disk until the child exits; abnormal termination may leave it behind.
 
 The phone's approval screen states the consequence up front ("will write to `<path>`" vs "never touches disk") — the user sees it before approving.
+
+
+## Browser capture (web credential intake)
+
+Use `easyGet capture` when a website shows a newly created token/key in the current browser page. The calling agent must first do the site-specific navigation in an agent-owned Ego Lite task space; then run the capture primitive with the exact page origin and one unique visible CSS selector:
+
+```bash
+easyGet capture <item> --origin <scheme://host[:port]> --selector <css> --space-id <id> --for '<reason>'
+```
+
+Rules:
+
+- Never use page evaluate/copy/paste/temporary files to move the value yourself. `capture` sends it through the local one-shot bridge directly into the end-to-end encrypted `put` flow.
+- The browser page must already be at the exact origin; `capture` does not log in, navigate, click download buttons, or submit forms. Site-specific clicks stay in the calling agent's skill. The current slice supports selector capture only; downloaded files are not supported yet.
+- stdout is metadata only (status/item/byte count/field/action/vault revision). `overwrite` still requires phone biometric approval.
+- Use `--filename` / `--content-type` for file-shaped text credentials, `--field note` for long JSON/PEM text, and `--category` / `--aliases` when needed.
 
 ## Workflow
 
