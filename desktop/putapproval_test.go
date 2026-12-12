@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -360,6 +361,9 @@ func TestDesktopPutCorruptJournalFailsClosedToPhone(t *testing.T) {
 	fb, app, client := preparePutApp(t)
 	path, err := putJournalPath()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte("{half-written-json"), 0o600); err != nil {
