@@ -24,11 +24,15 @@ enum class AutoLockTimeout(val key: String, val millis: Long?, val label: String
     /** 条目详情页底部整句。 */
     val detailFooter: String get() = if (this == NEVER) "$hint，已屏蔽截屏" else "$hint · 已屏蔽截屏"
 
+    /** 比 [other] 更宽松（在后台留得更久），直到关闭 App 最松。改宽松之前要先验一次指纹。 */
+    fun isLooserThan(other: AutoLockTimeout): Boolean = (millis ?: Long.MAX_VALUE) > (other.millis ?: Long.MAX_VALUE)
+
     companion object {
         /**
          * 默认：关掉 App（划掉、被系统杀、重启手机）前不用再验证。不做「手机锁屏就上锁」。
          * 只在用户主动选过时才写 SharedPreferences，没选过的老用户读到的是 null，升级后自然跟着新默认走；
-         * 主动选过的（包括选过 5 分钟）原样保留。
+         * 主动选过的（包括选过 5 分钟）原样保留。升级后第一次进来的默认值不算「改宽松」，不弹指纹验证
+         * （此时选中的就是 DEFAULT 本身，isLooserThan(DEFAULT) 为 false）。
          */
         val DEFAULT = NEVER
 
