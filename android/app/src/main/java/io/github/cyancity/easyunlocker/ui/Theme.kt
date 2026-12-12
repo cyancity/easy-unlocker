@@ -12,7 +12,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.cos
 import kotlin.math.pow
@@ -160,30 +159,10 @@ fun buildTokens(dark: Boolean): UnlockerTokens {
     )
 }
 
-object Dimens {
-    val page = 22.dp
-    val actionBottom = 14.dp
-    val mainButton = 58.dp
-    val field = 56.dp
-    val listRow = 72.dp
-    val settingRow = 64.dp
-    val touch = 48.dp
-    val navClearance = 96.dp
-    val rCard = 16.dp
-    val rNotif = 24.dp
-    val rSheet = 28.dp
-    val rButton = 15.dp
-    val rField = 14.dp
-}
-
-val W550 = FontWeight(550)
-val W650 = FontWeight(650)
+private val W650 = FontWeight(650)
 
 val LocalTokens = staticCompositionLocalOf { buildTokens(false) }
 val LocalReduceMotion = staticCompositionLocalOf { false }
-
-val Tokens: UnlockerTokens
-    @Composable get() = LocalTokens.current
 
 private val Type = Typography(
     headlineLarge = TextStyle(
