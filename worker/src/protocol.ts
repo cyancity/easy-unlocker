@@ -45,6 +45,7 @@ export const ALLOWED_REQUEST_KEYS = [
   "put_payload",
   "lease_ttl",
   "lease_mode",
+  "command_display",
 ];
 const ALLOWED_REQUEST_KEY_SET = new Set(ALLOWED_REQUEST_KEYS);
 const utf8Encoder = new TextEncoder();
@@ -174,6 +175,9 @@ export function validateRequest(body: unknown, maxTTL: number): string {
   if (!certTtlF.ok || certTtlF.value < 0 || certTtlF.value > 86400) {
     return "cert_ttl is invalid";
   }
+
+  const commandDisplayF = optStr(obj.command_display);
+  if (!commandDisplayF.ok || utf8Bytes(commandDisplayF.value) > 4096 || /[\u0000-\u001f\u007f]/.test(commandDisplayF.value)) return "command_display is invalid";
 
   const leaseModeF = optStr(obj.lease_mode);
   if (!leaseModeF.ok || (leaseModeF.value !== "" && leaseModeF.value !== LEASE_MODE_REVOCABLE)) {
@@ -338,6 +342,7 @@ export interface PendingViewInput {
   putPayload?: string;
   leaseTTL?: number;
   leaseMode?: string;
+  commandDisplay?: string;
   deviceId: string;
   deviceName: string;
   requestKey?: string;
@@ -365,6 +370,7 @@ export function buildPendingView(record: PendingViewInput) {
     put_payload: record.putPayload || undefined,
     lease_ttl: record.leaseTTL || undefined,
     lease_mode: record.leaseMode || undefined,
+    command_display: record.commandDisplay || undefined,
     device_id: record.deviceId || undefined,
     device_name: record.deviceName || undefined,
     request_key: record.mode === "put" ? record.requestKey || undefined : undefined,
