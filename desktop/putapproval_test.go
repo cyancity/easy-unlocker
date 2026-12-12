@@ -20,12 +20,16 @@ func sealedPutView(t *testing.T, item, conflict, field, value string) (pendingVi
 		t.Fatal(err)
 	}
 	defer intake.Clear()
+	receiptKey, err := boxpayload.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
 	payload := protocol.PutPayload{
 		Version: protocol.PutPayloadVersion, Kind: protocol.PutPayloadKind,
 		Item: item, Aliases: []string{"agent-alias"}, Category: protocol.PutCategoryKey,
 		Field: field, Value: value, CreatedAt: time.Now().Unix(),
 		Filename: "google-services.json", ContentType: "application/json",
-		OnConflict: conflict, Origin: "agent-put-test",
+		OnConflict: conflict, Origin: "agent-put-test", SealPublicKey: receiptKey.PublicBase64(),
 	}
 	raw, err := protocol.EncodePutPayload(payload)
 	if err != nil {
@@ -34,10 +38,6 @@ func sealedPutView(t *testing.T, item, conflict, field, value string) (pendingVi
 	defer cli.ClearBytes(raw)
 	requestKey := "0123456789abcdef0123456789abcdef"
 	sealed, err := boxpayload.Seal(intake.Public, protocol.PutBinding(requestKey), raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	receiptKey, err := boxpayload.Generate()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,6 +327,11 @@ func TestDesktopPutCommittedCompletionSurvivesAuditReceiptRetryBeyondFreshnessWi
 	}
 	view.PutPayload = sealed
 	app.storePutCompletion(view.RequestID, putCompletion{
+		RequestKey:    view.RequestKey,
+		PayloadSHA256: putPayloadDigest(view.PutPayload),
+		VaultID:       "vault-test-1",
+		Item:          payload.Item,
+		Field:         payload.Field,
 		VaultItemID:   "item-already-committed",
 		VaultRev:      2,
 		WrittenAt:     time.Now().UTC().Format(time.RFC3339),
@@ -388,5 +393,111 @@ func TestEnsureIntakeKeyRegistersAndRotatesDeterministicPublicKey(t *testing.T) 
 	puts := fb.intakePutBodies()
 	if len(puts) != 2 || puts[1]["replace"] != true || puts[1]["intake_pub"] != expected.PublicBase64() {
 		t.Fatalf("rotation must be explicit replace with derived key: %v", puts)
+	}
+}
+
+// A completion only resumes for the identical bound request. Swapping the
+// sealed payload under the same request_id must deny, never receipt "added"
+// for an item that was not written.
+func TestDesktopPutSwappedPayloadUnderCommittedRequestIsDenied(t *testing.T) {
+	fb, app, client := preparePutApp(t)
+	fb.failDecisions = 1
+	view, receiptKey, _ := sealedPutView(t, "bound-item-a", protocol.PutConflictFail, protocol.FieldPassword, "secret-a")
+	defer receiptKey.Clear()
+	if err := app.handlePutRequest(client, view); !errors.Is(err, errPutTransientSend) {
+		t.Fatalf("first attempt err=%v, want transient send", err)
+	}
+	if got := len(fb.putBodies()); got != 1 {
+		t.Fatalf("vault writes after first attempt=%d, want 1", got)
+	}
+
+	swapped, swappedKey, _ := sealedPutView(t, "bound-item-b", protocol.PutConflictFail, protocol.FieldPassword, "secret-b")
+	defer swappedKey.Clear()
+	swapped.RequestID = view.RequestID
+	if err := app.handlePutRequest(client, swapped); !errors.Is(err, errPutInvalid) {
+		t.Fatalf("swapped payload err=%v, want invalid", err)
+	}
+	if got := len(fb.putBodies()); got != 1 {
+		t.Fatalf("swapped payload caused another vault write, writes=%d", got)
+	}
+	decisions := fb.decisionBodies()
+	if len(decisions) != 1 || decisions[0].ID != view.RequestID || decisions[0].Body["decision"] != "deny" {
+		t.Fatalf("swapped payload must be denied exactly once, decisions=%v", decisions)
+	}
+}
+
+// The receipt public key bound inside the sealed payload must equal the outer
+// request field; a broker-swapped outer key denies before any vault write.
+func TestDesktopPutSwappedSealPublicKeyIsDeniedBeforeWrite(t *testing.T) {
+	fb, app, client := preparePutApp(t)
+	view, receiptKey, _ := sealedPutView(t, "seal-bind-item", protocol.PutConflictFail, protocol.FieldPassword, "secret")
+	defer receiptKey.Clear()
+	other, err := boxpayload.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Clear()
+	view.SealPublicKey = other.PublicBase64()
+
+	if err := app.handlePutRequest(client, view); !errors.Is(err, errPutInvalid) {
+		t.Fatalf("swapped seal key err=%v, want invalid", err)
+	}
+	if len(fb.putBodies()) != 0 {
+		t.Fatal("swapped seal key must be denied before any vault write")
+	}
+	if decisions := fb.decisionBodies(); len(decisions) != 1 || decisions[0].Body["decision"] != "deny" {
+		t.Fatalf("swapped seal key must be denied, decisions=%v", decisions)
+	}
+}
+
+// A completion journaled before a crash/restart resumes the receipt on the
+// new App instead of re-deciding by conflict policy (which would deny/skip an
+// item that was in fact written).
+func TestDesktopPutCompletionSurvivesRestartViaJournal(t *testing.T) {
+	fb, app, client := preparePutApp(t)
+	fb.failDecisions = 1
+	view, receiptKey, _ := sealedPutView(t, "restart-item", protocol.PutConflictFail, protocol.FieldPassword, "restart-secret")
+	defer receiptKey.Clear()
+	if err := app.handlePutRequest(client, view); !errors.Is(err, errPutTransientSend) {
+		t.Fatalf("first attempt err=%v, want transient send", err)
+	}
+	if got := len(fb.putBodies()); got != 1 {
+		t.Fatalf("vault writes after first attempt=%d, want 1", got)
+	}
+
+	restarted := unlockedTestApp(t, fb.URL(), fb.currentVault().Blob)
+	restarted.cached.Rev = fb.currentVault().Rev
+	if err := restarted.handlePutRequest(client, view); err != nil {
+		t.Fatalf("restarted retry must resume completion: %v", err)
+	}
+	if got := len(fb.putBodies()); got != 1 {
+		t.Fatalf("restart retry wrote vault again, writes=%d", got)
+	}
+	decisions := fb.decisionBodies()
+	if len(decisions) != 1 || decisions[0].Body["decision"] != "approve" {
+		t.Fatalf("restart retry must finish with the put receipt, decisions=%v", decisions)
+	}
+	envelope, _ := decisions[0].Body["payload"].(string)
+	receipt := openDecisionPutReceipt(t, receiptKey, view.RequestID, envelope)
+	if receipt.Action != protocol.PutActionAdded || receipt.Item != "restart-item" {
+		t.Fatalf("unexpected receipt after restart: %+v", receipt)
+	}
+}
+
+func TestDesktopPendingFiltersPutViews(t *testing.T) {
+	fb, app, _ := preparePutApp(t)
+	putView, receiptKey, _ := sealedPutView(t, "pending-put-item", protocol.PutConflictFail, protocol.FieldPassword, "secret")
+	defer receiptKey.Clear()
+	normal := pendingView{RequestID: "req-normal", Item: "some-item", Mode: "env", State: "waiting", Delivery: protocol.DeliveryEphemeral}
+	fb.mu.Lock()
+	fb.pendingList = []pendingView{putView, normal}
+	fb.mu.Unlock()
+
+	list, err := app.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].RequestID != "req-normal" {
+		t.Fatalf("Pending must filter mode=put views, got %+v", list)
 	}
 }

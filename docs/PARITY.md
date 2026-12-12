@@ -94,7 +94,7 @@
 | QR 配对（生成码 + 轮询 offer） | ✅ | 一次性 X25519 密钥对；密封 grant 解出令牌，轮询 2s，5min TTL；手动输码仍兜底 |
 | 发起 write 请求（GUI 当 requester） | ✅ | 批准结果进剪贴板，不落盘 |
 | 待批准轮询 + 批准/拒绝（approver） | ✅ | 3s 轮询；仅允许批准不落盘（`ephemeral`）与 `#items` 请求；落盘请求（`delivery != "ephemeral"`）由 UI 与后端双重拦截、仅允许拒绝并提示在手机上批准；批准卡展示 `delivery`/`target`/`lease_ttl`/`items`；单条不落盘租约封装为 `BundlePayload`；明文库读取全在锁内防锁屏竞态 |
-| `mode=put` 自动新增入库 | ✅ | 解锁后登记/轮换 `intake_pub`；全新条目自动写入并先发 metadata-only vault-write 审计再发密封 `put_receipt`；`skip` 不写库，`fail`/坏载荷拒绝，覆盖一律留给 Android 手机指纹；已提交写入到审计/回执之间用内存元数据幂等恢复，进程重启窗口的局限见 wip 文档 |
+| `mode=put` 自动新增入库 | ✅ | 解锁后登记/轮换 `intake_pub`；全新条目自动写入并先发 metadata-only vault-write 审计再发密封 `put_receipt`；`skip` 不写库，`fail`/坏载荷拒绝，覆盖一律留给 Android 手机指纹；已提交写入到审计/回执之间用绑定请求内容（request_key、payload 摘要、vault、条目）的 completion 落盘 journal 幂等恢复，崩溃重启可续发回执；回执公钥绑定进密封 payload 并在写入前比对 |
 | vault 密文同步下载 + 本地解锁 | ✅ | 密码 wrap 先试，恢复码兜底；明文只活内存；`desktop.json` 与 `vault-cache.json` 写入时和启动时均调用 `HardenPrivateFile` 设私有 ACL |
 | 条目浏览 + 复制 | ✅ | 只列名字/形状；值只在复制时过内存 |
 | 设备列表/撤销/改名（approver） | ✅ | |
