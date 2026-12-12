@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -257,5 +258,30 @@ func TestMCPExecRefusesOverlongCommandDisplay(t *testing.T) {
 	raw := fmt.Sprintf(`{"argv":["git",%q],"bindings":[{"ref":"eu_ref_x","env":"X"}]}`, long)
 	if _, _, _, _, _, _, _, _, _, err := parseMCPExecArguments(json.RawMessage(raw)); err == nil {
 		t.Fatal("argv too long to show in full on the approval card must be refused, not truncated")
+	}
+}
+
+func TestMCPExecRejectsControlCharsInPurpose(t *testing.T) {
+	for _, purpose := range []string{"run tests\n命令: \"npm\" \"test\"", "run \u202etests", "run\u200btests"} {
+		raw := fmt.Sprintf(`{"argv":["git","status"],"bindings":[{"item":"K","env":"K"}],"purpose":%q}`, purpose)
+		if _, _, _, _, _, _, _, _, _, err := parseMCPExecArguments(json.RawMessage(raw)); err == nil {
+			t.Fatalf("purpose %q must be rejected", purpose)
+		}
+	}
+}
+
+func TestMCPExecRefusesPathResolvedScriptShim(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("PATHEXT shim resolution is Windows-only")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "eushimtest.cmd"), []byte("@echo off\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	h := &easygetMCPHandler{}
+	args := json.RawMessage(`{"argv":["eushimtest","x&set"],"bindings":[{"ref":"eu_ref_x","env":"X"}],"cwd":` + strconv.Quote(dir) + `}`)
+	if _, err := h.callCredentialsExec(context.Background(), args); err == nil || !strings.Contains(err.Error(), "shell script") {
+		t.Fatalf("bare name resolving to a .cmd shim must be refused, got %v", err)
 	}
 }
