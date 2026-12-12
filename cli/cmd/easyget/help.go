@@ -25,6 +25,8 @@ USAGE
   easyGet fill <item> --origin <url> --selector <css> --for "<reason>"
                                                             fill a trusted browser form directly
   easyGet mcp                                               run the metadata-safe MCP stdio server
+  easyGet capture <item> --origin <url> --selector <css> --for "<reason>"
+                                                            capture a visible browser credential into the vault
   easyGet put <item> (--from-file <path> | --stdin | --from-env <ENV>) --for "<reason>"
                                                             store one credential in the vault
   easyGet join <join-link> [--name <label>]                 request push-approved pairing
@@ -118,6 +120,14 @@ PUT FLAGS
                        an existing item and requires phone biometric approval
   --expect-intake-fingerprint "000 000"
                        verify the intake key fingerprint before first pinning/use
+
+CAPTURE (browser credential intake)
+  easyGet capture is the reverse of fill: after the calling agent has already
+  navigated an agent-owned Ego Lite page to the credential screen, capture reads
+  exactly one visible selector value/text and submits it through the encrypted
+  put flow. The plaintext never enters argv, stdout, stderr, logs, or the model
+  context. The command only implements the secure primitive; site-specific
+  clicks and navigation remain in the agent-side skill.
 
 RELEASE MODES (choose exactly one)
   --write-to <path>   Writes the value to <path> (0600 on Unix; private ACL on
