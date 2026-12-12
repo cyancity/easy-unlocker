@@ -315,6 +315,13 @@ class MainActivity : FragmentActivity() {
                         val pending = vm.state.value.pending.firstOrNull { it.request_id == reqId }
                         if (pending == null) {
                             vm.toast("待批准请求已变化，请刷新后再核对")
+                        } else if (ApprovalPolicy.isPutRequest(pending)) {
+                            confirmBiometric(
+                                title = "指纹确认写入保险库",
+                                subtitle = "覆盖已有条目必须本人确认；新值不会显示在卡片上",
+                                requireBiometric = true,
+                                strongMissing = "写入保险库必须通过指纹确认，请先在系统设置中录入指纹",
+                            ) { authVia -> vm.approveRequest(reqId, via = authVia) }
                         } else if (ApprovalPolicy.isDiskWrite(pending)) {
                             confirmBiometric(
                                 title = "指纹确认写入磁盘",

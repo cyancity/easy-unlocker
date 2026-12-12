@@ -1,6 +1,8 @@
 package io.github.cyancity.easyunlocker.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -22,4 +24,13 @@ class PutWireTest {
         }
     }
 
+    @Test
+    fun vaultWriteEventParserCarriesOnlyAuditMetadata() {
+        val ev = BrokerClient.parseVaultWriteEventJson("""{"id":"ev-1","request_id":"req-1","writer_device_id":"dev-phone","writer_device_name":"phone","requester_device_id":"dev-box","requester_device_name":"build box","item":"new-item","field":"note","action":"added","vault_item_id":"vid-1","vault_rev":7,"written_at":"2026-12-11T16:00:00Z","created_at":"2026-12-11T16:00:01Z"}""")
+        assertEquals("ev-1", ev?.id)
+        assertEquals("build box", ev?.requesterDeviceName)
+        assertEquals("new-item", ev?.item)
+        assertEquals(7L, ev?.vaultRev)
+        assertNull(BrokerClient.parseVaultWriteEventJson("""{"id":"../bad","request_id":"req-1"}"""))
+    }
 }

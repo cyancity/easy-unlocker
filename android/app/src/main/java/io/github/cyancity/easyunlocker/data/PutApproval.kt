@@ -353,7 +353,7 @@ class PutApprovalProcessor(
         val item = VaultItem(
             id = id,
             name = payload.item,
-            aliases = payload.aliases,
+            aliases = cleanAliases(payload.aliases),
             secret = if (payload.field == VaultField.PASSWORD) payload.value else "",
             note = if (payload.field == VaultField.NOTE) payload.value else "",
             updatedAt = nextStamp(base, id),
@@ -366,7 +366,7 @@ class PutApprovalProcessor(
     }
 
     private fun overwriteMutation(base: VaultPlaintext, target: VaultItem, payload: PutPayload): VaultMutation<PutWriteResult> {
-        val aliases = if (payload.aliases.isNotEmpty()) payload.aliases else target.aliases
+        val aliases = if (payload.aliases.isNotEmpty()) cleanAliases(payload.aliases) else target.aliases
         if (putNamesCollide(base, target.name, aliases, excludeId = target.id)) {
             return VaultMutation.NoChange(PutWriteResult.Invalid)
         }
@@ -389,6 +389,13 @@ class PutApprovalProcessor(
     }
 
     /** Vault-level duplicate check. Payload-level duplicates were rejected before this mutation. */
+    private fun cleanAliases(aliases: List<String>): List<String> {
+        val seen = mutableSetOf<String>()
+        return aliases.map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .filter { seen.add(it.lowercase()) }
+    }
+
     private fun putNamesCollide(vault: VaultPlaintext, item: String, aliases: List<String>, excludeId: String?): Boolean {
         val taken = vault.items.filter { it.id != excludeId }
             .flatMap { listOf(it.name) + it.aliases }

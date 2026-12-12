@@ -286,6 +286,10 @@ data class PendingRequest(
     val put_payload: String = "",
     /** mode=put：客户端幂等键，同时也是密封载荷的绑定。 */
     val request_key: String = "",
+    /** MCP exec：请求方声明的完整命令展示文本，批准前须原样展示。 */
+    val commandDisplay: String = "",
+    /** 本地解析出的 put 元数据；绝不含 value 或明文前缀。 */
+    val putPreview: PutPreview? = null,
     val selectedItemId: String? = null,
     /** 本地选择：这次放出密码（password）还是备注（note）。不来自网关。 */
     val selectedField: String? = null,
@@ -299,6 +303,7 @@ data class PendingRequest(
     /** 审批卡片上的命令行（近似还原当时那条 CLI；命令本体不会上传）。 */
     val commandLine: String
         get() = when {
+            commandDisplay.isNotBlank() -> commandDisplay
             ReservedItem.isListRequest(item) -> "easyGet list --refresh"
             ReservedItem.isBundleRequest(item) -> "easyGet run -- … (${items.size} items)"
             mode == "sign" -> "easyGet ssh $item"

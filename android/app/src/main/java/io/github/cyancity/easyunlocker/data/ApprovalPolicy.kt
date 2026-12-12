@@ -19,8 +19,10 @@ object ApprovalPolicy {
     const val VIA_PASSWORD = "password"
     const val VIA_NONE = ""
 
+    fun isPutRequest(req: PendingRequest): Boolean = req.mode.equals("put", ignoreCase = true)
+
     fun isDiskWrite(req: PendingRequest): Boolean {
-        if (req.mode == "sign") return false
+        if (req.mode == "sign" || isPutRequest(req)) return false
         if (ReservedItem.isListRequest(req.item)) return false
         return req.delivery.trim().lowercase() != Delivery.EPHEMERAL
     }
@@ -75,8 +77,8 @@ object ApprovalPolicy {
     fun grantsLease(req: PendingRequest): Boolean =
         resolveApprovedLeaseTtl(req, req.selectedLeaseTtl) > 0
 
-    /** 落盘与一切租约批准：每次都要强生物识别，不能用密码、系统 PIN 或无认证放行。只有「仅这次」才允许兜底。 */
-    fun requiresBiometricConfirmation(req: PendingRequest): Boolean = isDiskWrite(req) || grantsLease(req)
+    /** put 覆盖、落盘与一切租约批准：每次都要强生物识别，不能用密码、系统 PIN 或无认证放行。只有「仅这次」才允许兜底。 */
+    fun requiresBiometricConfirmation(req: PendingRequest): Boolean = isPutRequest(req) || isDiskWrite(req) || grantsLease(req)
 
     /** App 里改写已有条目（覆盖值）同样每次要强生物识别；新建不用。 */
     fun checkItemSave(overwriting: Boolean, via: String): String? =
@@ -93,7 +95,9 @@ object ApprovalPolicy {
     ): String = when (authenticationType) {
         typeBiometric -> VIA_BIOMETRIC
         typeDeviceCredential -> VIA_DEVICE_CREDENTIAL
-        else -> if (requireBiometric) VIA_BIOMETRIC else VIA_DEVICE_CREDENTIAL
+        // Unknown authentication types never masquerade as biometric; when
+        // biometric is required they fail closed as VIA_NONE.
+        else -> if (requireBiometric) VIA_NONE else VIA_DEVICE_CREDENTIAL
     }
 
     /**
@@ -104,10 +108,10 @@ object ApprovalPolicy {
             return "包含落盘标记的请求不允许批量批准，请拒绝或改用单条指纹确认"
         }
         if (requiresBiometricConfirmation(req) && via != VIA_BIOMETRIC) {
-            return if (isDiskWrite(req)) {
-                "落盘请求每次都必须通过指纹确认，不能跳过或改用密码批准"
-            } else {
-                "租约批准每次都必须通过指纹确认，不能改用密码；不要租约可把时长选为「仅这次」"
+            return when {
+                isPutRequest(req) -> "覆盖已有条目每次都必须通过指纹确认，不能改用密码批准"
+                isDiskWrite(req) -> "落盘请求每次都必须通过指纹确认，不能跳过或改用密码批准"
+                else -> "租约批准每次都必须通过指纹确认，不能改用密码；不要租约可把时长选为「仅这次」"
             }
         }
         return null

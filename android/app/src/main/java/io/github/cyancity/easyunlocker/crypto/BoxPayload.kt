@@ -1,6 +1,6 @@
 package io.github.cyancity.easyunlocker.crypto
 
-import android.util.Base64
+import java.util.Base64
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.engines.AESEngine
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
@@ -41,7 +41,7 @@ object BoxPayload {
             System.arraycopy(senderPk, 0, raw, 0, PUB)
             System.arraycopy(nonce, 0, raw, PUB, NONCE)
             System.arraycopy(out, 0, raw, PUB + NONCE, out.size)
-            return VERSION + "." + Base64.encodeToString(raw, Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING)
+            return VERSION + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
         } finally {
             senderSk.fill(0)
             shared.fill(0)
@@ -79,7 +79,7 @@ object BoxPayload {
         val encoded = envelope.substringAfter('.', missingDelimiterValue = "")
         require(encoded.isNotEmpty()) { "invalid box envelope" }
         val raw = try {
-            Base64.decode(encoded, Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING)
+            Base64.getUrlDecoder().decode(encoded)
         } catch (e: IllegalArgumentException) {
             throw IllegalArgumentException("invalid box encoding")
         }
@@ -122,9 +122,9 @@ object BoxPayload {
 
     private fun b64(value: String): ByteArray {
         val trimmed = value.trim()
-        val url = Base64.decode(trimmed, Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING)
-        if (url.size == PUB) return url
-        return Base64.decode(trimmed, Base64.NO_WRAP)
+        val url = runCatching { Base64.getUrlDecoder().decode(trimmed) }.getOrNull()
+        if (url?.size == PUB) return url
+        return Base64.getDecoder().decode(trimmed)
     }
 
 }
