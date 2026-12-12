@@ -40,6 +40,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -56,6 +57,9 @@ import io.github.cyancity.easyunlocker.data.IndexBarModel
 import io.github.cyancity.easyunlocker.data.IndexScrubber
 import io.github.cyancity.easyunlocker.data.SortLetters
 import kotlinx.coroutines.delay
+
+/** 字母气泡的测试标记（读屏不读它，气泡本身不进无障碍树）。 */
+internal const val INDEX_BUBBLE_TAG = "index-bubble"
 
 /** TalkBack 读的组名：# 读作「数字和符号」。 */
 fun groupSpoken(c: Char): String = if (c == SortLetters.OTHER) "数字和符号组" else "$c 组"
@@ -126,6 +130,16 @@ fun AlphabetIndexOverlay(
             }
         }
 
+        // 手势协程只起一次，用最新的模型和格高（审查 P1-5）：后台同步或待批准刷新重建索引时，
+        // 正在拖的手指不被打断；真被取消（手势被系统收走、页面切走）也一定走收尾，气泡和底框不会卡住。
+        val onMove by rememberUpdatedState<(Float) -> Unit> { y -> handle(y) }
+        val onRelease by rememberUpdatedState<() -> Unit> {
+            pressed = false
+            scrubber.release()
+            current = null
+            releaseTick++
+        }
+
         // 字母条
         Box(
             Modifier
@@ -138,22 +152,22 @@ fun AlphabetIndexOverlay(
                     traversalIndex = 1f
                     contentDescription = "按字母跳转"
                 }
-                .pointerInput(model, slotPx) {
+                .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
                         pressed = true
                         bubbleShown = true
-                        handle(down.position.y)
-                        do {
-                            val e = awaitPointerEvent()
-                            e.changes.forEach { it.consume() }
-                            e.changes.firstOrNull()?.let { handle(it.position.y) }
-                        } while (e.changes.any { it.pressed })
-                        pressed = false
-                        scrubber.release()
-                        current = null
-                        releaseTick++
+                        try {
+                            onMove(down.position.y)
+                            do {
+                                val e = awaitPointerEvent()
+                                e.changes.forEach { it.consume() }
+                                e.changes.firstOrNull()?.let { onMove(it.position.y) }
+                            } while (e.changes.any { it.pressed })
+                        } finally {
+                            onRelease()
+                        }
                     }
                 },
             contentAlignment = Alignment.TopCenter,
@@ -239,13 +253,14 @@ fun AlphabetIndexOverlay(
                     .size(EuDimens.bubble)
                     .graphicsLayer { alpha = bubbleAlpha; scaleX = bubbleScale; scaleY = bubbleScale }
                     .euGlass(CircleShape, GlassKind.Thick, float = true)
-                    .clearAndSetSemantics { },
+                    .testTag(INDEX_BUBBLE_TAG),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     shownLetter.toString(),
                     style = Eu.t.title.copy(fontSize = 30.sp, lineHeight = 36.sp),
                     color = if (dim) c.muted else c.fg,
+                    modifier = Modifier.clearAndSetSemantics { },
                 )
             }
         }
