@@ -128,6 +128,12 @@ class VaultSyncer(private val repo: VaultRepository) {
     private fun <T> commitLocked(remote: VaultRemote, mutation: (VaultPlaintext) -> VaultMutation<T>): VaultCommit<T> {
         val prepared = if (rev !is RemoteRev.Known) sync(remote, CONFLICT_ROUNDS, null) else upload(remote, CONFLICT_ROUNDS, null)
         if (prepared.failed || prepared == SyncResult.Locked) return VaultCommit(prepared, null, null)
+        if (rev is RemoteRev.Legacy) {
+            // Fail closed before invoking the caller's mutation at all: a legacy
+            // broker cannot prove the revision a put write would commit against.
+            // (The in-loop Legacy check remains for rev becoming Legacy mid-retry.)
+            return VaultCommit(SyncResult.Failed("网关不支持 vault 版本号，写入回执已失败关闭"), null, null)
+        }
         var lastResult = prepared
         var rounds = COMMIT_CONFLICT_ROUNDS
         while (rounds > 0) {
