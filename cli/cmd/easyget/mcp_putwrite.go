@@ -31,6 +31,13 @@ func (h *easygetMCPHandler) callCredentialsWriteFile(ctx context.Context, argume
 	if err != nil {
 		return mcpWriteFileResult{}, err
 	}
+	// The approval card shows Target; resolve it to the absolute path that
+	// will really be written (symlinked parents followed) so the approver
+	// never sees a relative or link path that lands somewhere else.
+	targetPath, err = mcpResolveWritePath(targetPath)
+	if err != nil {
+		return mcpWriteFileResult{}, err
+	}
 	req := protocol.Request{
 		Item:      item,
 		Mode:      protocol.ModeWrite,
@@ -411,5 +418,30 @@ func mcpCredentialsPutTool() cli.MCPTool {
 				"purpose":       map[string]any{"type": "string"},
 			},
 		},
+	}
+}
+
+// mcpResolveWritePath returns the absolute target with every existing parent
+// directory's symlinks resolved. Missing trailing directories are kept as
+// given under the nearest existing (resolved) ancestor.
+func mcpResolveWritePath(target string) (string, error) {
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return "", errors.New("credentials_write_file target_path is invalid")
+	}
+	dir, base := filepath.Dir(abs), filepath.Base(abs)
+	var rest []string
+	for {
+		resolved, rerr := filepath.EvalSymlinks(dir)
+		if rerr == nil {
+			parts := append([]string{resolved}, rest...)
+			return filepath.Join(append(parts, base)...), nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", errors.New("credentials_write_file target directory cannot be resolved")
+		}
+		rest = append([]string{filepath.Base(dir)}, rest...)
+		dir = parent
 	}
 }

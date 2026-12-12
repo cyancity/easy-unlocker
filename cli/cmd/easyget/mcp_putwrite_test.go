@@ -216,3 +216,33 @@ func TestMCPutStrictArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPResolveWritePathIsAbsoluteAndFollowsParentLinks(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := mcpResolveWritePath(filepath.Join(real, "sub", ".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != filepath.Join(want, "sub", ".env") {
+		t.Fatalf("resolved=%q, want %q", got, filepath.Join(want, "sub", ".env"))
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	got, err = mcpResolveWritePath(filepath.Join(link, ".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != filepath.Join(want, ".env") {
+		t.Fatalf("symlinked parent not resolved: %q, want %q", got, filepath.Join(want, ".env"))
+	}
+}
