@@ -17,7 +17,7 @@ import (
 // fill whitelist metadata and never contains the value.
 
 func (h *easygetMCPHandler) callCredentialsFill(ctx context.Context, arguments json.RawMessage) (cli.FillResult, error) {
-	item, origin, frameOrigin, selector, submitSelector, spaceID, pageLabel, purpose, field, allowNonPassword, allowOTP, egoServerName, err := parseMCPFillArguments(arguments)
+	item, origin, frameOrigin, selector, submitSelector, spaceID, pageLabel, purpose, field, egoServerName, allowNonPassword, allowOTP, err := parseMCPFillArguments(arguments)
 	if err != nil {
 		return cli.FillResult{}, err
 	}
