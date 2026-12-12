@@ -65,7 +65,7 @@ func TestFillBridgePostCommitTimeoutDoesNotCloseActiveResponse(t *testing.T) {
 	}
 	defer conn.Close()
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		_ = tcpConn.SetReadBuffer(1024)
+		_ = tcpConn.SetReadBuffer(64 << 10)
 	}
 	body := `{"observed_origin":"https://example.com","element_type":"password","match_count":1}`
 	req, err := http.NewRequest(http.MethodPost, bridge.URL(), strings.NewReader(body))
@@ -132,7 +132,7 @@ func TestFillBridgePostCommitCloseDoesNotCloseActiveResponse(t *testing.T) {
 	}
 	defer conn.Close()
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		_ = tcpConn.SetReadBuffer(1024)
+		_ = tcpConn.SetReadBuffer(64 << 10)
 	}
 	body := `{"observed_origin":"https://example.com","element_type":"password","match_count":1}`
 	req, err := http.NewRequest(http.MethodPost, bridge.URL(), strings.NewReader(body))

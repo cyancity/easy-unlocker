@@ -83,8 +83,11 @@ func (c *browserBridgeCore) start() {
 		if !c.closed {
 			c.timer = time.AfterFunc(c.timeout, c.onTimeout)
 		}
+		// Capture under the lock: the Serve goroutine must not read c.listener
+		// unlocked (tests may swap the field under c.mu to instrument closes).
+		listener, server := c.listener, c.server
 		c.mu.Unlock()
-		go func() { _ = c.server.Serve(c.listener) }()
+		go func() { _ = server.Serve(listener) }()
 	})
 }
 
