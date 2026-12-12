@@ -112,6 +112,7 @@ func mcpCredentialsRequestTool() cli.MCPTool {
 }
 
 func (h *easygetMCPHandler) CallTool(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
+	h.pruneHandles()
 	switch name {
 	case "credentials_list":
 		return h.callCredentialsList(ctx, arguments)
