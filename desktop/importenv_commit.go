@@ -10,6 +10,7 @@ import (
 	"github.com/cyancity/easy-unlocker/cli"
 	"github.com/cyancity/easy-unlocker/internal/dotenv"
 	"github.com/cyancity/easy-unlocker/internal/vaultfile"
+	"github.com/cyancity/easy-unlocker/internal/vaultwrite"
 )
 
 // ImportEnvMore 核对页展开后按需只读拉回其余行（分页，绝不返回明文值）。
@@ -235,6 +236,7 @@ func enrichImportedItems(items []vaultItem, addedSet map[string]bool, chosenCat 
 			}
 			if purpose != "" {
 				it.Extra["purpose"], _ = json.Marshal(purpose)
+				it.Extra["purpose_short"], _ = json.Marshal(vaultwrite.PurposeFirstSentence(purpose))
 				it.Extra["purpose_source"], _ = json.Marshal("auto")
 			}
 			if len(info.Usages) > 0 {

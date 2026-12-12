@@ -426,6 +426,9 @@ func TestImportEnvFullFlowReadOnlyNoLeakAndCommit(t *testing.T) {
 	if byName["ANTHROPIC_API_KEY"]["origin"] != "dotenv" || byName["ANTHROPIC_API_KEY"]["category"] != "api" {
 		t.Fatalf("ANTHROPIC_API_KEY missing origin/category: %v", byName["ANTHROPIC_API_KEY"])
 	}
+	if byName["ANTHROPIC_API_KEY"]["purpose"] != "ANTHROPIC 接口密钥" || byName["ANTHROPIC_API_KEY"]["purpose_short"] != "ANTHROPIC 接口密钥" || byName["ANTHROPIC_API_KEY"]["purpose_source"] != "auto" {
+		t.Fatalf("ANTHROPIC_API_KEY missing synchronized purpose metadata: %v", byName["ANTHROPIC_API_KEY"])
+	}
 	if ts, _ := byName["ANTHROPIC_API_KEY"]["updated_at"].(float64); int64(ts) < beforeCommit {
 		t.Fatalf("ANTHROPIC_API_KEY updated_at = %v, want >= %d", ts, beforeCommit)
 	}
