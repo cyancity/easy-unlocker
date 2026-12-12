@@ -1,0 +1,84 @@
+{
+  "cases": [
+    {
+      "name": "chinese_full_stop",
+      "input": "部署生产服务。第二句",
+      "short": "部署生产服务"
+    },
+    {
+      "name": "english_full_stop_space",
+      "input": "Used by bot. Second sentence.",
+      "short": "Used by bot"
+    },
+    {
+      "name": "dot_without_space_does_not_split",
+      "input": "放在 .env 里给 worker 用",
+      "short": "放在 .env 里给 worker 用"
+    },
+    {
+      "name": "ascii_punctuation_at_end",
+      "input": "Deploy key!",
+      "short": "Deploy key"
+    },
+    {
+      "name": "ascii_punctuation_requires_space",
+      "input": "What?Next stays together",
+      "short": "What?Next stays together"
+    },
+    {
+      "name": "ascii_punctuation_space",
+      "input": "What? Next splits",
+      "short": "What"
+    },
+    {
+      "name": "cjk_bang_question_always_split",
+      "input": "警告！继续处理？再处理",
+      "short": "警告"
+    },
+    {
+      "name": "newline_splits",
+      "input": "第一行\n第二行",
+      "short": "第一行"
+    },
+    {
+      "name": "leading_cjk_punctuation_and_space",
+      "input": "。！？ 备份脚本用。别处不用",
+      "short": "备份脚本用"
+    },
+    {
+      "name": "leading_ascii_period_keeps_fallback",
+      "input": ". 开头的说明",
+      "short": ". 开头的说明"
+    },
+    {
+      "name": "nbsp_is_trimmed",
+      "input": "\u00a0前置。后置",
+      "short": "前置"
+    },
+    {
+      "name": "nel_is_not_kotlin_whitespace",
+      "input": "\u0085前置。后置",
+      "short": "\u0085前置"
+    },
+    {
+      "name": "file_separator_is_kotlin_whitespace",
+      "input": "\u001c前置。后置",
+      "short": "前置"
+    },
+    {
+      "name": "supplementary_characters",
+      "input": "𐌧键用于构建。第二句",
+      "short": "𐌧键用于构建"
+    },
+    {
+      "name": "internal_multispace_preserved",
+      "input": "给  面板用。第二",
+      "short": "给  面板用"
+    },
+    {
+      "name": "blank_input",
+      "input": " \n\t",
+      "short": ""
+    }
+  ]
+}
