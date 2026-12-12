@@ -119,6 +119,9 @@ type pendingView struct {
 	DeviceName string                `json:"device_name"`
 	// LeaseMode 为 "revocable" 时，批准端可授 2-of-2 可吊销租约（最长 30 天，仅不落盘）。
 	LeaseMode string `json:"lease_mode"`
+	// PutPayload/RequestKey 仅 mode=put 使用：密文与客户端幂等键绑定，Broker 只转发。
+	PutPayload string `json:"put_payload"`
+	RequestKey string `json:"request_key"`
 }
 
 func (c *brokerClient) pending() ([]pendingView, error) {
@@ -159,6 +162,39 @@ func (c *brokerClient) decideWithLeases(requestID, payload string, grants []prot
 	}
 	body := protocol.Decision{Decision: "approve", Payload: payload, LeaseGrants: grants}
 	_, err = c.call(http.MethodPost, path, body, nil)
+	return err
+}
+
+// decidePutReceipt 提交 mode=put 的密封入库回执。decision_kind 是能力声明，
+// 防止不理解 put 的旧批准端把读取密文误当写入回执。
+func (c *brokerClient) decidePutReceipt(requestID, payload string) error {
+	path, err := decisionPath(requestID)
+	if err != nil {
+		return err
+	}
+	body := protocol.Decision{Decision: "approve", DecisionKind: protocol.DecisionKindPutReceipt, Payload: payload}
+	_, err = c.call(http.MethodPost, path, body, nil)
+	return err
+}
+
+// reportVaultWrite 上报新增入库的元数据审计；绝不携带值、filename 或内容。
+func (c *brokerClient) reportVaultWrite(req protocol.VaultWriteAuditRequest) error {
+	if err := req.Validate(); err != nil {
+		return errors.New("入库审计元数据不合法")
+	}
+	_, err := c.call(http.MethodPost, "/v1/audit/vault-write", req, nil)
+	return err
+}
+
+func (c *brokerClient) intakeKey() (protocol.IntakeKeyResponse, int, error) {
+	var out protocol.IntakeKeyResponse
+	status, err := c.call(http.MethodGet, "/v1/vault/intake-key", nil, &out)
+	return out, status, err
+}
+
+func (c *brokerClient) putIntakeKey(intakePub string, replace bool) error {
+	body := protocol.IntakeKeyPut{IntakePub: intakePub, Replace: replace}
+	_, err := c.call(http.MethodPut, "/v1/vault/intake-key", body, nil)
 	return err
 }
 
