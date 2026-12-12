@@ -77,7 +77,9 @@ object PutProtocol {
             throw IllegalArgumentException("payload is not a valid put JSON")
         }
         obj.keys().forEach { key -> if (key !in KEYS) throw IllegalArgumentException("payload has an unknown field") }
-        if (strictInt(obj, "v") != 1L) throw IllegalArgumentException("unsupported put payload version")
+        // v2 binds seal_public_key into the sealed payload (Go PutPayloadVersion);
+        // v1 payloads are rejected explicitly by version on every approver.
+        if (strictInt(obj, "v") != 2L) throw IllegalArgumentException("unsupported put payload version")
         if (strictString(obj, "kind") != "put") throw IllegalArgumentException("unexpected put payload kind")
         val payload = PutPayload(
             item = strictString(obj, "item"),
