@@ -5,14 +5,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -27,6 +31,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -188,6 +196,10 @@ internal fun importMatches(option: ImportOption, query: String): Boolean {
     return q.isEmpty() || option.name.lowercase().contains(q) || option.username.lowercase().contains(q)
 }
 
+/**
+ * 导入 Bitwarden：搜索 + 勾选 + 底部玻璃栏。条目用 LazyColumn 按需组合（审查 P2-6.3）：
+ * 导出动辄几百上千条，勾一条只重组那一行。卡片按行切成几段画，看起来还是一张白卡。
+ */
 @Composable
 fun ImportPane(
     state: UiState,
@@ -200,35 +212,47 @@ fun ImportPane(
     val density = LocalDensity.current
     var query by remember { mutableStateOf("") }
     val visible = remember(state.importOptions, query) { state.importOptions.filter { importMatches(it, query) } }
-    val visibleIds = visible.map { it.id }
+    val visibleIds = remember(visible) { visible.map { it.id } }
     val allOn = visibleIds.isNotEmpty() && visibleIds.all { it in state.importSelected }
-    val footH = EuDimens.mainButton + 24.dp + with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
-    Box(Modifier.fillMaxSize()) {
-        SubPage(
-            "取消",
-            "导入 Bitwarden",
-            onCancel,
-            backIcon = EuIcons.X,
-            bottomPad = footH,
-            actions = if (visibleIds.isEmpty()) null else {
-                { EuButton(if (allOn) "取消全选" else "全选", { onToggleAll(visibleIds) }, style = BtnStyle.Text) }
-            },
+    val navBottom = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+    val footH = EuDimens.mainButton + 24.dp + navBottom
+    var barH by remember { mutableStateOf(0.dp) }
+    EuPage {
+        LazyColumn(
+            Modifier.fillMaxSize().imePadding(),
+            contentPadding = PaddingValues(start = EuDimens.page, end = EuDimens.page, top = barH + 12.dp, bottom = footH + 16.dp),
         ) {
-            if (state.importNotice.isNotBlank()) Intro(state.importNotice)
-            PickerSearch(query, "搜条目名或用户名") { query = it }
+            if (state.importNotice.isNotBlank()) {
+                item(key = "notice") { Box(Modifier.padding(bottom = 12.dp)) { Intro(state.importNotice) } }
+            }
+            item(key = "search") { Box(Modifier.padding(bottom = 12.dp)) { PickerSearch(query, "搜条目名或用户名") { query = it } } }
             when {
-                state.importOptions.isEmpty() -> CardBox { EmptyState(EuIcons.Download, "没有可导入的条目", "这份导出里没有能导进来的登录或备注。") }
-                visible.isEmpty() -> CardBox {
-                    Text("没找到「${query.trim()}」。", style = Eu.t.body, color = c.muted, modifier = Modifier.padding(16.dp))
+                state.importOptions.isEmpty() -> item(key = "empty") {
+                    CardBox { EmptyState(EuIcons.Download, "没有可导入的条目", "这份导出里没有能导进来的登录或备注。") }
                 }
-                else -> CardBox {
-                    visible.forEachIndexed { i, option ->
+                visible.isEmpty() -> item(key = "none") {
+                    CardBox {
+                        Text("没找到「${query.trim()}」。", style = Eu.t.body, color = c.muted, modifier = Modifier.padding(16.dp))
+                    }
+                }
+                else -> itemsIndexed(visible, key = { _, o -> o.id }) { i, option ->
+                    Column(Modifier.fillMaxWidth().cardSlice(first = i == 0, last = i == visible.lastIndex, c)) {
                         if (i > 0) Hair()
                         ImportRow(option, option.id in state.importSelected) { onToggle(option.id) }
                     }
                 }
             }
         }
+        EuAppBar(
+            "取消",
+            onCancel,
+            title = "导入 Bitwarden",
+            onHeight = { barH = it },
+            backIcon = EuIcons.X,
+            actions = if (visibleIds.isEmpty()) null else {
+                { EuButton(if (allOn) "取消全选" else "全选", { onToggleAll(visibleIds) }, style = BtnStyle.Text) }
+            },
+        )
         val shape = RoundedCornerShape(topStart = EuDimens.rSurface, topEnd = EuDimens.rSurface)
         Box(
             Modifier
@@ -248,6 +272,28 @@ fun ImportPane(
                 enabled = state.importSelected.isNotEmpty(),
             )
         }
+    }
+}
+
+/**
+ * 白卡切片：第一段带上圆角、最后一段带下圆角，描边只画外沿。中间段的上下边画到裁剪区外面去，
+ * 段与段之间只剩 [Hair] 那一条线。
+ */
+private fun Modifier.cardSlice(first: Boolean, last: Boolean, c: EuColors): Modifier {
+    val r = EuDimens.rCard
+    val shape = RoundedCornerShape(
+        topStart = if (first) r else 0.dp,
+        topEnd = if (first) r else 0.dp,
+        bottomStart = if (last) r else 0.dp,
+        bottomEnd = if (last) r else 0.dp,
+    )
+    return clip(shape).drawBehind {
+        drawOutline(shape.createOutline(size, layoutDirection, this), c.surface)
+        val sw = 1.dp.toPx()
+        val top = if (first) 0f else -2 * sw
+        val bottom = if (last) size.height else size.height + 2 * sw
+        val outline = shape.createOutline(Size(size.width, bottom - top), layoutDirection, this)
+        translate(top = top) { drawOutline(outline, c.hair, style = Stroke(sw * 2)) }
     }
 }
 
