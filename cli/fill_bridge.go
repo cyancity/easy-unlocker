@@ -118,12 +118,12 @@ func NewFillBridgeWithPolicy(policy FillBridgePolicy, secret []byte, timeout tim
 	}
 	b.core = core
 	b.mu = &core.mu
+	core.start()
 	return b, nil
 }
 
 func (b *FillBridge) clearSecret() {
 	ClearBytes(b.secret)
-	b.secret = nil
 }
 
 func (b *FillBridge) URL() string   { return b.core.URL() }
@@ -205,13 +205,6 @@ func marshalSecretJSONBytes(secret []byte) []byte {
 	return buf.Bytes()
 }
 
-func (b *FillBridge) rejectValidated(w http.ResponseWriter, status int, code string) {
-	b.core.mu.Lock()
-	b.core.closeForErrorLocked(code)
-	b.core.mu.Unlock()
-	b.core.writeAndShutdown(w, status, []byte(fmt.Sprintf(`{"error_code":%q}`, code)))
-}
-
 func (b *FillBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
@@ -223,57 +216,42 @@ func (b *FillBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if !b.core.checkNonce(w, r, maxFillBridgeFailures, ErrCodeBridgeRejected) {
-		return
-	}
-	var req consumeRequest
-	if err := json.Unmarshal(rawBody, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, ErrCodeBridgeRejected)
-		return
-	}
-	observed, err := ValidateFillOrigin(req.ObservedOrigin)
-	if err != nil || observed != b.expectedOrigin {
-		b.rejectValidated(w, http.StatusForbidden, ErrCodeOriginMismatch)
-		return
-	}
-	// Enforce frame origin on both sides: must match when configured, must be empty otherwise.
-	if b.expectedFrameOrigin != "" {
-		observedFrame, frameErr := ValidateFillOrigin(req.ObservedFrameOrigin)
-		if frameErr != nil || observedFrame != b.expectedFrameOrigin {
-			b.rejectValidated(w, http.StatusForbidden, ErrCodeOriginMismatch)
-			return
-		}
-	} else if strings.TrimSpace(req.ObservedFrameOrigin) != "" {
-		b.rejectValidated(w, http.StatusForbidden, ErrCodeOriginMismatch)
-		return
-	}
-	if req.MatchCount != 1 {
-		b.rejectValidated(w, http.StatusForbidden, ErrCodeBridgeRejected)
-		return
-	}
-	if !b.validateElementType(req.ElementType) {
-		b.rejectValidated(w, http.StatusForbidden, ErrCodeNonPasswordTarget)
-		return
-	}
 
-	b.core.mu.Lock()
-	if b.core.consumed || b.core.closed {
-		code := b.core.errCode
-		if code == "" {
-			code = ErrCodeBridgeRejected
+	var secretCopy []byte
+	consumed := b.core.validateAndConsume(w, r, maxFillBridgeFailures, ErrCodeBridgeRejected, func() bridgeValidationResult {
+		var req consumeRequest
+		if err := json.Unmarshal(rawBody, &req); err != nil {
+			return bridgeValidationError(http.StatusBadRequest, ErrCodeBridgeRejected, false)
 		}
-		b.core.mu.Unlock()
-		writeJSONError(w, http.StatusGone, code)
+		observed, err := ValidateFillOrigin(req.ObservedOrigin)
+		if err != nil || observed != b.expectedOrigin {
+			return bridgeValidationError(http.StatusForbidden, ErrCodeOriginMismatch, true)
+		}
+		// Enforce frame origin on both sides: must match when configured, must be empty otherwise.
+		if b.expectedFrameOrigin != "" {
+			observedFrame, frameErr := ValidateFillOrigin(req.ObservedFrameOrigin)
+			if frameErr != nil || observedFrame != b.expectedFrameOrigin {
+				return bridgeValidationError(http.StatusForbidden, ErrCodeOriginMismatch, true)
+			}
+		} else if strings.TrimSpace(req.ObservedFrameOrigin) != "" {
+			return bridgeValidationError(http.StatusForbidden, ErrCodeOriginMismatch, true)
+		}
+		if req.MatchCount != 1 {
+			return bridgeValidationError(http.StatusForbidden, ErrCodeBridgeRejected, true)
+		}
+		if !b.validateElementType(req.ElementType) {
+			return bridgeValidationError(http.StatusForbidden, ErrCodeNonPasswordTarget, true)
+		}
+
+		secretCopy = append([]byte(nil), b.secret...)
+		ClearBytes(b.secret)
+		b.consumedCount++
+		b.consumedElementType = strings.ToLower(strings.TrimSpace(req.ElementType))
+		return bridgeValidationOK()
+	})
+	if !consumed {
 		return
 	}
-	secretCopy := append([]byte(nil), b.secret...)
-	ClearBytes(b.secret)
-	b.secret = nil
-	b.core.consumed = true
-	b.consumedCount++
-	b.consumedElementType = strings.ToLower(strings.TrimSpace(req.ElementType))
-	b.core.closed = true
-	b.core.mu.Unlock()
 
 	defer ClearBytes(secretCopy)
 	payload := marshalSecretJSONBytes(secretCopy)

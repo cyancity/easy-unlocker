@@ -29,8 +29,10 @@ type browserBridgeCore struct {
 	server      *http.Server
 	timeoutCode string
 	cleanup     func()
+	timeout     time.Duration
 
 	mu         sync.Mutex
+	startOnce  sync.Once
 	timer      *time.Timer
 	consumed   bool
 	closed     bool
@@ -62,17 +64,28 @@ func newBrowserBridgeCore(path string, handler http.Handler, timeout, fallback t
 	}
 	core := &browserBridgeCore{
 		nonce: nonce, addr: listener.Addr().String(), path: path, listener: listener,
-		timeoutCode: timeoutCode, cleanup: cleanup,
+		timeoutCode: timeoutCode, cleanup: cleanup, timeout: timeout,
 	}
 	mux := http.NewServeMux()
 	mux.Handle(path, handler)
 	core.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	core.server.SetKeepAlivesEnabled(false)
-	core.mu.Lock()
-	core.timer = time.AfterFunc(timeout, core.onTimeout)
-	core.mu.Unlock()
-	go func() { _ = core.server.Serve(listener) }()
 	return core, nil
+}
+
+// start begins the timeout and accepts requests only after the caller has
+// finished wiring the direction-specific handler wrapper. Construction and
+// start are deliberately separate: a request must never be able to reach a
+// half-initialized fill/capture bridge.
+func (c *browserBridgeCore) start() {
+	c.startOnce.Do(func() {
+		c.mu.Lock()
+		if !c.closed {
+			c.timer = time.AfterFunc(c.timeout, c.onTimeout)
+		}
+		c.mu.Unlock()
+		go func() { _ = c.server.Serve(c.listener) }()
+	})
 }
 
 func (c *browserBridgeCore) URL() string   { return "http://" + c.addr + c.path }
@@ -113,11 +126,16 @@ func (c *browserBridgeCore) closeForErrorLocked(code string) {
 
 func (c *browserBridgeCore) onTimeout() {
 	c.mu.Lock()
-	if !c.consumed && !c.closed {
-		c.closed = true
-		c.errCode = c.timeoutCode
-		c.cleanupLocked()
+	if c.consumed || c.closed {
+		// A committed consume owns the response now. AfterFunc callbacks can already
+		// be running when Timer.Stop succeeds elsewhere, so a late timeout must be a
+		// no-op rather than server.Close() the active success connection.
+		c.mu.Unlock()
+		return
 	}
+	c.closed = true
+	c.errCode = c.timeoutCode
+	c.cleanupLocked()
 	t := c.detachTimerLocked()
 	c.mu.Unlock()
 	if t != nil {
@@ -202,9 +220,27 @@ func (c *browserBridgeCore) validateTransport(w http.ResponseWriter, r *http.Req
 	return true
 }
 
-// checkNonce enforces the one-time nonce and closes the bridge after the
-// direction-specific authentication failure budget is exhausted.
-func (c *browserBridgeCore) checkNonce(w http.ResponseWriter, r *http.Request, maxFailures int, rejectCode string) bool {
+type bridgeValidationResult struct {
+	status       int
+	code         string
+	ok           bool
+	closeOnError bool
+}
+
+func bridgeValidationOK() bridgeValidationResult {
+	return bridgeValidationResult{ok: true}
+}
+
+func bridgeValidationError(status int, code string, closeOnError bool) bridgeValidationResult {
+	return bridgeValidationResult{status: status, code: code, closeOnError: closeOnError}
+}
+
+// validateAndConsume serializes bridge state, nonce verification, and the
+// direction-specific validation/commit decision in one critical section. The
+// validate callback runs with c.mu held and must be limited to in-memory parse
+// and validation work. On success this function marks the bridge consumed and
+// closed; the caller then writes the success response outside the lock.
+func (c *browserBridgeCore) validateAndConsume(w http.ResponseWriter, r *http.Request, maxFailures int, rejectCode string, validate func() bridgeValidationResult) bool {
 	c.mu.Lock()
 	if c.consumed || c.closed {
 		code := c.errCode
@@ -232,6 +268,28 @@ func (c *browserBridgeCore) checkNonce(w http.ResponseWriter, r *http.Request, m
 		writeJSONError(w, http.StatusForbidden, rejectCode)
 		return false
 	}
+	result := validate()
+	if !result.ok {
+		if result.status == 0 {
+			result.status = http.StatusForbidden
+		}
+		if result.code == "" {
+			result.code = rejectCode
+		}
+		if result.closeOnError {
+			c.closeForErrorLocked(result.code)
+		}
+		c.mu.Unlock()
+		body := []byte(fmt.Sprintf(`{"error_code":%q}`, result.code))
+		if result.closeOnError {
+			c.writeAndShutdown(w, result.status, body)
+		} else {
+			writeJSONError(w, result.status, result.code)
+		}
+		return false
+	}
+	c.consumed = true
+	c.closed = true
 	c.mu.Unlock()
 	return true
 }
