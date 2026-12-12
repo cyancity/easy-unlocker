@@ -12,7 +12,7 @@ class BrokerClient(
     var deviceToken: String,
     private val connectTimeoutMs: Int = 15000,
     private val readTimeoutMs: Int = 15000,
-) : VaultRemote {
+) : PutApprovalRemote {
     fun pair(pairingToken: String, name: String, vaultId: String = ""): String {
         val body = JSONObject().put("name", name).put("vault_id", vaultId).toString()
         val raw = request("POST", "/v1/device/pair", body, pairingToken)
@@ -34,6 +34,20 @@ class BrokerClient(
         request("POST", decisionPath(requestId), body, deviceToken)
     }
 
+    override fun denyRequest(requestId: String) {
+        decide(requestId, "deny", null)
+    }
+
+    /** mode=put 的密封入库回执；decision_kind 是能力证明，普通读取审批不能冒充。 */
+    override fun decidePutReceipt(requestId: String, payload: String) {
+        val body = JSONObject()
+            .put("decision", "approve")
+            .put("decision_kind", PutProtocol.DECISION_KIND_PUT_RECEIPT)
+            .put("payload", payload)
+            .toString()
+        request("POST", decisionPath(requestId), body, deviceToken)
+    }
+
     /** 当前租户已登记的写入入口公钥；404 = 还没登记。 */
     fun intakeKey(): String? {
         val (code, text) = exchange("GET", "/v1/vault/intake-key", null, deviceToken)
@@ -52,7 +66,7 @@ class BrokerClient(
     }
 
     /** 新增入库后的元数据审计；绝不携带值、filename 或内容。 */
-    fun reportVaultWrite(audit: VaultWriteAudit) {
+    override fun reportVaultWrite(audit: VaultWriteAudit) {
         val body = JSONObject()
             .put("request_id", audit.requestId)
             .put("item", audit.item)
@@ -96,11 +110,11 @@ class BrokerClient(
     }
 
     /** 一键吊销单条 / 整机 / 某条目 / 全部租约，返回被吊销条数。 */
-    fun revokeLease(
-        id: String? = null,
-        deviceId: String? = null,
-        vaultItemId: String? = null,
-        all: Boolean = false,
+    override fun revokeLease(
+        id: String?,
+        deviceId: String?,
+        vaultItemId: String?,
+        all: Boolean,
     ): Int {
         val body = buildLeaseRevokeBody(id = id, deviceId = deviceId, vaultItemId = vaultItemId, all = all)
         val raw = request("POST", "/v1/leases/revoke", body, deviceToken)
