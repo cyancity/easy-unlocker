@@ -81,11 +81,13 @@ import io.github.cyancity.easyunlocker.data.PendingRequest
 import io.github.cyancity.easyunlocker.data.Romanizer
 import io.github.cyancity.easyunlocker.data.SortLetters
 import io.github.cyancity.easyunlocker.data.VaultItem
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
-/** 列表里的一行：条目 + 解析好的元数据 + 排序首字母。搜索字段和过期天数建行时就算好。 */
+/** 列表里的一行：条目 + 解析好的元数据 + 排序首字母。搜索字段和过期日期建行时算好，过期天数渲染时现算。 */
 data class VaultRow(
     val item: VaultItem,
     val meta: ItemMeta,
@@ -96,8 +98,10 @@ data class VaultRow(
         (listOf(item.name, meta.title, meta.varName, meta.purpose, meta.purposeShort, meta.category.label, meta.category.short) + item.aliases)
             .map { it.lowercase(Locale.ROOT) }
 
-    /** 离过期几天；按下、滚动重组时不再重新解析日期。跨过零点要等条目变了才重算，列表只用它挂 30 天内的标签。 */
-    val days: Long? = meta.daysToExpiry()
+    private val expiryDate: LocalDate? = meta.expiryDate()
+
+    /** 离过期几天；日期只在建行时解析一次，差值按渲染当天现算，App 跨过午夜复用行也不会旧一天。 */
+    fun daysToExpiry(today: LocalDate = LocalDate.now()): Long? = expiryDate?.let { ChronoUnit.DAYS.between(today, it) }
 
     /** 搜索：名字、title、变量名、用途、类别名、别名，不区分大小写。[q] 已经是小写。 */
     fun matches(q: String): Boolean = q.isEmpty() || hay.any { it.contains(q) }
@@ -378,7 +382,7 @@ fun EntryRow(row: VaultRow, waiting: Boolean, divider: Boolean, endPad: Dp, onCl
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val purpose = row.meta.listPurpose
-    val expiry = expiryChip(row.days)
+    val expiry = expiryChip(row.daysToExpiry())
     Row(
         Modifier
             .fillMaxWidth()
