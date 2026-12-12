@@ -259,6 +259,7 @@ class PutApprovalProcessorTest {
         assertEquals(PutOutcome.Denied("目标已存在且客户端要求失败，已拒绝"), outcome)
         assertEquals(before, blobOf(f.repo))
         assertEquals(listOf("deny"), f.broker.calls)
+        assertTrue(f.completions.keyConsumed(req.request_key, clock / 1000))
     }
 
     @Test

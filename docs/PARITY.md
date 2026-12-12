@@ -53,7 +53,9 @@
 | 设备管理：列表（只读） | ✅ | ✅ | |
 | 配对码角色选择（requester / 桌面批准端） | ✅ | ❌ | Android 设备页两个按钮；`approver` 码不触发换机独占 |
 | 扫码配对桌面（CameraX + ML Kit） | ✅ | ❌ | 设备页「扫码配对桌面」→ 校验 kind/broker → `POST /v1/pair/offer` |
-| vault 密文上传同步 | ✅ | ❌ | 开库/保存/导入后自动推 `POST /v1/vault`；尚未带 `expected_rev`、也不拉取合并，仍是整份覆盖（见下方已知问题 4） |
+| vault 密文同步（拉取按条目合并 + `expected_rev` 上传） | ✅ | ❌ | Android 已按条目合并；写入提交先拿远端 rev 确认再采纳本地明文，409 后重拉合并并重放写入意图；老 Broker 不报 rev 时 put 写入 fail-closed，iOS 未对齐 |
+| `mode=put` 写入保险库 | ✅ | ❌ | Android 解封 strict put payload；全新条目自动入库并先上报 metadata-only `vault_write` 审计再发密封 receipt；`skip` 不写库、`fail` 拒绝；覆盖已有条目必须每次新鲜强生物识别，成功后先吊销该条目租约再回执；completion 仅内存态，重启窄窗口见 wip |
+| 新增入库审计推送（`kind=vault_write`） | ✅ | ❌ | data-only FCM 只带 kind/event_id/gateway；手机直连 Broker 拉 metadata-only 事件后本地通知，锁屏公开版不显示设备/条目；iOS 未接入 |
 | 设备管理：配对码/撤销/续期 | ✅ | ✅ | |
 | 设备管理：改名 | ✅ | ✅ | /v1/device/rename |
 | 推送：FCM / APNs | ✅ | ❌ | iOS APNs 未接入：个人团队无 Push capability，轮询兜底；待付费账号验真 |

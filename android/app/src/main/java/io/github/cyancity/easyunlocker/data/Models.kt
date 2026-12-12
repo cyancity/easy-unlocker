@@ -286,6 +286,8 @@ data class PendingRequest(
     val put_payload: String = "",
     /** mode=put：客户端幂等键，同时也是密封载荷的绑定。 */
     val request_key: String = "",
+    /** 本地解析出的 put 元数据；绝不含 value 或明文前缀。 */
+    val putPreview: PutPreview? = null,
     val selectedItemId: String? = null,
     /** 本地选择：这次放出密码（password）还是备注（note）。不来自网关。 */
     val selectedField: String? = null,

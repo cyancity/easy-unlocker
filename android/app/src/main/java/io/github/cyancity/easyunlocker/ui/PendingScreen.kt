@@ -170,6 +170,7 @@ fun PendingScreen(
                                 val req = focus.req
                                 val cardProps = CardProps(state, req, now, openDetails)
                                 when {
+                                    ApprovalPolicy.isPutRequest(req) -> PutCard(cardProps, onApprove, onApprovePassword, onDeny)
                                     ReservedItem.isListRequest(req.item) -> ListCard(cardProps, onApprove, onApprovePassword, onDeny)
                                     ReservedItem.isBundleRequest(req.item) -> BundleCard(
                                         cardProps, onToggleBundleRow, onPickBundleRow, onAddBundleRowNew, onSelectBundleRowField,
@@ -457,6 +458,81 @@ private fun SingleCard(
             onApprovePassword = { pw -> onApprovePassword(req.request_id, pw) },
         )
     }
+}
+
+@Composable
+private fun PutCard(
+    p: CardProps,
+    onApprove: (String) -> Unit,
+    onApprovePassword: (String, String) -> Unit,
+    onDeny: (String) -> Unit,
+) {
+    val c = Eu.c
+    val (state, req) = p.state to p.req
+    val preview = req.putPreview
+    val itemName = preview?.item ?: req.item
+    val existing = state.items.firstOrNull { item ->
+        item.name.equals(itemName, ignoreCase = true) || item.aliases.any { it.equals(itemName, ignoreCase = true) }
+    }
+    val willOverwrite = existing != null
+    RequestCardFrame {
+        CardHead(
+            "${who(req)} 想写入",
+            if (willOverwrite) "覆盖 $itemName" else "存入 $itemName",
+            req.remainingSeconds(p.now),
+            req.ttl,
+        )
+        if (willOverwrite) {
+            Notice(
+                Tone.Warn,
+                "会覆盖手机里的现有值",
+                Modifier.padding(bottom = 12.dp),
+                body = "覆盖后旧值不可从这里恢复；这条目已签出的免批租约会先全部吊销。新值不会显示在卡片上。",
+            )
+        }
+        InfoList(
+            buildList {
+                if (req.purpose.isNotBlank()) add("用途" to { Text(req.purpose, style = Eu.t.body, color = c.fg) })
+                add("写入栏" to { Text(if (preview?.field == VaultField.NOTE) "备注" else "密码", style = Eu.t.body, color = c.fg) })
+                if (preview != null) {
+                    add("类型" to { Text(preview.category, style = Eu.t.mono, color = c.fg) })
+                    add("新值大小" to { Text(formatPutBytes(preview.valueBytes), style = Eu.t.body, color = c.fg) })
+                    if (preview.aliases.isNotEmpty()) add("别名" to { Text(preview.aliases.joinToString("，"), style = Eu.t.mono, color = c.fg) })
+                    if (preview.filename.isNotBlank()) add("文件名" to { Text(preview.filename, style = Eu.t.mono, color = c.fg) })
+                    if (preview.contentType.isNotBlank()) add("内容类型" to { Text(preview.contentType, style = Eu.t.mono, color = c.fg) })
+                    if (preview.origin.isNotBlank()) add("来源" to { Text(preview.origin, style = Eu.t.mono, color = c.fg) })
+                }
+            },
+        )
+        if (!willOverwrite) {
+            Hint("新增条目通常会在后台自动入库；这张卡还在，说明自动写入尚未完成。确认前请核对来源与条目名。")
+        }
+        Details("核对细节：命令与写入方式", p.openDetails, req.request_id) {
+            MonoBlock(req.commandLine)
+            Text(
+                "冲突策略：${preview?.onConflict ?: "--"} · 卡片只显示元数据，不显示新值",
+                style = Eu.t.small,
+                color = c.muted,
+            )
+        }
+        CardActions(
+            key = req.request_id,
+            primary = if (willOverwrite) "指纹确认覆盖" else "指纹确认存入",
+            enabled = preview != null,
+            onApprove = { onApprove(req.request_id) },
+            onDeny = { onDeny(req.request_id) },
+            password = PasswordMode.FingerOnly("写入已有/新凭据每次都要按指纹，不能用解锁密码。", show = state.hasPassword),
+            hasPassword = state.hasPassword,
+            onApprovePassword = { pw -> onApprovePassword(req.request_id, pw) },
+            below = if (preview == null) "正在解密封存的写入内容；解不开时会自动拒绝" else null,
+        )
+    }
+}
+
+private fun formatPutBytes(n: Int): String = when {
+    n < 1024 -> "$n B"
+    n < 1024 * 1024 -> "%.1f KiB".format(n / 1024.0)
+    else -> "%.1f MiB".format(n / 1024.0 / 1024.0)
 }
 
 @Composable
@@ -896,6 +972,7 @@ private fun QueueRow(entry: PendingQueue.Entry, now: Long, onClick: () -> Unit) 
         is PendingQueue.Req -> {
             val r = entry.req
             when {
+                ApprovalPolicy.isPutRequest(r) -> QueueText(EuIcons.Upload, r.item, "${who(r)}，要写入保险库", r.remainingSeconds(now))
                 ReservedItem.isListRequest(r.item) -> QueueText(EuIcons.List, "列出条目名", who(r), r.remainingSeconds(now))
                 ReservedItem.isBundleRequest(r.item) -> QueueText(EuIcons.Layers, "${r.bundleRows.size} 个条目一起要", who(r), r.remainingSeconds(now))
                 r.mode == "sign" -> QueueText(EuIcons.Terminal, "SSH 证书", who(r), r.remainingSeconds(now))

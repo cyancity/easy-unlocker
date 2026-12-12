@@ -1,6 +1,6 @@
 package io.github.cyancity.easyunlocker.crypto
 
-import android.util.Base64
+import java.util.Base64
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.params.HKDFParameters
@@ -45,12 +45,12 @@ object IntakeKey {
         return Pair(priv, pub)
     }
 
-    fun b64url(raw: ByteArray): String = Base64.encodeToString(raw, Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING)
+    fun b64url(raw: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
 
     fun decodePublic(encoded: String): ByteArray {
         require(encoded.isNotBlank() && encoded.trim() == encoded) { "intake_pub must be canonical base64url" }
         val raw = try {
-            Base64.decode(encoded, Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING)
+            Base64.getUrlDecoder().decode(encoded)
         } catch (e: IllegalArgumentException) {
             throw IllegalArgumentException("intake_pub must be canonical base64url")
         }
