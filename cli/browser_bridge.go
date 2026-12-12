@@ -149,9 +149,17 @@ func (c *browserBridgeCore) Close() {
 	c.closed = true
 	c.cleanupLocked()
 	t := c.detachTimerLocked()
+	consumed := c.consumed
 	c.mu.Unlock()
 	if t != nil {
 		t.Stop()
+	}
+	if consumed {
+		// The committed success response owns shutdown: writeAndShutdown
+		// closes the listener before writing and finishes server shutdown
+		// afterwards. Closing here could cut that response mid-write, the
+		// same post-commit hazard onTimeout guards against.
+		return
 	}
 	c.shutdownListener()
 }
@@ -208,6 +216,17 @@ func writeJSONError(w http.ResponseWriter, status int, code string) {
 func (c *browserBridgeCore) validateTransport(w http.ResponseWriter, r *http.Request) bool {
 	if r.Host != c.addr || len(r.Header.Values("Origin")) > 0 {
 		c.mu.Lock()
+		if c.consumed {
+			// A committed consume on another connection owns the response and
+			// its shutdown; this late rejection must not close the server.
+			code := c.errCode
+			if code == "" {
+				code = c.timeoutCode
+			}
+			c.mu.Unlock()
+			writeJSONError(w, http.StatusGone, code)
+			return false
+		}
 		c.closeForErrorLocked(ErrCodeBridgeRejected)
 		c.mu.Unlock()
 		c.writeAndShutdown(w, http.StatusForbidden, []byte(`{"error_code":"ERR_BRIDGE_REJECTED"}`))
