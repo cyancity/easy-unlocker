@@ -50,6 +50,10 @@ func run(args []string) error {
 		printFillHelp()
 		return nil
 	}
+	if args[0] == "capture" && (len(args) == 1 || isHelpArg(args[1])) {
+		printCaptureHelp()
+		return nil
+	}
 	if len(args) > 1 && isHelpArg(args[1]) &&
 		(args[0] == "env" || args[0] == "ssh" || args[0] == "ping" || args[0] == "list" || args[0] == "run" || args[0] == "join" || args[0] == "lease" || args[0] == "agent" || args[0] == "import-env" || args[0] == "put" || args[0] == "mcp") {
 		printHelp()
@@ -121,6 +125,13 @@ func run(args []string) error {
 	}
 	if args[0] == "mcp" {
 		return runMCP(settings, configPath, args[1:])
+	}
+	if args[0] == "capture" {
+		err := runCapture(settings, configPath, args[1:])
+		if err == nil {
+			maybeNotifyUpdate(settings, configPath)
+		}
+		return err
 	}
 	if args[0] == "pair" {
 		return runPair(settings, configPath, args[1:])

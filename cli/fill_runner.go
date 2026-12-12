@@ -1,17 +1,13 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -22,13 +18,8 @@ import (
 //go:embed fill_inject.mjs
 var fillInjectScript []byte
 
-const maxSubprocessCaptureBytes = 64 << 10
-
 // SecretFetcher obtains plaintext for a protocol.Request (extension point for Batch 2 leases).
 type SecretFetcher func(ctx context.Context, req protocol.Request) ([]byte, error)
-
-// FillCommandRunner runs the browser injector process; nil uses default ego-browser execution.
-type FillCommandRunner func(ctx context.Context, bin string, args []string) (stdout, stderr []byte, err error)
 
 type FillOptions struct {
 	Item, Purpose, Requester, Field    string
@@ -178,32 +169,19 @@ func Fill(ctx context.Context, opts FillOptions, fetcher SecretFetcher) (FillRes
 	if err != nil {
 		return postApprovalFail()
 	}
-	if err := WriteProtectedFile(filepath.Join(workDir, "config.json"), cfgBytes, 0o600); err != nil {
-		return postApprovalFail()
-	}
-	scriptPath := filepath.Join(workDir, "inject.mjs")
-	if err := WriteProtectedFile(scriptPath, fillInjectScript, 0o600); err != nil {
+	scriptPath, err := writeBrowserScriptBundle(workDir, "inject.mjs", fillInjectScript, cfgBytes)
+	if err != nil {
 		return postApprovalFail()
 	}
 
-	bin := strings.TrimSpace(opts.EgoBinary)
-	if bin == "" {
-		bin = "ego-browser"
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout+5*time.Second)
-	defer cancel()
-	runner := opts.CommandRunner
-	if runner == nil {
-		runner = defaultFillCommandRunner
-	}
-	stdout, stderr, runErr := runner(runCtx, bin, buildEgoNodeArgs(opts.EgoServerName, scriptPath))
+	stdout, stderr, runErr := runBrowserScript(ctx, timeout, opts.EgoServerName, opts.EgoBinary, scriptPath, opts.CommandRunner)
 	defer ClearBytes(stdout)
 	defer ClearBytes(stderr)
 
-	parsed, hasParsed := parseInjectorOutput(stdout)
+	parsed, hasParsed := parseBrowserOutput(stdout, "filled")
 	if !hasParsed {
 		// Windows ego-browser routes cliLog/stdout to stderr; parse strictly via allow-listed JSON only.
-		parsed, hasParsed = parseInjectorOutput(stderr)
+		parsed, hasParsed = parseBrowserOutput(stderr, "filled")
 	}
 	confirmedFilled := runErr == nil && hasParsed && parsed.Status == "filled" && bridge.ConsumedCount() == 1
 	confirmedSubmitted := confirmedFilled && parsed.Submitted
@@ -239,71 +217,6 @@ func selectSafeFillErrorCode(bridgeCode, childCode string, hasChild bool) string
 		return childCode
 	}
 	return ErrCodeFillFailed
-}
-
-type injectorRawOutput struct {
-	Status           string `json:"status"`
-	Submitted        bool   `json:"submitted"`
-	ErrorCode        string `json:"error_code"`
-	RedactionWarning bool   `json:"redaction_warning"`
-}
-
-func parseInjectorOutput(raw []byte) (injectorRawOutput, bool) {
-	lines := bytes.Split(bytes.TrimSpace(raw), []byte("\n"))
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := bytes.TrimSpace(lines[i])
-		if len(line) == 0 || line[0] != '{' {
-			continue
-		}
-		var out injectorRawOutput
-		if err := json.Unmarshal(line, &out); err == nil && (out.Status == "filled" || out.Status == "error") {
-			return out, true
-		}
-	}
-	return injectorRawOutput{}, false
-}
-
-func buildEgoNodeArgs(serverName, scriptPath string) []string {
-	var args []string
-	if name := strings.TrimSpace(serverName); name != "" {
-		args = append(args, "--ego-server-name="+name)
-	}
-	abs, err := filepath.Abs(scriptPath)
-	if err == nil {
-		scriptPath = abs
-	}
-	slashed := filepath.ToSlash(scriptPath)
-	if !strings.HasPrefix(slashed, "/") {
-		slashed = "/" + slashed
-	}
-	urlLit, _ := json.Marshal((&url.URL{Scheme: "file", Path: slashed}).String())
-	return append(args, "nodejs", "-e", "await import("+string(urlLit)+")")
-}
-
-type limitedBuffer struct {
-	buf bytes.Buffer
-	max int
-}
-
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if remain := l.max - l.buf.Len(); remain > 0 {
-		if len(p) > remain {
-			p = p[:remain]
-		}
-		_, _ = l.buf.Write(p)
-	}
-	return len(p), nil
-}
-
-func defaultFillCommandRunner(ctx context.Context, bin string, args []string) ([]byte, []byte, error) {
-	cmd := exec.CommandContext(ctx, bin, args...)
-	configureFillCmd(cmd)
-	stdout := &limitedBuffer{max: maxSubprocessCaptureBytes}
-	stderr := &limitedBuffer{max: maxSubprocessCaptureBytes}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	err := cmd.Run()
-	return stdout.buf.Bytes(), stderr.buf.Bytes(), err
 }
 
 func WriteFillResult(w io.Writer, res FillResult) error {
