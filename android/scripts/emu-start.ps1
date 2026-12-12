@@ -34,11 +34,19 @@ param(
     [switch]$NoWait
 )
 
-. (Join-Path $PSScriptRoot 'emu-lib.ps1')
-
-# 输出统一走 UTF-8：agent 把 stdout 落成文件时不会变成 GBK 乱码。
+# 输出统一走 UTF-8：agent 把 stdout 落成文件时不会变成 GBK 乱码。放在门之前，
+# 因为门自己也要打人看得懂的中文。
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
+
+# 主机 YOLO 上一律不许起模拟器（负责人 2026-12-13 定：模拟器和 UI 验收只在测试虚拟机
+# testvm-win11 或 omini 上跑）。这是机器级禁令，没有绕过参数；不管传什么参数都先拒掉。
+if ($env:COMPUTERNAME -ieq 'YOLO') {
+    Write-Output "这台机器（$env:COMPUTERNAME）不许起安卓模拟器：负责人 2026-12-13 定，模拟器和 UI 验收只在测试虚拟机 testvm-win11 或 omini 上跑。本脚本不会在这里启动任何进程。"
+    exit 1
+}
+
+. (Join-Path $PSScriptRoot 'emu-lib.ps1')
 
 $Sdk = Resolve-EuSdk -Sdk $Sdk
 $emulator = Get-EuEmulatorPath -Sdk $Sdk

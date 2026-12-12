@@ -22,6 +22,20 @@
 
 set -u
 
+# 主机 YOLO 上一律不许起模拟器（负责人 2026-12-13 定：模拟器和 UI 验收只在测试虚拟机
+# testvm-win11 或 omini 上跑）。机器级禁令，没有绕过开关；stop / status / shell 不受影响。
+EU_HOST="${COMPUTERNAME:-$(hostname 2>/dev/null || true)}"
+case "${1:-start}" in
+start)
+	case "$EU_HOST" in
+	[Yy][Oo][Ll][Oo])
+		echo "主机 $EU_HOST 不许起安卓模拟器：负责人 2026-12-13 定，模拟器和 UI 验收只在测试虚拟机 testvm-win11 或 omini 上跑。" >&2
+		return 1 2>/dev/null || exit 1
+		;;
+	esac
+	;;
+esac
+
 : "${EU_AVD:=eu_test}"
 : "${EU_PORT:=5554}"
 : "${EU_SDK:=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}}"

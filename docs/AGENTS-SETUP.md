@@ -296,7 +296,16 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 覆盖安装后请用户杀掉再打开一次。APK 和 `dist/` 都不入库。
 
-**模拟器（Windows 宿主）**：主机 YOLO 上**不许**起模拟器（负责人 2026-12-13 定：只在测试虚拟机 `testvm-win11` 或 `omini` 上跑）；本机 SDK 里的 `emulator` 已改名 `emulator.blocked-on-host`，从机制上禁止——别改回来，`emu-start.ps1` 会直接报错提醒。在允许的 Windows 机器上用 [`android/scripts/emu-start.ps1`](../android/scripts/emu-start.ps1)，别手敲 emulator 命令，也别用 `nohup`。
+**模拟器（Windows 宿主）**：主机 YOLO 上**不许**起模拟器（负责人 2026-12-13 定：只在测试虚拟机 `testvm-win11` 或 `omini` 上跑，因为在主机上会打满 CPU、抢焦点）；本机 SDK 里的 `emulator` 已改名 `emulator.blocked-on-host`，从机制上禁止——别改回来。
+
+脚本里已经上了硬门：`$env:COMPUTERNAME` 是 `YOLO` 时，`android/scripts/emu-start.ps1`、`scripts/emulator.sh start` 会直接打印原因并退出 1，没有绕过参数；`scripts/e2e-phone.sh`（adb UI 验收驱动库）在主机上一 source 也直接拒。主机上可以跑的自检：
+
+```powershell
+# 只验这道门，不起模拟器；期望输出 PASS、exit 0
+powershell -NoProfile -ExecutionPolicy Bypass -File android/scripts/check-emu-gate.ps1
+```
+
+在允许的 Windows 机器上用 [`android/scripts/emu-start.ps1`](../android/scripts/emu-start.ps1)，别手敲 emulator 命令，也别用 `nohup`。
 
 ```powershell
 # 起（整机已经被别人占着时直接拒绝；要排队加 -WaitSec 600）

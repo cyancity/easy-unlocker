@@ -65,9 +65,28 @@
 `emulator.blocked-on-host` 检测：碰到就直接报「这台机器不许起安卓模拟器」并说明恢复条件，
 不再悄悄换一个残缺 SDK。`scripts/emulator.sh` 的 Windows 转交路径也验证过会报同一句。
 
+## 主机硬门（2026-12-13 负责人定，王牌要求落地）
+
+模拟器和 UI 验收只许在测试虚拟机 `testvm-win11` 或 `omini` 上跑，主机 YOLO 上一律不许。
+已经落到脚本里的硬门（没有绕过参数）：
+
+- `android/scripts/emu-start.ps1`：`$env:COMPUTERNAME -ieq 'YOLO'` 就打印原因 + `exit 1`，
+  在解析 SDK / 起进程之前。
+- `scripts/emulator.sh start`：同样机器名直接拒（`stop` / `status` / `shell` 不拦）。
+- `scripts/e2e-phone.sh`（adb UI 验收驱动库）：在主机上一 source 就拒。
+- 自检 `android/scripts/check-emu-gate.ps1`：只调门、不起模拟器；在主机上跑应得 PASS，
+  非主机打印跳过并 exit 0。主机上原始输出：
+
+```
+--- emu-start 原始输出 ---
+这台机器（YOLO）不许起安卓模拟器：负责人 2026-12-13 定，模拟器和 UI 验收只在测试虚拟机 testvm-win11 或 omini 上跑。本脚本不会在这里启动任何进程。
+--- emu-start 退出码：1 ---
+PASS: 主机 YOLO 上 emu-start.ps1 立刻拒绝（exit=1），没起任何模拟器进程。
+```
+
 ## 没做的
 
-- 前台自验按王牌要求先停：不叫就不再跑启动 + 前台读数那一套（数据已在上面，是封禁前测的）。
+- 前台窗口自验按王牌要求不做了（等虚拟机修好再说），不在主机上验任何前台读数。
 - 只一个模拟器的拒绝分支：只在“检测”层面验过（造一个叫 `qemu-system-x86_64.exe` 的假进程，
   `Get-EuEmulatorOccupancy` 能报出名字 + pid，收掉后回到 0）；没有真起第二个模拟器去试拒绝
   （主机已封，而且起第二个本身就违反这条规矩）。

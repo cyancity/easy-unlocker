@@ -5,6 +5,16 @@
 # 所以所有输入前先收键盘再取坐标。
 
 set -u
+
+# 主机 YOLO 上一律不许跑 UI 验收（负责人 2026-12-13 定：模拟器和 UI 验收只在测试虚拟机
+# testvm-win11 或 omini 上跑）。这是 adb UI 验收驱动库，在主机上一 source 就拒；没有绕过开关。
+EU_HOST="${COMPUTERNAME:-$(hostname 2>/dev/null || true)}"
+case "$EU_HOST" in
+[Yy][Oo][Ll][Oo])
+	echo "主机 $EU_HOST 不许跑 UI 验收：负责人 2026-12-13 定，模拟器和 UI 验收只在测试虚拟机 testvm-win11 或 omini 上跑。" >&2
+	return 1 2>/dev/null || exit 1
+	;;
+esac
 : "${PW_FILE:=/tmp/eu-acceptance/pw}"
 : "${E2E_PKG:=io.github.cyancity.easyunlocker}"
 
