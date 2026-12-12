@@ -164,7 +164,11 @@ class VaultSyncer(private val repo: VaultRepository) {
                             remoteWrap = payload.second
                             return when (repo.adoptEncodedIfUnlocked(base, planned.vault, encoded)) {
                                 true -> VaultCommit(SyncResult.Synced(MergeStats()), committedRev, planned.value)
-                                false -> VaultCommit(SyncResult.Failed("本地库在写入期间被修改，已保留两端内容，请重新同步"), null, null)
+                                // The remote already accepted this write. Keep the
+                                // planned value + committed rev so the caller can
+                                // record a completion and resume audit/receipt
+                                // instead of re-deciding by conflict policy.
+                                false -> VaultCommit(SyncResult.Failed("本地库在写入期间被修改，已保留两端内容，请重新同步"), committedRev, planned.value)
                                 null -> VaultCommit(SyncResult.Locked, null, null)
                             }
                         }
