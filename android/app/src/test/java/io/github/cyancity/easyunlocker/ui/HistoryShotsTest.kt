@@ -9,6 +9,9 @@ import io.github.cyancity.easyunlocker.data.ImportOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -72,5 +75,19 @@ class HistoryShotsTest {
 
     @Test fun importEmpty() = rule.shoot("pr5-import-empty", listOf(ShotVariant(360, 800, false))) {
         ImportPane(importState(0, emptySet()).copy(importNotice = ""), {}, {}, {}, {})
+    }
+
+    /** 审查 P2-6.3：1000 条的导出只组合看得见的几行，勾选照常。 */
+    @Test fun importLargeExportIsLazy() {
+        val toggled = mutableListOf<Int>()
+        rule.setContent { UnlockerTheme(darkTheme = false) { ImportPane(importState(1000, emptySet()), { toggled += it }, {}, {}, {}) } }
+        val composed = rule.onAllNodes(hasText("Login ", substring = true)).fetchSemanticsNodes().size
+        assertTrue("composed=$composed", composed in 1..40)
+        rule.onNodeWithText("Login 1").performClick()
+        assertEquals(listOf(1), toggled)
+    }
+
+    @Test fun importLargeShot() = rule.shoot("pr5-import-large", listOf(ShotVariant(360, 800, true))) {
+        ImportPane(importState(1000, setOf(1, 3)), {}, {}, {}, {})
     }
 }

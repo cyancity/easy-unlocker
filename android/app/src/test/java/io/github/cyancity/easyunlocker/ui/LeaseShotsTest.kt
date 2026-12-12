@@ -2,6 +2,10 @@ package io.github.cyancity.easyunlocker.ui
 
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -173,5 +177,66 @@ class LeaseShotsTest {
         assertEquals(emptyList<String>(), items)
         rule.onNodeWithText("确认吊销这条凭据的租约").performClick()
         assertEquals(listOf("e16"), items)
+    }
+
+    /** 审查 P1-1：点过「吊销整机」后那台的租约没了，挪上来的下一台不能带着确认态，点一次不能吊销。 */
+    @Test fun armedDeviceConfirmDoesNotCarryToNextGroup() {
+        var s by mutableStateOf(base())
+        val devices = mutableListOf<String>()
+        rule.setContent { UnlockerTheme(darkTheme = false) { Leases(s, onDevice = { devices += it }) } }
+        rule.onAllNodes(hasText("吊销整机"))[0].performClick()
+        rule.onNodeWithText("确认吊销 2 条").assertExists()
+        s = s.copy(leases = leases.filter { it.deviceId != "d1" })
+        rule.waitForIdle()
+        rule.onNode(hasText("确认吊销", substring = true)).assertDoesNotExist()
+        rule.onAllNodes(hasText("吊销整机"))[0].performClick()
+        assertEquals(emptyList<String>(), devices)
+        // 同一台的租约数变了，确认态也清掉，不会按旧条数确认。
+        rule.onNodeWithText("确认吊销 2 条").assertExists()
+        s = s.copy(leases = s.leases + ActiveLease("l9", "d2", "build-runner-02", "NEW_KEY", expiresAt = inDays(3)))
+        rule.waitForIdle()
+        rule.onNode(hasText("确认吊销", substring = true)).assertDoesNotExist()
+    }
+
+    /** 审查 P1-1：单条租约点了「吊销」后被刷新掉，挪上来的那条不带确认态。 */
+    @Test fun armedSingleConfirmDoesNotCarryToNextLease() {
+        var s by mutableStateOf(base())
+        val singles = mutableListOf<String>()
+        rule.setContent { UnlockerTheme(darkTheme = false) { Leases(s, onSingle = { singles += it }) } }
+        rule.onAllNodes(hasText("吊销"))[0].performClick()
+        rule.onNodeWithText("确认").assertExists()
+        s = s.copy(leases = leases.drop(1))
+        rule.waitForIdle()
+        rule.onNodeWithText("确认").assertDoesNotExist()
+        assertEquals(emptyList<String>(), singles)
+    }
+
+    /** 审查 P1-1：「全部吊销」点了一次之后租约变了，要重新点两次。 */
+    @Test fun armedRevokeAllResetsWhenLeasesChange() {
+        var s by mutableStateOf(base())
+        var all = 0
+        rule.setContent { UnlockerTheme(darkTheme = false) { Leases(s, onAll = { all++ }) } }
+        rule.onNodeWithText("全部吊销（4 条）").performClick()
+        s = s.copy(leases = leases + ActiveLease("l9", "d3", "新机器", "NEW_KEY", expiresAt = inDays(3)))
+        rule.waitForIdle()
+        rule.onNodeWithText("全部吊销（5 条）").assertExists()
+        rule.onNode(hasText("再点一次", substring = true)).assertDoesNotExist()
+        assertEquals(0, all)
+    }
+
+    /** 审查 P1-1：落盘详情页点了确认后切到另一条记录，确认态不带过去。 */
+    @Test fun diskDetailConfirmResetsOnEventSwitch() {
+        var s by mutableStateOf(base().copy(openDiskWriteEventId = "w2"))
+        val devices = mutableListOf<String>()
+        val items = mutableListOf<String>()
+        rule.setContent { UnlockerTheme(darkTheme = false) { DiskWriteDetailPane(s, {}, { devices += it }, { items += it }, {}, {}) } }
+        rule.onNode(hasText("吊销", substring = true) and hasText("全部租约", substring = true)).performClick()
+        rule.onNodeWithText("吊销这条凭据的租约").performClick()
+        rule.onAllNodes(hasText("确认吊销", substring = true)).assertCountEquals(2)
+        s = s.copy(openDiskWriteEventId = "w3")
+        rule.waitForIdle()
+        rule.onAllNodes(hasText("确认吊销", substring = true)).assertCountEquals(0)
+        assertEquals(emptyList<String>(), devices)
+        assertEquals(emptyList<String>(), items)
     }
 }

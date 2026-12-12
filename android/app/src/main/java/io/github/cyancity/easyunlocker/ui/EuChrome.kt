@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.keyframes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -17,11 +18,13 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -30,6 +33,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -50,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -281,7 +286,11 @@ fun EuToast(text: String, modifier: Modifier = Modifier, icon: ImageVector? = Eu
     }
 }
 
-/** 底部弹层：遮罩（scrim）+ 厚玻璃面板，上沿 28dp 圆角，最高 86% 屏高。 */
+/**
+ * 底部弹层：遮罩（scrim）+ 厚玻璃面板，上沿 28dp 圆角，最高 86% 屏高。
+ * 面板整体垫在软键盘上面（键盘高度里扣掉导航栏，导航栏已经算在面板底边距里），
+ * 面板自己吃掉空白处的点按，只有点遮罩才关弹层。
+ */
 @Composable
 fun EuSheetHost(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val c = Eu.c
@@ -297,8 +306,10 @@ fun EuSheetHost(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Un
         Column(
             Modifier
                 .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.ime.exclude(WindowInsets.navigationBars))
                 .fillMaxWidth()
                 .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.86f)
+                .pointerInput(Unit) { detectTapGestures { } }
                 .euGlass(RoundedCornerShape(topStart = EuDimens.rSheet, topEnd = EuDimens.rSheet), GlassKind.Thick, float = true)
                 .verticalScroll(rememberScrollState())
                 .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = navBottom + 20.dp),

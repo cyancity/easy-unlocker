@@ -67,4 +67,24 @@ class SortLettersTest {
         assertEquals(listOf("Sellerpen 正式数据库", "上海机房", "Slack 机器人令牌"), groups[2].entries.map { it.value })
         assertEquals(listOf("1Password"), groups[3].entries.map { it.value })
     }
+
+    /** 审查 P2-5：补充平面的单个字符不能截成低 16 位当字母（U+10041 截断后是 'A'）。 */
+    @Test fun supplementaryCodePointsAreNotTruncatedToAscii() {
+        assertEquals('#', letter(String(Character.toChars(0x10041)) + " 线形文字"))
+        assertEquals('#', letter(String(Character.toChars(0x1F041)) + " 骨牌"))
+    }
+
+    /** 审查 P1-6：一次转写同时给出首字母和排序键，结果和分开算一样。 */
+    @Test fun keyMatchesSeparateLetterAndSortKey() {
+        val names = listOf("阿里云 OSS", "重庆机房", "Électricité", "1Password", "🧑‍💻 开发机", "面板 Redis", "  über  ", "")
+        for (n in names) {
+            val k = SortLetters.key(n, null, r)
+            assertEquals(n, letter(n), k.letter)
+            assertEquals(n, SortLetters.sortKey(n, r), k.sortKey)
+        }
+        assertEquals('Q', SortLetters.key("阿里云", 'Q', r).letter)
+        var calls = 0
+        SortLetters.key("阿里云 OSS 访问密钥", null) { calls++; IcuRomanizer.latin(it) }
+        assertEquals(1, calls)
+    }
 }

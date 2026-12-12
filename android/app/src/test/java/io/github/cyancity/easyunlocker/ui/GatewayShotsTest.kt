@@ -2,10 +2,14 @@ package io.github.cyancity.easyunlocker.ui
 
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import io.github.cyancity.easyunlocker.OtherPending
 import io.github.cyancity.easyunlocker.Screen
 import io.github.cyancity.easyunlocker.UiState
@@ -49,8 +53,8 @@ class GatewayShotsTest {
     )
 
     @Composable
-    private fun Devices(s: UiState, onRevoke: (String, PairedDevice) -> Unit = { _, _ -> }) =
-        DevicesPane(s, {}, {}, {}, {}, { _, _ -> }, onRevoke, {}, {}, {}, {}, {}, nowOverride = now)
+    private fun Devices(s: UiState, onRevoke: (String, PairedDevice) -> Unit = { _, _ -> }, onDeleteLink: () -> Unit = {}) =
+        DevicesPane(s, {}, {}, {}, {}, { _, _ -> }, onRevoke, {}, {}, onDeleteLink, {}, {}, nowOverride = now)
 
     @Test fun pairingsDefault() = rule.shoot("pr5-pairings-default") {
         PairingsPane(base(), {}, {}, {}, {}, {})
@@ -129,5 +133,32 @@ class GatewayShotsTest {
 
     @Test fun sheetImportVault() = rule.shoot("pr5-sheet-importvault", listOf(ShotVariant(360, 800, false), ShotVariant(412, 915, true))) {
         EuSheetHost({}) { ImportVaultSheet(overwriting = true, {}, {}) }
+    }
+
+    /** 审查 P1-1：点了「撤销」后那台设备被刷新掉，挪上来的下一台不带确认态。 */
+    @Test fun armedRevokeDoesNotCarryToNextDevice() {
+        var s by mutableStateOf(base())
+        val revoked = mutableListOf<String>()
+        rule.setContent { UnlockerTheme(darkTheme = false) { Devices(s, onRevoke = { _, d -> revoked += d.id }) } }
+        rule.onAllNodes(hasText("撤销"))[0].performClick()
+        rule.onNodeWithText("确认撤销").assertExists()
+        s = s.copy(devicesByPairing = s.devicesByPairing + ("p1" to s.devicesByPairing.getValue("p1").filterNot { it.id == "d1" }))
+        rule.waitForIdle()
+        rule.onNodeWithText("确认撤销").assertDoesNotExist()
+        assertEquals(emptyList<String>(), revoked)
+    }
+
+    /** 审查 P1-2：链接没展开（重开 App 后的常态）时，「作废现有链接」也要点两次。 */
+    @Test fun voidExistingLinkNeedsConfirm() {
+        var deleted = 0
+        rule.setContent { UnlockerTheme(darkTheme = false) { Devices(base().copy(joinLinkUrl = ""), onDeleteLink = { deleted++ }) } }
+        rule.onNodeWithText("作废现有链接").performScrollTo().performClick()
+        assertEquals(0, deleted)
+        rule.onNodeWithText("确认作废").performClick()
+        assertEquals(1, deleted)
+    }
+
+    @Test fun voidExistingLinkShot() = rule.shoot("pr5-devices-link-void", listOf(ShotVariant(360, 800, false))) {
+        Devices(base().copy(pairings = listOf(p1)))
     }
 }
