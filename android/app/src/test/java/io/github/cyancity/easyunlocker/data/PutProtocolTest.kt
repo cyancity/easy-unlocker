@@ -1,5 +1,7 @@
 package io.github.cyancity.easyunlocker.data
 
+import io.github.cyancity.easyunlocker.crypto.BoxPayload
+
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,7 +26,7 @@ class PutProtocolTest {
             .put("content_type", "application/json")
             .put("on_conflict", PutProtocol.CONFLICT_FAIL)
             .put("origin", "agent-put")
-            .put("seal_public_key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .put("seal_public_key", "asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4")
         mutate(o)
         return o.toString()
     }
@@ -34,13 +36,15 @@ class PutProtocolTest {
     // side drifts in field names, encoding, or version, one test goes red.
     @Test
     fun decodeAcceptsGoCrossEndFixtureVector() {
-        val raw = """{"v":2,"kind":"put","item":"OPENAI_API_KEY","aliases":["oai"],"category":"api","field":"password","value":"sk-fixture-value","created_at":1700000000,"on_conflict":"fail","origin":"agent-put","seal_public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"""
+        val raw = """{"v":2,"kind":"put","item":"OPENAI_API_KEY","aliases":["oai"],"category":"api","field":"password","value":"sk-fixture-value","created_at":1700000000,"on_conflict":"fail","origin":"agent-put","seal_public_key":"asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4"}"""
         val p = PutProtocol.decodePayload(raw.toByteArray(Charsets.UTF_8))
         assertEquals("OPENAI_API_KEY", p.item)
         assertEquals(VaultField.PASSWORD, p.field)
         assertEquals("sk-fixture-value", p.value)
         assertEquals(1700000000L, p.createdAt)
-        assertEquals("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", p.sealPublicKey)
+        assertEquals("asa_DX9gCPI_Kg4F2qdVVTVYChIgjJpOPN5lu1_4mw4", p.sealPublicKey)
+        // Fixture key must pass approver-side public-key policy, not just decode.
+        assertTrue(BoxPayload.isValidPublicKey(p.sealPublicKey))
         // The pre-binding v1 shape must be rejected explicitly.
         assertThrows(IllegalArgumentException::class.java) {
             PutProtocol.decodePayload(raw.replace("\"v\":2", "\"v\":1").toByteArray(Charsets.UTF_8))
