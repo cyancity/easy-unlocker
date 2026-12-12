@@ -174,7 +174,7 @@ fun ItemPane(
                 CaKeySection(ca)
             }
             Text(
-                "${autoLock.hint} · 已屏蔽截屏",
+                autoLock.detailFooter,
                 color = Tokens.muted,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(top = 14.dp),

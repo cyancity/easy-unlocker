@@ -1019,9 +1019,6 @@ fun AutoLockSheet(current: AutoLockTimeout, onPick: (AutoLockTimeout) -> Unit) {
                     fontSize = 16.sp,
                     fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
                 )
-                if (option == AutoLockTimeout.NEVER) {
-                    Text("直到关闭 App", color = Tokens.muted, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp))
-                }
                 Spacer(Modifier.weight(1f))
                 if (on) Text("当前", color = Tokens.okText, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
             }
