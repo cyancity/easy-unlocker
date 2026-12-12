@@ -23,9 +23,15 @@ func (a *App) Pending() ([]pendingCardView, error) {
 	}
 	out := make([]pendingCardView, 0, len(list))
 	for _, p := range list {
-		if p.State == "waiting" {
-			out = append(out, pendingCardView{pendingView: p, Card: classifyPending(p)})
+		if p.State != "waiting" {
+			continue
 		}
+		// mode=put is processed automatically (or left for the phone); it is
+		// not a manual desktop approval and must not surface as a dead-end card.
+		if isPutPendingView(p) {
+			continue
+		}
+		out = append(out, pendingCardView{pendingView: p, Card: classifyPending(p)})
 	}
 	return out, nil
 }

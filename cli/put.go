@@ -149,11 +149,18 @@ func SubmitPut(ctx context.Context, settings Settings, configPath string, input 
 	if input.OnConflict == "" {
 		input.OnConflict = protocol.PutConflictFail
 	}
+	// Generate the receipt key first so its public half can be bound into the
+	// sealed payload; approvers reject outer seal_public_key swaps.
+	receiptKey, err := boxpayload.Generate()
+	if err != nil {
+		return PutResult{}, errors.New("无法创建回执传输密钥")
+	}
+	defer receiptKey.Clear()
 	payload := protocol.PutPayload{
 		Version: protocol.PutPayloadVersion, Kind: protocol.PutPayloadKind,
 		Item: input.Item, Aliases: append([]string(nil), input.Aliases...), Category: input.Category,
 		Field: input.Field, Value: input.Value, Filename: input.Filename, ContentType: input.ContentType,
-		OnConflict: input.OnConflict, Origin: input.Origin,
+		OnConflict: input.OnConflict, Origin: input.Origin, SealPublicKey: receiptKey.PublicBase64(),
 	}
 	plainPayload, err := protocol.EncodePutPayload(payload)
 	if err != nil {
@@ -184,11 +191,6 @@ func SubmitPut(ctx context.Context, settings Settings, configPath string, input 
 		return PutResult{}, fmt.Errorf("密封后的写入信封超过 %d 字节上限（JSON 转义会膨胀；请减小 value）", protocol.MaxPutPayloadEnvelopeBytes)
 	}
 
-	receiptKey, err := boxpayload.Generate()
-	if err != nil {
-		return PutResult{}, errors.New("无法创建回执传输密钥")
-	}
-	defer receiptKey.Clear()
 	req := protocol.Request{
 		Item: payload.Item, Mode: protocol.ModePut, Purpose: input.Purpose, TTL: input.TTL,
 		Requester: input.Requester, Delivery: protocol.DeliveryEphemeral,
