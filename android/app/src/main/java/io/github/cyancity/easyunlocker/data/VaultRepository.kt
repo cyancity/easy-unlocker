@@ -480,7 +480,23 @@ class VaultRepository internal constructor(
     fun adoptEncodedIfUnlocked(expectedBase: VaultPlaintext, next: VaultPlaintext, encoded: String): Boolean? {
         if (key == null) return null
         if (cache != expectedBase) return false
-        file.writeText(encoded)
+        // Atomic replace: a kill mid-writeText would leave a truncated local
+        // vault. Write a sibling temp file, fsync, then rename over the vault.
+        val tmp = java.io.File(file.parentFile, file.name + ".tmp")
+        try {
+            tmp.outputStream().use { out ->
+                out.write(encoded.toByteArray(Charsets.UTF_8))
+                out.flush()
+                (out as? java.io.FileOutputStream)?.fd?.sync()
+            }
+            if (!tmp.renameTo(file)) {
+                tmp.delete()
+                return false
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            return false
+        }
         cache = next
         return true
     }
