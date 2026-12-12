@@ -156,6 +156,7 @@ class PutApprovalProcessorTest {
             .put("created_at", clock / 1000)
             .put("on_conflict", conflict)
             .put("origin", "unit-test")
+            .put("seal_public_key", requester.second)
             .toString().toByteArray(Charsets.UTF_8)
         val envelope = try {
             BoxPayload.seal(repo.intakePublicKey()!!, PutProtocol.binding(requestKey), payload)
