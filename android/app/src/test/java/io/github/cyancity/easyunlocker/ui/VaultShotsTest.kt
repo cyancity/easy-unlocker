@@ -5,11 +5,25 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTouchInput
+import io.github.cyancity.easyunlocker.data.BundleRequestItem
+import io.github.cyancity.easyunlocker.data.ItemMeta
+import io.github.cyancity.easyunlocker.data.VaultItem
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import io.github.cyancity.easyunlocker.data.IcuRomanizer
 import io.github.cyancity.easyunlocker.data.PendingRequest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -66,5 +80,71 @@ class VaultShotsTest {
                 showBiometricBanner = true,
             )
         }
+    }
+
+    /** 审查 P2-6.1：有提示条时滚到组头吸顶，组头上面没有透明缝。对照 pr2-list-error。 */
+    @Test fun listNoticeScrolled() = rule.shoot("pr2-list-notice-scrolled", listOf(ShotVariant(412, 915, false), ShotVariant(360, 800, true))) {
+        WithTabs {
+            VaultPane(
+                ShotData.vaultState().copy(vaultSyncFailed = true, vaultSync = "同步失败，已保留本地库：连不上网关"),
+                rememberLazyListState(initialFirstVisibleItemIndex = 3),
+                {}, {}, {}, {},
+            )
+        }
+    }
+
+    /** 审查 P1-5：拖动中后台刷新换了索引，手势不断；松手或手势被取消后气泡都会收起。 */
+    @Test fun indexBubbleClearsAfterRefreshAndCancel() {
+        var state by mutableStateOf(ShotData.vaultState())
+        rule.setContent { UnlockerTheme(darkTheme = false) { VaultPane(state, rememberLazyListState(), {}, {}, {}, {}) } }
+        val bar = rule.onNodeWithContentDescription("按字母跳转")
+        bar.performTouchInput { down(Offset(center.x, 4f)); moveBy(Offset(0f, 60f)) }
+        rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertExists()
+        // 拖着的时候：同步删掉一条、来了一条待批准，索引条的条数变了。
+        state = state.copy(items = state.items.drop(1), pending = listOf(PendingRequest(request_id = "r1", item = "github")))
+        rule.waitForIdle()
+        bar.performTouchInput { moveBy(Offset(0f, 40f)) }
+        rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertExists()
+        bar.performTouchInput { up() }
+        rule.mainClock.advanceTimeBy(1_500)
+        rule.waitForIdle()
+        rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertDoesNotExist()
+
+        bar.performTouchInput { down(Offset(center.x, 4f)); moveBy(Offset(0f, 80f)) }
+        rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertExists()
+        bar.performTouchInput { cancel() }
+        rule.mainClock.advanceTimeBy(1_500)
+        rule.waitForIdle()
+        rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertDoesNotExist()
+    }
+
+    /** 审查 P1-6：600 条的库，同步回来只改了一条，只重建那一条；批量请求里的条目也挂「在等批准」。 */
+    @Test fun rowCacheRebuildsOnlyChangedItems() {
+        val items = (1..600).map { VaultItem(id = "i$it", name = "ITEM_$it", secret = "s", extra = ItemMeta.withPurpose(emptyMap(), "第 $it 条")) }
+        val cache = VaultRowCache(IcuRomanizer)
+        val first = cache.build(items)
+        assertEquals(600, cache.lastBuilt)
+        val changed = items.toMutableList().also { it[10] = it[10].copy(name = "阿里云", updatedAt = 5) }
+        val second = cache.build(changed)
+        assertEquals(1, cache.lastBuilt)
+        assertTrue(first[0] === second[0])
+        assertEquals('A', second[10].letter)
+        cache.build(changed)
+        assertEquals(0, cache.lastBuilt)
+
+        val names = pendingItemNames(listOf(PendingRequest(request_id = "b", items = listOf(BundleRequestItem("X", "item_7")))))
+        assertTrue(isRequested(items[6], ItemMeta.of(items[6]), names))
+        assertFalse(isRequested(items[7], ItemMeta.of(items[7]), names))
+        val withVar = items[8].copy(extra = mapOf("var_name" to "\"PANEL_KEY\""))
+        assertTrue(isRequested(withVar, ItemMeta.of(withVar), pendingItemNames(listOf(PendingRequest(item = "panel_key")))))
+    }
+
+    /** 审查 P2-6.2：列表的有效期标签和详情页同一套说法。 */
+    @Test fun expiryChipWording() {
+        assertEquals(null, expiryChip(null))
+        assertEquals(null, expiryChip(31))
+        assertEquals("23 天过期" to Tone.Warn, expiryChip(23))
+        assertEquals("今天过期" to Tone.Warn, expiryChip(0))
+        assertEquals("已过期" to Tone.Danger, expiryChip(-2))
     }
 }
