@@ -31,7 +31,10 @@ data class PutCompletion(
  * commit and receipt resumes instead of re-deciding by conflict policy.
  * Null journal file = memory only (unit tests). Never contains values.
  */
-class PutCompletionStore(private val journalFile: File? = null) {
+class PutCompletionStore(
+    private val journalFile: File? = null,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) {
     private val completions = ConcurrentHashMap<String, PutCompletion>()
     private val consumedKeys = ConcurrentHashMap<String, Long>()
 
@@ -69,7 +72,7 @@ class PutCompletionStore(private val journalFile: File? = null) {
     }
 
     private fun pruneCompletions() {
-        val cutoff = Instant.now().epochSecond - COMPLETION_TTL_SECONDS
+        val cutoff = nowMs() / 1000 - COMPLETION_TTL_SECONDS
         completions.entries.removeIf { (_, c) ->
             val written = runCatching { Instant.parse(c.writtenAt).epochSecond }.getOrDefault(0L)
             written < cutoff
