@@ -53,6 +53,10 @@ type PutPayload struct {
 	ContentType string   `json:"content_type,omitempty"`
 	OnConflict  string   `json:"on_conflict"`
 	Origin      string   `json:"origin,omitempty"`
+	// SealPublicKey binds the one-time receipt public key into the sealed
+	// payload so a broker cannot swap view.SealPublicKey undetected: approvers
+	// must require it to equal the outer request field before writing.
+	SealPublicKey string `json:"seal_public_key,omitempty"`
 }
 
 // PutBinding 是 mode=put boxpayload 的 HKDF info/AAD。request_key 是客户端事先生成的
@@ -232,7 +236,12 @@ func (p PutPayload) Validate() error {
 	if !validConflictPolicy(p.OnConflict) {
 		return errors.New("on_conflict must be fail, skip or overwrite")
 	}
-	return validateNoControl(p.Origin, "origin", 128)
+	if err := validateNoControl(p.Origin, "origin", 128); err != nil {
+		return err
+	}
+	// Optional at the schema layer for stored-payload compatibility; approvers
+	// enforce presence+match as policy (see desktop/android put processors).
+	return validateNoControl(p.SealPublicKey, "seal_public_key", 128)
 }
 
 // ValidatePutPayloadFreshness is the approval-side replay window check. The
@@ -292,7 +301,7 @@ func EncodePutPayload(p PutPayload) ([]byte, error) {
 var allowedPutPayloadKeys = map[string]bool{
 	"v": true, "kind": true, "item": true, "aliases": true, "category": true,
 	"field": true, "value": true, "created_at": true, "filename": true,
-	"content_type": true, "on_conflict": true, "origin": true,
+	"content_type": true, "on_conflict": true, "origin": true, "seal_public_key": true,
 }
 
 var allowedPutReceiptKeys = map[string]bool{

@@ -173,7 +173,10 @@ func (c *brokerClient) decidePutReceipt(requestID, payload string) error {
 		return err
 	}
 	body := protocol.Decision{Decision: "approve", DecisionKind: protocol.DecisionKindPutReceipt, Payload: payload}
-	_, err = c.call(http.MethodPost, path, body, nil)
+	status, err := c.call(http.MethodPost, path, body, nil)
+	if err != nil && (status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusNotFound || status == http.StatusConflict) {
+		return fmt.Errorf("%w: broker status %d", errPutReceiptRejected, status)
+	}
 	return err
 }
 
