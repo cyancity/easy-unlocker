@@ -98,7 +98,7 @@ class BrokerClient(
     }
 
     /** 拉取本租户活跃租约列表（可按 deviceId 过滤），响应永不含 broker_share。 */
-    fun leases(deviceId: String? = null): List<ActiveLease> {
+    override fun leases(deviceId: String?): List<ActiveLease> {
         val clean = deviceId?.trim().orEmpty()
         val path = if (clean.isNotEmpty()) {
             "/v1/leases?device_id=${URLEncoder.encode(clean, "UTF-8")}"
