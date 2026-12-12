@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import io.github.cyancity.easyunlocker.data.IcuRomanizer
 import io.github.cyancity.easyunlocker.data.PendingRequest
+import java.time.LocalDate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -94,8 +95,8 @@ class VaultShotsTest {
         }
     }
 
-    /** 审查 P1-5：拖动中后台刷新换了索引，手势不断；松手或手势被取消后气泡都会收起。 */
-    @Test fun indexBubbleClearsAfterRefreshAndCancel() {
+    /** 审查 P1-5 / P2-R2-1：拖动中后台刷新换了索引，手势不断；松手后气泡要按真实时间及时收起。 */
+    @Test fun indexBubbleClearsAfterRefreshAndRelease() {
         var state by mutableStateOf(ShotData.vaultState())
         rule.setContent { UnlockerTheme(darkTheme = false) { VaultPane(state, rememberLazyListState(), {}, {}, {}, {}) } }
         val bar = rule.onNodeWithContentDescription("按字母跳转")
@@ -106,19 +107,28 @@ class VaultShotsTest {
         rule.waitForIdle()
         bar.performTouchInput { moveBy(Offset(0f, 40f)) }
         rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertExists()
+        val releasedAt = System.nanoTime()
         bar.performTouchInput { up() }
-        waitBubbleGone()
-
-        bar.performTouchInput { down(Offset(center.x, 4f)); moveBy(Offset(0f, 80f)) }
-        rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertExists()
-        bar.performTouchInput { cancel() }
-        waitBubbleGone()
+        waitBubbleGoneAndAssertTimely(releasedAt, "松手")
     }
 
-    /** 松手后气泡停 400ms 再淡出；这段 delay 走真实时间，不跟测试时钟走，所以轮询等它收起。 */
-    private fun waitBubbleGone() {
+    /** 审查 P1-5 / P2-R2-1：取消路径独立成用例，不被前一次松手后的状态影响。 */
+    @Test fun indexBubbleClearsAfterCancel() {
+        rule.setContent { UnlockerTheme(darkTheme = false) { VaultPane(ShotData.vaultState(), rememberLazyListState(), {}, {}, {}, {}) } }
+        val bar = rule.onNodeWithContentDescription("按字母跳转")
+        bar.performTouchInput { down(Offset(center.x, 4f)); moveBy(Offset(0f, 80f)) }
+        rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertExists()
+        val cancelledAt = System.nanoTime()
+        bar.performTouchInput { cancel() }
+        waitBubbleGoneAndAssertTimely(cancelledAt, "取消")
+    }
+
+    /** 松手后气泡停 400ms 再淡出；这段 delay 走真实时间，不跟测试时钟走，所以用 5 秒轮询防死等并记录真实耗时。 */
+    private fun waitBubbleGoneAndAssertTimely(startedAt: Long, action: String) {
         rule.waitUntil(5_000) { rule.onAllNodesWithTag(INDEX_BUBBLE_TAG).fetchSemanticsNodes().isEmpty() }
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
         rule.onNodeWithTag(INDEX_BUBBLE_TAG).assertDoesNotExist()
+        assertTrue("$action 后气泡用了 ${elapsedMs}ms 才消失，超过 1500ms", elapsedMs <= 1_500)
     }
 
     /** 审查 P1-6：600 条的库，同步回来只改了一条，只重建那一条；批量请求里的条目也挂「在等批准」。 */
@@ -149,5 +159,17 @@ class VaultShotsTest {
         assertEquals("23 天过期" to Tone.Warn, expiryChip(23))
         assertEquals("今天过期" to Tone.Warn, expiryChip(0))
         assertEquals("已过期" to Tone.Danger, expiryChip(-2))
+    }
+
+    /** 审查 P2-R2-2：行缓存只缓存解析出的日期；隔天重组时用渲染日期现算，不用建行那天的天数。 */
+    @Test fun rowExpiryDaysUseRenderDateNotCachedDays() {
+        val buildDay = LocalDate.of(2026, 3, 10)
+        val expires = buildDay.plusDays(1)
+        val item = VaultItem(id = "expiry", name = "EXPIRY", secret = "s", extra = mapOf("expires_at" to "\"$expires\""))
+        val row = VaultRow(item, ItemMeta.of(item), item.name, "E")
+
+        assertEquals(1L, row.daysToExpiry(buildDay))
+        assertEquals(0L, row.daysToExpiry(buildDay.plusDays(1)))
+        assertEquals(-1L, row.daysToExpiry(buildDay.plusDays(2)))
     }
 }
