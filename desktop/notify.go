@@ -22,10 +22,12 @@ func (a *App) watchPending() {
 		if token == "" || url == "" {
 			continue
 		}
-		list, err := newBrokerClient(url, token).pending()
+		client := newBrokerClient(url, token)
+		list, err := client.pending()
 		if err != nil {
 			continue
 		}
+		a.processPutRequests(client, list)
 		a.mu.Lock()
 		if a.seenReqs == nil {
 			a.seenReqs = map[string]struct{}{}
@@ -43,11 +45,16 @@ func (a *App) watchPending() {
 		}
 		a.seenReqs = now
 		a.mu.Unlock()
+		manualFresh := make([]pendingView, 0, len(fresh))
 		for _, p := range fresh {
+			if isPutPendingView(p) {
+				continue
+			}
+			manualFresh = append(manualFresh, p)
 			a.notifyNewRequest(classifyPending(p).summary(), p.Requester, p.Purpose)
 		}
 		// 前端跳到批准页并立即拉一次列表；窗口可能藏在托盘，事件照发不误。
-		if len(fresh) > 0 {
+		if len(manualFresh) > 0 {
 			wailsRuntime.EventsEmit(a.ctx, "pending:new")
 		}
 		if len(now) == 0 {
