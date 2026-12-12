@@ -16,7 +16,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,12 +29,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -66,37 +66,44 @@ fun ScanPane(
     ) { granted = it }
     LaunchedEffect(granted) { if (!granted) launcher.launch(Manifest.permission.CAMERA) }
 
-    Column(Modifier.fillMaxSize()) {
-        AppBar("扫码配对", onBack)
-        if (!granted) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    "需要相机权限才能扫码配对",
-                    color = Tokens.muted,
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center,
-                )
-            }
-            return@Column
-        }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+    val c = Eu.c
+    var barH by remember { mutableStateOf(0.dp) }
+    // 相机铺满全屏，顶上玻璃返回栏，取景框和提示叠在预览上（7.6 ScanPane）。
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (granted) {
             CameraPreview(onCode)
-            // 取景框：四角对准提示
             Box(
                 Modifier
                     .align(Alignment.Center)
-                    .size(220.dp)
-                    .border(2.dp, Tokens.accent, RoundedCornerShape(16.dp)),
+                    .size(240.dp)
+                    .border(3.dp, c.accent, RoundedCornerShape(EuDimens.rCard)),
             )
+            Text(
+                "对准桌面「生成配对二维码」里的码",
+                style = Eu.t.body.copy(fontWeight = FontWeight.Medium),
+                color = Color.White,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 40.dp, start = EuDimens.page, end = EuDimens.page)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+            )
+        } else {
+            EuPage {
+                Column(Modifier.fillMaxSize().padding(top = barH + 24.dp).padding(horizontal = EuDimens.page)) {
+                    Notice(
+                        Tone.Warn,
+                        "需要相机权限才能扫码配对",
+                        body = "也可以回到设备页，用「添加设备」生成配对码手动输入。",
+                        actions = { NoticeButton("再申请一次", onClick = { launcher.launch(Manifest.permission.CAMERA) }) },
+                    )
+                }
+            }
         }
-        Text(
-            "对准桌面「生成配对二维码」里的码",
-            color = Tokens.muted,
-            fontSize = 13.sp,
-            fontFamily = FontFamily.Monospace,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth().padding(bottom = 40.dp),
-        )
+        EuAppBar("设备", onBack, title = "扫码配对", onHeight = { barH = it })
     }
 }
 
@@ -116,7 +123,7 @@ private fun CameraPreview(onCode: (String) -> Unit) {
     }
 
     AndroidView(
-        modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)).background(Tokens.surface),
+        modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
             val view = PreviewView(ctx)
             val providerFuture = ProcessCameraProvider.getInstance(ctx)

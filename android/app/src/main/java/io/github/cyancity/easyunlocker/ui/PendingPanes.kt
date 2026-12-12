@@ -101,7 +101,7 @@ fun PickerSheet(
 }
 
 @Composable
-private fun PickerSearch(value: String, onChange: (String) -> Unit) {
+internal fun PickerSearch(value: String, placeholder: String = "搜名字、别名或用途", onChange: (String) -> Unit) {
     val c = Eu.c
     val shape = RoundedCornerShape(50)
     Row(
@@ -122,10 +122,10 @@ private fun PickerSearch(value: String, onChange: (String) -> Unit) {
             singleLine = true,
             textStyle = Eu.t.name.copy(fontWeight = FontWeight.Normal, color = c.fg),
             cursorBrush = SolidColor(c.accent),
-            modifier = Modifier.weight(1f).semantics { contentDescription = "搜条目" },
+            modifier = Modifier.weight(1f).semantics { contentDescription = placeholder },
             decorationBox = { inner ->
                 Box {
-                    if (value.isEmpty()) Text("搜名字、别名或用途", style = Eu.t.name.copy(fontWeight = FontWeight.Normal), color = c.muted, maxLines = 1)
+                    if (value.isEmpty()) Text(placeholder, style = Eu.t.name.copy(fontWeight = FontWeight.Normal), color = c.muted, maxLines = 1)
                     inner()
                 }
             },
