@@ -28,6 +28,7 @@ type browserBridgeCore struct {
 	listener    net.Listener
 	server      *http.Server
 	timeoutCode string
+	rejectCode  string
 	cleanup     func()
 	timeout     time.Duration
 
@@ -50,7 +51,7 @@ func randomHex(n int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func newBrowserBridgeCore(path string, handler http.Handler, timeout, fallback time.Duration, timeoutCode string, cleanup func()) (*browserBridgeCore, error) {
+func newBrowserBridgeCore(path string, handler http.Handler, timeout, fallback time.Duration, timeoutCode, rejectCode string, cleanup func()) (*browserBridgeCore, error) {
 	if timeout <= 0 {
 		timeout = fallback
 	}
@@ -64,7 +65,7 @@ func newBrowserBridgeCore(path string, handler http.Handler, timeout, fallback t
 	}
 	core := &browserBridgeCore{
 		nonce: nonce, addr: listener.Addr().String(), path: path, listener: listener,
-		timeoutCode: timeoutCode, cleanup: cleanup, timeout: timeout,
+		timeoutCode: timeoutCode, rejectCode: rejectCode, cleanup: cleanup, timeout: timeout,
 	}
 	mux := http.NewServeMux()
 	mux.Handle(path, handler)
@@ -170,16 +171,17 @@ func (c *browserBridgeCore) Close() {
 func (c *browserBridgeCore) shutdownListener() {
 	c.mu.Lock()
 	t := c.detachTimerLocked()
+	listener, server := c.listener, c.server
 	c.mu.Unlock()
 	if t != nil {
 		t.Stop()
 	}
 	c.closeOnce.Do(func() {
-		if c.listener != nil {
-			_ = c.listener.Close()
+		if listener != nil {
+			_ = listener.Close()
 		}
-		if c.server != nil {
-			_ = c.server.Close()
+		if server != nil {
+			_ = server.Close()
 		}
 	})
 }
@@ -187,12 +189,13 @@ func (c *browserBridgeCore) shutdownListener() {
 func (c *browserBridgeCore) writeAndShutdown(w http.ResponseWriter, status int, body []byte) {
 	c.mu.Lock()
 	t := c.detachTimerLocked()
+	listener, server := c.listener, c.server
 	c.mu.Unlock()
 	if t != nil {
 		t.Stop()
 	}
-	if c.listener != nil {
-		_ = c.listener.Close()
+	if listener != nil {
+		_ = listener.Close()
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
@@ -209,8 +212,8 @@ func (c *browserBridgeCore) writeAndShutdown(w http.ResponseWriter, status int, 
 		// goroutine (bounded by the deadline), never the caller.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if c.server != nil {
-			_ = c.server.Shutdown(ctx)
+		if server != nil {
+			_ = server.Shutdown(ctx)
 		}
 		c.shutdownListener()
 	}()
@@ -232,16 +235,24 @@ func (c *browserBridgeCore) validateTransport(w http.ResponseWriter, r *http.Req
 			code := c.errCode
 			if code == "" {
 				// Match the replay branch in validateAndConsume: a healthy
-				// committed consume is not a timeout.
-				code = ErrCodeBridgeRejected
+				// committed consume is not a timeout. The fallback is this
+				// direction's configured reject code, not a hardcoded one.
+				code = c.rejectCode
+				if code == "" {
+					code = ErrCodeBridgeRejected
+				}
 			}
 			c.mu.Unlock()
 			writeJSONError(w, http.StatusGone, code)
 			return false
 		}
-		c.closeForErrorLocked(ErrCodeBridgeRejected)
+		rejectCode := c.rejectCode
+		if rejectCode == "" {
+			rejectCode = ErrCodeBridgeRejected
+		}
+		c.closeForErrorLocked(rejectCode)
 		c.mu.Unlock()
-		c.writeAndShutdown(w, http.StatusForbidden, []byte(`{"error_code":"ERR_BRIDGE_REJECTED"}`))
+		c.writeAndShutdown(w, http.StatusForbidden, []byte(fmt.Sprintf(`{"error_code":%q}`, rejectCode)))
 		return false
 	}
 	if r.Method != http.MethodPost {

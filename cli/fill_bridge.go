@@ -111,7 +111,7 @@ func NewFillBridgeWithPolicy(policy FillBridgePolicy, secret []byte, timeout tim
 		allowOTP:            policy.AllowOTP,
 		secret:              append([]byte(nil), secret...),
 	}
-	core, err := newBrowserBridgeCore("/consume", b, timeout, defaultFillBridgeTimeout, ErrCodeBridgeTimeout, b.clearSecret)
+	core, err := newBrowserBridgeCore("/consume", b, timeout, defaultFillBridgeTimeout, ErrCodeBridgeTimeout, ErrCodeBridgeRejected, b.clearSecret)
 	if err != nil {
 		ClearBytes(b.secret)
 		return nil, err

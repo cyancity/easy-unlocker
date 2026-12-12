@@ -46,6 +46,13 @@ jobs:
           go test -v ./cli/...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test Protocol (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test -v ./internal/protocol/...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Vet CLI (Windows)
         shell: pwsh
         run: |
