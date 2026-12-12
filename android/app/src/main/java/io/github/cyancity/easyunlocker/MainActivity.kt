@@ -422,14 +422,19 @@ class MainActivity : FragmentActivity() {
         val joinId = intent.getStringExtra("join_request_id")
         val rawEventId = intent.getStringExtra(Notifications.EXTRA_EVENT_ID).orEmpty()
         val safeEventId = rawEventId.takeIf { BrokerClient.isValidEventId(it) }.orEmpty()
-        val isDiskWrite = kind == Notifications.KIND_DISK_WRITE ||
-            safeEventId.isNotEmpty() ||
-            intent.action == Notifications.ACTION_OPEN_DISK_WRITE
+        val isVaultWrite = kind == Notifications.KIND_VAULT_WRITE ||
+            intent.action == Notifications.ACTION_OPEN_VAULT_WRITE
+        val isDiskWrite = !isVaultWrite && (
+            kind == Notifications.KIND_DISK_WRITE ||
+                safeEventId.isNotEmpty() ||
+                intent.action == Notifications.ACTION_OPEN_DISK_WRITE
+            )
         val fromPush = intent.data?.scheme == "easyunlocker" ||
             !intent.getStringExtra("request_id").isNullOrBlank() ||
             !joinId.isNullOrBlank() ||
             kind == "join" ||
             isDiskWrite ||
+            isVaultWrite ||
             intent.action == "OPEN_PENDING"
         if (fromPush) {
             skipUnlockVisual = true

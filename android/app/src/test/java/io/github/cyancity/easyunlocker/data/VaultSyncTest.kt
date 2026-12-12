@@ -40,6 +40,7 @@ class VaultSyncTest {
         var offline = false
         val sinceRevs = mutableListOf<Long?>()
         val expectedRevs = mutableListOf<Long?>()
+        var uploadCount = 0
 
         override fun fetch(sinceRev: Long?): VaultPull {
             if (offline) throw IOException("offline")
@@ -51,6 +52,7 @@ class VaultSyncTest {
 
         override fun upload(blob: String, wrap: String, expectedRev: Long?): VaultPush {
             if (offline) throw IOException("offline")
+            uploadCount++
             expectedRevs += expectedRev
             racingWrites.removeFirstOrNull()?.let { overwrite(it) }
             if (!legacy && expectedRev != null && expectedRev != rev) return VaultPush.Conflict(rev)
@@ -137,7 +139,7 @@ class VaultSyncTest {
         assertEquals("代码仓库", ItemMeta.of(phone.items().single()).purpose)
         clock = 2_000
 
-        phone.update(id, "github", "gh-2") { ItemMeta.withPurpose(it, "代码仓库和 CI") }
+        phone.update(id, "github", "gh-2", extra = { ItemMeta.withPurpose(it, "代码仓库和 CI") })
         val afterEdit = phone.items().single()
         assertEquals("gh-2", afterEdit.secret)
         assertEquals("代码仓库和 CI", ItemMeta.of(afterEdit).purpose)
@@ -283,6 +285,27 @@ class VaultSyncTest {
         assertEquals(listOf<Long?>(null, null, null), broker.sinceRevs)
         assertEquals(listOf<Long?>(null), broker.expectedRevs)
         assertEquals(setOf("github", "openai"), namesIn(broker.blob!!).keys)
+    }
+
+
+    @Test
+    fun legacyBrokerCommitForWriteFailsBeforeMutationUpload() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone), legacy = true)
+        val syncer = VaultSyncer(phone)
+        syncer.pull("gw", broker)
+        var mutationCalled = false
+
+        val commit = syncer.commitForWrite("gw", broker) { base ->
+            mutationCalled = true
+            VaultMutation.Change(base, Unit)
+        }
+
+        assertTrue(commit.result is SyncResult.Failed)
+        assertTrue(!mutationCalled)
+        assertEquals(0, broker.uploadCount)
+        assertTrue(broker.expectedRevs.isEmpty())
     }
 
     @Test

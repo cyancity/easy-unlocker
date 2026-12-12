@@ -51,6 +51,38 @@ class BrokerClient(
         request("PUT", "/v1/vault/intake-key", body.toString(), deviceToken)
     }
 
+    /** 新增入库后的元数据审计；绝不携带值、filename 或内容。 */
+    fun reportVaultWrite(audit: VaultWriteAudit) {
+        val body = JSONObject()
+            .put("request_id", audit.requestId)
+            .put("item", audit.item)
+            .put("field", audit.field)
+            .put("action", audit.action)
+            .put("vault_rev", audit.vaultRev)
+        if (audit.vaultItemId.isNotBlank()) body.put("vault_item_id", audit.vaultItemId)
+        if (audit.requesterDeviceId.isNotBlank()) body.put("requester_device_id", audit.requesterDeviceId)
+        if (audit.requesterDeviceName.isNotBlank()) body.put("requester_device_name", audit.requesterDeviceName)
+        if (audit.writtenAt.isNotBlank()) body.put("written_at", audit.writtenAt)
+        request("POST", "/v1/audit/vault-write", body.toString(), deviceToken)
+    }
+
+    /** 拉取单条新增入库审计事件；非法 ID 不发网络请求，不存在返回 null。 */
+    fun vaultWriteEvent(id: String): VaultWriteEvent? {
+        if (!isValidEventId(id)) return null
+        val (code, text) = exchange("GET", "/v1/device/vault-write-events/$id", null, deviceToken)
+        return when (code) {
+            404 -> null
+            in 200..299 -> parseVaultWriteEventJson(text)
+            else -> throw BrokerHttpException(code, text)
+        }
+    }
+
+    /** 拉取近 7 天新增入库审计事件（倒序，最多 Broker 保留窗口）。 */
+    fun vaultWriteEvents(): List<VaultWriteEvent> {
+        val raw = request("GET", "/v1/device/vault-write-events", null, deviceToken)
+        return parseVaultWriteEventsJson(raw)
+    }
+
     /** 拉取本租户活跃租约列表（可按 deviceId 过滤），响应永不含 broker_share。 */
     fun leases(deviceId: String? = null): List<ActiveLease> {
         val clean = deviceId?.trim().orEmpty()
@@ -337,6 +369,39 @@ class BrokerClient(
                     )
                 }
             }
+        }
+
+        internal fun parseVaultWriteEventsJson(raw: String): List<VaultWriteEvent> {
+            val arr = JSONObject(raw).optJSONArray("events") ?: JSONArray()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    parseVaultWriteEventObject(o)?.let { add(it) }
+                }
+            }
+        }
+
+        internal fun parseVaultWriteEventJson(raw: String): VaultWriteEvent? =
+            parseVaultWriteEventObject(JSONObject(raw))
+
+        private fun parseVaultWriteEventObject(o: JSONObject): VaultWriteEvent? {
+            val id = optStringStrict(o, "id")
+            if (!isValidEventId(id)) return null
+            return VaultWriteEvent(
+                id = id,
+                requestId = optStringStrict(o, "request_id"),
+                writerDeviceId = optStringStrict(o, "writer_device_id"),
+                writerDeviceName = optStringStrict(o, "writer_device_name"),
+                requesterDeviceId = optStringStrict(o, "requester_device_id"),
+                requesterDeviceName = optStringStrict(o, "requester_device_name"),
+                item = optStringStrict(o, "item"),
+                field = optStringStrict(o, "field"),
+                action = optStringStrict(o, "action"),
+                vaultItemId = optStringStrict(o, "vault_item_id"),
+                vaultRev = o.optLong("vault_rev", 0),
+                writtenAt = optStringStrict(o, "written_at"),
+                createdAt = optStringStrict(o, "created_at"),
+            )
         }
 
         internal fun parseDiskWriteEventsJson(raw: String): List<DiskWriteEvent> {

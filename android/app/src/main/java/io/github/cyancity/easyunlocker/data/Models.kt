@@ -87,6 +87,36 @@ data class ActiveLease(
 }
 
 
+/** POST /v1/audit/vault-write 的元数据；类型上就没有值、filename 或内容。 */
+data class VaultWriteAudit(
+    val requestId: String,
+    val item: String,
+    val field: String,
+    val action: String,
+    val vaultItemId: String,
+    val vaultRev: Long,
+    val requesterDeviceId: String = "",
+    val requesterDeviceName: String = "",
+    val writtenAt: String = "",
+)
+
+/** GET /v1/device/vault-write-events{,/{id}} 返回的新增入库审计事件。 */
+data class VaultWriteEvent(
+    val id: String,
+    val requestId: String,
+    val writerDeviceId: String = "",
+    val writerDeviceName: String = "",
+    val requesterDeviceId: String = "",
+    val requesterDeviceName: String = "",
+    val item: String,
+    val field: String = "",
+    val action: String = "",
+    val vaultItemId: String = "",
+    val vaultRev: Long = 0,
+    val writtenAt: String = "",
+    val createdAt: String = "",
+)
+
 /** GET /v1/device/disk-write-events{,/{id}} 返回的落盘审计事件。 */
 data class DiskWriteEvent(
     val id: String,
