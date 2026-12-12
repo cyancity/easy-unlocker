@@ -213,10 +213,17 @@ EXAMPLES
 
 MCP (Model Context Protocol)
   easyGet mcp speaks newline-delimited JSON-RPC 2.0 on stdio. stdout carries MCP
-  messages only; diagnostics go to stderr. The first implementation exposes
-  credentials_list for item names, aliases, cache freshness and active lease
-  metadata. It never exposes a plaintext secret. Execution and write tools are
-  added as separate small changes.
+  messages only; diagnostics go to stderr. Tools: credentials_list (item names,
+  aliases, cache freshness, active lease metadata), credentials_request
+  (opaque single-use handles; lease-first, phone approval for the rest),
+  credentials_exec (argv-only execution, no shell, minimal child env, output
+  secret-redacted; approving exec with a credential approves that command's
+  access to it — the refusal list and redaction only reduce accidental
+  leakage, there is no sandbox),
+  credentials_write_file (delivery=file, one phone approval, disk-write audit),
+  credentials_put (file/env sources only, never a value argument), and
+  credentials_fill (loopback-bridge fill into an agent-opened page). No tool
+  returns a plaintext secret.
 
 PAIRING
   New machines no longer need the global pairing token copied over.

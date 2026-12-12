@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +25,10 @@ type easygetMCPHandler struct {
 	configPath string
 	requester  string
 	ttl        int
+
+	handleMu   sync.Mutex
+	handles    map[string]*mcpHandle
+	fillRunner cli.FillCommandRunner // nil = real ego-browser runner (tests inject a fake)
 }
 
 func runMCP(settings cli.Settings, configPath string, args []string) error {
@@ -47,7 +52,18 @@ func runMCP(settings cli.Settings, configPath string, args []string) error {
 }
 
 func (h *easygetMCPHandler) Tools() []cli.MCPTool {
-	return []cli.MCPTool{{
+	return []cli.MCPTool{
+		mcpCredentialsListTool(),
+		mcpCredentialsRequestTool(),
+		mcpCredentialsExecTool(),
+		mcpCredentialsWriteFileTool(),
+		mcpCredentialsPutTool(),
+		mcpCredentialsFillTool(),
+	}
+}
+
+func mcpCredentialsListTool() cli.MCPTool {
+	return cli.MCPTool{
 		Name: "credentials_list",
 		Description: "List vault item names, aliases, and active local revocable lease metadata. " +
 			"This never returns secret values. Set refresh=true only when the cache may be stale; refreshing asks the phone for one approval.",
@@ -65,13 +81,56 @@ func (h *easygetMCPHandler) Tools() []cli.MCPTool {
 				},
 			},
 		},
-	}}
+	}
+}
+
+func mcpCredentialsRequestTool() cli.MCPTool {
+	return cli.MCPTool{
+		Name: "credentials_request",
+		Description: "Resolve vault credentials (local lease first, phone approval for the rest) and return short-lived opaque handles. " +
+			"This never returns secret values; pass handles to credentials_exec. Purpose is required and shown on the phone for approvals.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"items", "purpose"},
+			"properties": map[string]any{
+				"items": map[string]any{
+					"type":        "array",
+					"description": "Credentials to resolve (1..16). Each entry: item (required), field (password|note, optional), env (suggested env var name for later exec, optional). No value field exists.",
+					"items": map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"required":             []string{"item"},
+						"properties": map[string]any{
+							"item":  map[string]any{"type": "string"},
+							"field": map[string]any{"type": "string", "enum": []string{"password", "note"}},
+							"env":   map[string]any{"type": "string"},
+						},
+					},
+				},
+				"purpose":   map[string]any{"type": "string", "description": "Reason shown on the phone when approval is needed."},
+				"lease":     map[string]any{"type": "string", "description": "Revocable lease duration for approvals, e.g. \"30d\", \"2h\", or \"0\" for once-only. Default: machine config."},
+				"scope_dir": map[string]any{"type": "string", "description": "Directory scope for local leases. Default: MCP process working directory."},
+			},
+		},
+	}
 }
 
 func (h *easygetMCPHandler) CallTool(ctx context.Context, name string, arguments json.RawMessage) (any, error) {
+	h.pruneHandles()
 	switch name {
 	case "credentials_list":
 		return h.callCredentialsList(ctx, arguments)
+	case "credentials_request":
+		return h.callCredentialsRequest(ctx, arguments)
+	case "credentials_exec":
+		return h.callCredentialsExec(ctx, arguments)
+	case "credentials_write_file":
+		return h.callCredentialsWriteFile(ctx, arguments)
+	case "credentials_put":
+		return h.callCredentialsPut(ctx, arguments)
+	case "credentials_fill":
+		return h.callCredentialsFill(ctx, arguments)
 	default:
 		return nil, errors.New("unknown tool")
 	}
