@@ -151,7 +151,7 @@ class PutApprovalProcessorTest {
     ): Pair<PendingRequest, Pair<ByteArray, String>> {
         val requester = keyPair()
         val payload = JSONObject()
-            .put("v", 1)
+            .put("v", 2)
             .put("kind", "put")
             .put("item", item)
             .put("aliases", org.json.JSONArray(aliases))
