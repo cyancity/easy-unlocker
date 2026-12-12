@@ -180,5 +180,8 @@ func (a *App) Unlock(secret string) (int, error) {
 	if a.refreshPlainLocked() {
 		return 0, errors.New("库刚在别处换了密钥，请重新解锁")
 	}
-	return len(a.vault.plain.Items), nil
+	count := len(a.vault.plain.Items)
+	// 解锁后才派生/登记租户级写入口公钥；私钥只在批准端内存中存活。
+	a.syncIntakeKeyAsync()
+	return count, nil
 }

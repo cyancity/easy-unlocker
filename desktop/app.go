@@ -24,12 +24,12 @@ import (
 type App struct {
 	ctx context.Context
 
-	mu            sync.Mutex
-	cfg           config
-	cached        vaultCache
-	vault         *vault // nil = 未解锁
-	requester     *cli.Client
-	qrSession     *qrPairSession // 进行中的扫码配对，nil = 无
+	mu             sync.Mutex
+	cfg            config
+	cached         vaultCache
+	vault          *vault // nil = 未解锁
+	requester      *cli.Client
+	qrSession      *qrPairSession // 进行中的扫码配对，nil = 无
 	startupNotice  string
 	clipboardSet   func(context.Context, string) error
 	clipboardGet   func(context.Context) (string, error)
@@ -38,6 +38,12 @@ type App struct {
 	openFileDialog func(context.Context, wailsRuntime.OpenDialogOptions) (string, error)
 	openDirDialog  func(context.Context, wailsRuntime.OpenDialogOptions) (string, error)
 	syncMu         sync.Mutex // 串行化 /v1/vault 往返，见 vaultsync.go
+	putMu            sync.Mutex
+	putInflight      map[string]bool          // mode=put 自动入库中的 request_id，防 3 秒轮询重入
+	putCompleted     map[string]putCompletion // 已入库但 receipt/audit 可能还没完成的幂等记录（落盘见 put-completions.json）
+	putJournalLoaded bool                     // putCompleted 已从磁盘 journal 载入
+	putJournalBroken bool                     // journal 存在但解析失败：put 自动处理 fail-closed
+	putConsumedKeys  map[string]time.Time     // 已提交的 request_key 短时集合，防跨请求重放重写
 
 	clipMu       sync.Mutex
 	lastClipHash [32]byte

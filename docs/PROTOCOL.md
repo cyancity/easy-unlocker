@@ -171,7 +171,7 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
 
 ```json
 {
-  "v": 1,
+  "v": 2,
   "kind": "put",
   "item": "android-google-services",
   "aliases": ["google-services.json"],
@@ -182,9 +182,12 @@ QR 本身不含任何凭据；令牌只经密封信道到桌面私钥持有者�
   "filename": "google-services.json",
   "content_type": "application/json",
   "on_conflict": "fail | skip | overwrite",
-  "origin": "agent-put"
+  "origin": "agent-put",
+  "seal_public_key": "一次性回执 X25519 公钥，rawURL base64，必须与外层请求同名字段一致"
 }
 ```
+
+版本：`v2` 起 `seal_public_key` 绑定进密封载荷，批准端（桌面与 Android）要求其非空且与外层请求 `seal_public_key` 完全一致，否则拒绝且不写库；`v1` 载荷被批准端明确拒绝（旧 CLI 会收到笼统的拒绝结果，不会静默入库）。
 
 校验要点：`value` 必填且不能是纯空白、合法 UTF-8、无 NUL、≤128KiB；`created_at` 是必填 Unix 秒，批准端解封后必须额外拒绝偏离本机时间超过 ±300 秒的 payload；`category` 仅 `login|totp|api|token|db|key`（对齐 vaultwrite 的六类），`field` 仅 `password|note`；`on_conflict` 仅 `fail|skip|overwrite`；`aliases` 至多 8 条且用 Unicode `EqualFold` 语义与主名/彼此去重；写入已有条目时非空列表是完整替换列表，字段省略或为空表示保留原 aliases（首版不提供清空全部 aliases 的 put 语义）；`filename` 若出现必须是不含路径分隔符的普通 basename；键名大小写严格、未知字段一律拒绝。明文只在 CLI 与已解锁批准端内存中出现，绝不进命令行参数、日志、Broker 或推送。
 
