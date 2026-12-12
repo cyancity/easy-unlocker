@@ -84,6 +84,7 @@ async function main() {
       nonce,
       body,
       contentType: 'application/octet-stream',
+      sensitiveBody: true,
       extraHeaders: { 'x-easyget-capture-meta': meta },
     });
     body.fill(0);
