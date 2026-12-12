@@ -32,17 +32,20 @@ type mcpItemRequest struct {
 }
 
 type mcpHandle struct {
-	Ref        string
-	Item       string
-	Field      string
-	Env        string
-	Source     string // "lease" | "approved"
-	LeaseID    string
-	ScopeDir   string
-	ExpiresAt  time.Time
-	value      []byte // approved-only, in-memory, cleared on consume/expiry
-	resolvedAt time.Time
+	Ref          string
+	Item         string
+	Field        string
+	Env          string
+	Source       string // "lease" | "approved"
+	LeaseID      string
+	ScopeDir     string
+	ExpiresAt    time.Time
+	AllowedTools []string // tools permitted to consume this handle
+	value        []byte   // approved-only, in-memory, cleared on consume/expiry
+	resolvedAt   time.Time
 }
+
+const mcpMaxOutstandingHandles = 64
 
 type mcpHandleInfo struct {
 	Ref       string `json:"ref"`
@@ -89,14 +92,33 @@ func newMCPHandleRef() (string, error) {
 	return "eu_ref_" + hex.EncodeToString(buf), nil
 }
 
-// takeHandle consumes a handle exactly once (also used by credentials_exec).
-func (h *easygetMCPHandler) takeHandle(ref string) (*mcpHandle, bool) {
+// pruneHandles drops expired handles; called on every tool entry so
+// approved plaintext does not linger past its TTL between calls.
+func (h *easygetMCPHandler) pruneHandles() {
+	h.handleMu.Lock()
+	defer h.handleMu.Unlock()
+	h.initHandlesLocked()
+	h.pruneHandlesLocked(time.Now())
+}
+
+// takeHandleFor consumes a handle exactly once, only for an allowed tool.
+func (h *easygetMCPHandler) takeHandleFor(ref, tool string) (*mcpHandle, bool) {
 	h.handleMu.Lock()
 	defer h.handleMu.Unlock()
 	h.initHandlesLocked()
 	h.pruneHandlesLocked(time.Now())
 	handle, ok := h.handles[ref]
 	if !ok {
+		return nil, false
+	}
+	allowed := false
+	for _, name := range handle.AllowedTools {
+		if name == tool {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
 		return nil, false
 	}
 	delete(h.handles, ref)
@@ -212,6 +234,10 @@ func (h *easygetMCPHandler) callCredentialsRequest(ctx context.Context, argument
 	defer h.handleMu.Unlock()
 	h.initHandlesLocked()
 	h.pruneHandlesLocked(now)
+	if len(h.handles)+len(resolved) > mcpMaxOutstandingHandles {
+		clearResolved(resolved)
+		return mcpRequestResult{}, errors.New("too many outstanding credential handles (request fewer, or consume/expire existing ones first)")
+	}
 	for _, r := range resolved {
 		ref, err := newMCPHandleRef()
 		if err != nil {
@@ -219,15 +245,16 @@ func (h *easygetMCPHandler) callCredentialsRequest(ctx context.Context, argument
 			return mcpRequestResult{}, err
 		}
 		handle := &mcpHandle{
-			Ref:        ref,
-			Item:       r.req.Item,
-			Field:      r.req.Field,
-			Env:        r.req.Env,
-			Source:     r.source,
-			LeaseID:    r.leaseID,
-			ScopeDir:   scopeDir,
-			ExpiresAt:  now.Add(mcpHandleTTL),
-			resolvedAt: now,
+			Ref:          ref,
+			Item:         r.req.Item,
+			Field:        r.req.Field,
+			Env:          r.req.Env,
+			Source:       r.source,
+			LeaseID:      r.leaseID,
+			ScopeDir:     scopeDir,
+			ExpiresAt:    now.Add(mcpHandleTTL),
+			AllowedTools: []string{"credentials_exec"},
+			resolvedAt:   now,
 		}
 		if r.source == "lease" {
 			// Never retain lease plaintext in the MCP process; exec re-unlocks.
