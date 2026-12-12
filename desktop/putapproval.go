@@ -506,6 +506,11 @@ func (a *App) executePutRequest(client *brokerClient, view pendingView) (putExec
 	if !isPutPendingView(view) {
 		return putExecution{}, errPutInvalid
 	}
+	if a.putJournalIsBroken() {
+		// A journal we cannot read may hide committed writes; automatic
+		// processing fails closed and the request stays for the phone.
+		return putExecution{}, errPutNeedsPhone
+	}
 	a.mu.Lock()
 	if a.vault == nil {
 		a.mu.Unlock()
