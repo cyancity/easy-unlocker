@@ -1,7 +1,7 @@
 package io.github.cyancity.easyunlocker.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -144,10 +144,18 @@ fun AppScreen(
         if (!sheetsAllowed) sheet = Sheet.None
     }
     // 条目列表的滚动位置提到这里：进详情/编辑会让 VaultPane 离开组合，放在它内部每次都会归零。
-    val vaultScroll = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
+    val vaultList = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     val tabbed = state.screen == Screen.Vault || state.screen == Screen.Pending || state.screen == Screen.Settings
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
+    // 已换成 v2 的页面自己处理状态栏和手势条（玻璃顶栏铺到状态栏后面），不走下面那个留边的 Column。
+    val vaultShown = state.screen == Screen.Vault || (state.screen == Screen.Item && openItem == null)
+    val fullBleed = vaultShown
+    val showBiometricBanner = VaultAuthFlow.shouldShowBiometricSealBanner(
+        isUnlocked = state.screen != Screen.Setup && state.screen != Screen.Unlock,
+        isOnboarding = state.screen == Screen.SetupSecurity,
+        canFingerprint = state.canFingerprint,
+    ) && (state.screen == Screen.Vault || state.screen == Screen.Settings)
 
     BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoverySheetOpen || state.itemLeasePrompt != null) {
         when {
@@ -188,7 +196,20 @@ fun AppScreen(
 
     Box(Modifier.fillMaxSize()) {
         AmbientBackdrop()
-        Column(
+        if (vaultShown) {
+            VaultPane(
+                state = state,
+                listState = vaultList,
+                onOpen = onOpenItem,
+                onSync = onSyncVault,
+                onLock = onLock,
+                onAdd = { onStartEdit(null) },
+                showBiometricBanner = showBiometricBanner,
+                onEnableBiometricSeal = onEnableBiometricSeal,
+                onOpenLegacyRecovery = onOpenLegacyRecovery,
+            )
+        }
+        if (!fullBleed) Column(
             Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
@@ -203,13 +224,7 @@ fun AppScreen(
                     onManage = onOpenLegacyRecovery,
                 )
             }
-            val isUnlockedScreen = state.screen != Screen.Setup && state.screen != Screen.Unlock
-            if (VaultAuthFlow.shouldShowBiometricSealBanner(
-                    isUnlocked = isUnlockedScreen,
-                    isOnboarding = state.screen == Screen.SetupSecurity,
-                    canFingerprint = state.canFingerprint,
-                ) && (state.screen == Screen.Vault || state.screen == Screen.Settings)
-            ) {
+            if (showBiometricBanner) {
                 BiometricSealBanner(
                     error = state.biometricSealError,
                     onEnable = onEnableBiometricSeal,
@@ -231,7 +246,7 @@ fun AppScreen(
                     onClearError = onClearFormError,
                 )
                 Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
-                Screen.Vault -> VaultPane(state, vaultScroll, onOpenItem, onSyncVault, onLock) { onStartEdit(null) }
+                Screen.Vault -> {}
                 Screen.Item -> {
                     if (openItem != null) {
                         ItemPane(
@@ -241,8 +256,6 @@ fun AppScreen(
                             onMenu = { sheet = Sheet.Menu(openItem.id) },
                             onCopy = onCopy,
                         )
-                    } else {
-                        VaultPane(state, vaultScroll, onOpenItem, onSyncVault, onLock) { onStartEdit(null) }
                     }
                 }
                 Screen.Edit -> EditPane(

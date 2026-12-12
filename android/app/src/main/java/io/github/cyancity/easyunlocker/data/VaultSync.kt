@@ -46,13 +46,16 @@ sealed interface SyncResult {
     data object Unauthorized : SyncResult
     data class Failed(val reason: String) : SyncResult
 
+    /** 这次没同步上（本地库照常可用）。上锁不算失败。 */
+    val failed: Boolean get() = this is Failed || this == Rejected || this == Busy || this == Unauthorized
+
     fun label(): String = when (this) {
         is Synced -> if (stats == MergeStats()) "已同步" else buildString {
             append("已同步")
-            if (stats.added > 0) append(" · 新增 ${stats.added}")
-            if (stats.updated > 0) append(" · 更新 ${stats.updated}")
-            if (stats.removed > 0) append(" · 删除 ${stats.removed}")
-            if (stats.renamed > 0) append(" · 重名改名 ${stats.renamed}")
+            if (stats.added > 0) append("，新增 ${stats.added}")
+            if (stats.updated > 0) append("，更新 ${stats.updated}")
+            if (stats.removed > 0) append("，删除 ${stats.removed}")
+            if (stats.renamed > 0) append("，重名改名 ${stats.renamed}")
         }
         UpToDate -> "已是最新"
         Locked -> "已上锁，解锁后再同步"

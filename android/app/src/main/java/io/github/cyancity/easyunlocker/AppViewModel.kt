@@ -94,6 +94,7 @@ internal fun otherGatewayUnboundReason(names: List<String>): String =
 internal fun scrubForLock(s: UiState): UiState = s.copy(
     items = emptyList(),
     vaultSync = "",
+    vaultSyncFailed = false,
     openItemId = null,
     editingId = null,
     formError = "",
@@ -161,6 +162,8 @@ data class UiState(
     val lastSync: String = "",
     /** 网关密文库的同步状态（给用户看的一句话）；空 = 本次还没同步过。 */
     val vaultSync: String = "",
+    /** 上一次同步没成（网关拒绝、解不开、失败）：凭据库顶部出警告条。 */
+    val vaultSyncFailed: Boolean = false,
     val timedOut: Boolean = false,
     val haptics: Boolean = true,
     val sound: Boolean = true,
@@ -1454,8 +1457,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 // 同步期间锁过库：结果（含状态文案）一律丢弃，不把锁前的信息带到锁后界面。
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
-                if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank()) return@post
-                _state.value = _state.value.copy(vaultSync = result.label(), items = repo.items())
+                if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank() && !_state.value.vaultSyncFailed) return@post
+                _state.value = _state.value.copy(
+                    vaultSync = result.label(),
+                    vaultSyncFailed = result.failed,
+                    items = repo.items(),
+                )
             }
         }.start()
     }

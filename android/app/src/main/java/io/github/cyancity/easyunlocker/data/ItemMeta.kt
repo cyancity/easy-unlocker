@@ -48,9 +48,12 @@ data class ItemMeta(
      */
     val listPurpose: String get() = collapseSpace(purposeShort.ifBlank { firstSentence(purpose) })
 
+    /** 解析好的过期日期；没写有效期或解析不了返回 null。 */
+    fun expiryDate(): LocalDate? = parseDate(expiresAt)
+
     /** 离过期还有几天（负数 = 已过期）；没写有效期或解析不了返回 null。 */
     fun daysToExpiry(today: LocalDate = LocalDate.now()): Long? {
-        val date = parseDate(expiresAt) ?: return null
+        val date = expiryDate() ?: return null
         return ChronoUnit.DAYS.between(today, date)
     }
 
