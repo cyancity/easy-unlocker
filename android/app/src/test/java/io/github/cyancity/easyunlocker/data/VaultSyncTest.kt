@@ -40,6 +40,7 @@ class VaultSyncTest {
         var offline = false
         val sinceRevs = mutableListOf<Long?>()
         val expectedRevs = mutableListOf<Long?>()
+        var uploadCount = 0
 
         override fun fetch(sinceRev: Long?): VaultPull {
             if (offline) throw IOException("offline")
@@ -51,6 +52,7 @@ class VaultSyncTest {
 
         override fun upload(blob: String, wrap: String, expectedRev: Long?): VaultPush {
             if (offline) throw IOException("offline")
+            uploadCount++
             expectedRevs += expectedRev
             racingWrites.removeFirstOrNull()?.let { overwrite(it) }
             if (!legacy && expectedRev != null && expectedRev != rev) return VaultPush.Conflict(rev)
