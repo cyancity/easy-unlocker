@@ -42,8 +42,11 @@ data class ItemMeta(
     /** 用户手改的排序首字母（A 到 Z 或 #）；null = 按读音自动算。 */
     val sortLetter: Char?,
 ) {
-    /** 列表第二行：purpose_short 优先，没有就取 purpose 第一句；都没有是空。 */
-    val listPurpose: String get() = purposeShort.ifBlank { firstSentence(purpose) }
+    /**
+     * 列表第二行：purpose_short 优先，没有就取 purpose 第一句；都没有是空。
+     * 换行和连续空白折成一个空格（和桌面 library.js 一样），单行显示不会在换行处被截掉。
+     */
+    val listPurpose: String get() = collapseSpace(purposeShort.ifBlank { firstSentence(purpose) })
 
     /** 离过期还有几天（负数 = 已过期）；没写有效期或解析不了返回 null。 */
     fun daysToExpiry(today: LocalDate = LocalDate.now()): Long? {
@@ -89,26 +92,40 @@ data class ItemMeta(
         /** 显示名：extra.title，没有就用 name。 */
         fun displayName(item: VaultItem): String = str(item.extra, "title").ifBlank { item.name }
 
-        /** 第一句：到第一个中文句号、问号、叹号、换行，或后面跟空格的英文句点为止（.env 这种不算断句）。 */
+        /**
+         * 第一句：到第一个中文句号、问号、叹号、换行，或后面跟空格的英文句点为止（.env 这种不算断句）。
+         * 开头的标点和空白先跳过，不然「。xxx」会切出空串；切出来还是空就退回整段。
+         */
         fun firstSentence(text: String): String {
-            val t = text.trim()
+            val t = text.trim().trimStart { it in LEADING_PUNCT || it.isWhitespace() }
             if (t.isEmpty()) return ""
             val end = t.indices.firstOrNull { i ->
                 val ch = t[i]
                 ch == '。' || ch == '！' || ch == '？' || ch == '\n' ||
                     ((ch == '.' || ch == '!' || ch == '?') && (i == t.lastIndex || t[i + 1] == ' '))
             }
-            return (if (end != null) t.substring(0, end) else t).trim()
+            return (if (end != null) t.substring(0, end) else t).trim().ifEmpty { t }
         }
 
+        private const val LEADING_PUNCT = "。！？!?，,；;：:、"
+
+        private val SPACE_RUN = Regex("\\s+")
+
+        fun collapseSpace(text: String): String = text.replace(SPACE_RUN, " ").trim()
+
         /**
-         * 写用途：purpose 全文、purpose_short 第一句、purpose_source = user。空 = 删掉这三个键。其他键原样。
+         * 写用途：purpose 全文、purpose_short 第一句、purpose_source = user。其他键原样。
+         *
+         * 清空时原来有的键写成空串（""），不删键：同步合并是 `旧 extra + 新 extra`，删掉的键会被
+         * 远端旧值补回来（审查 P1-4）。原来就没有的键不用补。空串在两端读出来都是「没写用途」。
          */
         fun withPurpose(extra: Map<String, String>, purpose: String): Map<String, String> {
             val text = purpose.trim()
             val out = extra.toMutableMap()
             if (text.isEmpty()) {
-                out.remove(KEY_PURPOSE); out.remove(KEY_PURPOSE_SHORT); out.remove(KEY_PURPOSE_SOURCE)
+                for (k in listOf(KEY_PURPOSE, KEY_PURPOSE_SHORT, KEY_PURPOSE_SOURCE)) {
+                    if (k in out) out[k] = EMPTY
+                }
             } else {
                 out[KEY_PURPOSE] = JSONObject.quote(text)
                 out[KEY_PURPOSE_SHORT] = JSONObject.quote(firstSentence(text))
@@ -117,12 +134,21 @@ data class ItemMeta(
             return out
         }
 
-        /** 改排序首字母：null = 自动（删掉键）。其他键原样。 */
+        /**
+         * 改排序首字母：null = 自动。原来有手改值就写成空串（parseManual 读成 null），
+         * 不删键，理由同 [withPurpose]。其他键原样。
+         */
         fun withSortLetter(extra: Map<String, String>, letter: Char?): Map<String, String> {
             val out = extra.toMutableMap()
-            if (letter == null) out.remove(KEY_SORT_LETTER) else out[KEY_SORT_LETTER] = JSONObject.quote(letter.toString())
+            if (letter != null) {
+                out[KEY_SORT_LETTER] = JSONObject.quote(letter.toString())
+            } else if (KEY_SORT_LETTER in out) {
+                out[KEY_SORT_LETTER] = EMPTY
+            }
             return out
         }
+
+        private val EMPTY: String = JSONObject.quote("")
 
         private fun value(raw: String?): Any? = raw?.let { runCatching { JSONTokener(it).nextValue() }.getOrNull() }
 
