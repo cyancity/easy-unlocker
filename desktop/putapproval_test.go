@@ -381,6 +381,36 @@ func TestDesktopPutCorruptJournalFailsClosedToPhone(t *testing.T) {
 	if _, err := os.Stat(path + ".corrupt"); err != nil {
 		t.Fatalf("corrupt journal must be preserved aside for diagnosis: %v", err)
 	}
+
+	// The broken state must survive a restart: a fresh App over the same
+	// config dir still refuses automatic processing while .corrupt remains.
+	restarted := unlockedTestApp(t, fb.URL(), fb.currentVault().Blob)
+	if err := restarted.handlePutRequest(client, view); !errors.Is(err, errPutNeedsPhone) {
+		t.Fatalf("after restart err=%v, want needs-phone (broken journal must persist)", err)
+	}
+	if len(fb.putBodies()) != 0 {
+		t.Fatal("restarted app must not write the vault with a broken journal")
+	}
+}
+
+func TestDesktopCardShowsExecCommandAndThreatWarning(t *testing.T) {
+	card := classifyPending(pendingView{
+		RequestID: "req-exec-1", Item: "OPENAI_API_KEY", Mode: "write",
+		Delivery: "ephemeral", State: "waiting",
+		CommandDisplay: `"git" "push" "origin"`,
+	})
+	foundCmd, foundWarn := false, false
+	for _, h := range card.Highlights {
+		if strings.Contains(h, `"git" "push" "origin"`) {
+			foundCmd = true
+		}
+		if strings.Contains(h, "无沙箱") {
+			foundWarn = true
+		}
+	}
+	if !foundCmd || !foundWarn {
+		t.Fatalf("card highlights must show the exec command and threat warning: %v", card.Highlights)
+	}
 }
 
 func TestDesktopPutConsumedRequestKeySurvivesRestart(t *testing.T) {
