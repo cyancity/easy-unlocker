@@ -1,0 +1,501 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cyancity/easy-unlocker/cli"
+	"github.com/cyancity/easy-unlocker/internal/protocol"
+)
+
+// credentials_exec runs an argv array directly (never through a shell) with
+// credentials injected as environment variables or private-tempdir file
+// mounts, captures bounded output, redacts every injected secret (and its
+// common encodings) from that output, and returns only exit status + the
+// redacted output. Shells and direct-dump commands are refused outright;
+// output redaction is a backstop, not a sandbox.
+
+const (
+	mcpExecDefaultTimeoutSeconds = 300
+	mcpExecMaxTimeoutSeconds     = 3600
+	mcpExecMaxOutputBytes        = 1 << 20
+	mcpExecMaxArgv               = 128
+	mcpExecMaxArgBytes           = 8192
+)
+
+var mcpExecBannedCommands = map[string]bool{
+	// shells
+	"sh": true, "bash": true, "zsh": true, "fish": true, "dash": true, "ash": true,
+	"cmd": true, "powershell": true, "pwsh": true,
+	// direct value dumpers
+	"env": true, "printenv": true, "set": true, "export": true,
+	"cat": true, "head": true, "tail": true, "less": true, "more": true,
+	"base64": true, "xxd": true, "od": true, "hexdump": true, "strings": true,
+}
+
+type mcpExecBinding struct {
+	Ref           string `json:"ref,omitempty"`
+	Item          string `json:"item,omitempty"`
+	Field         string `json:"field,omitempty"`
+	Env           string `json:"env,omitempty"`
+	MountFilename string `json:"mount_filename,omitempty"`
+}
+
+type mcpExecResult struct {
+	ExitCode       int    `json:"exit_code"`
+	Stdout         string `json:"stdout"`
+	Stderr         string `json:"stderr"`
+	Truncated      bool   `json:"truncated"`
+	RedactedCount  int    `json:"redacted_count"`
+	LeaseUsed      bool   `json:"lease_used"`
+	TimedOut       bool   `json:"timed_out,omitempty"`
+}
+
+type mcpExecInjection struct {
+	env       string
+	item      string
+	value     []byte // owned; cleared after run
+	mountFile string
+	source    string
+}
+
+type limitedCapture struct {
+	buf       bytes.Buffer
+	total     int
+	truncated bool
+}
+
+func (w *limitedCapture) Write(p []byte) (int, error) {
+	w.total += len(p)
+	if w.buf.Len() < mcpExecMaxOutputBytes {
+		room := mcpExecMaxOutputBytes - w.buf.Len()
+		if len(p) > room {
+			w.buf.Write(p[:room])
+			w.truncated = true
+		} else {
+			w.buf.Write(p)
+		}
+	} else {
+		w.truncated = true
+	}
+	return len(p), nil
+}
+
+func parseMCPExecArguments(raw json.RawMessage) (argv []string, bindings []mcpExecBinding, purpose, cwd, scopeDir string, timeoutSeconds int, leaseTTL int, leasePresent bool, leaseRaw json.RawMessage, err error) {
+	timeoutSeconds = mcpExecDefaultTimeoutSeconds
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec requires argv")
+	}
+	fields, perr := protocol.ParseStrictJSONObject(raw, map[string]bool{
+		"argv": true, "bindings": true, "cwd": true, "timeout_sec": true,
+		"purpose": true, "lease": true, "scope_dir": true,
+	})
+	if perr != nil {
+		return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec arguments must be a strict object with only argv/bindings/cwd/timeout_sec/purpose/lease/scope_dir")
+	}
+	argvRaw, ok := fields["argv"]
+	if !ok {
+		return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec requires argv")
+	}
+	if uerr := json.Unmarshal(argvRaw, &argv); uerr != nil || len(argv) == 0 || len(argv) > mcpExecMaxArgv {
+		return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec argv must be an array of 1..128 strings")
+	}
+	for _, arg := range argv {
+		if len(arg) > mcpExecMaxArgBytes {
+			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec argv entry is too long")
+		}
+	}
+	if command := mcpExecBaseCommand(argv[0]); command == "" || mcpExecBannedCommands[command] {
+		return nil, nil, "", "", "", 0, 0, false, nil, fmt.Errorf("credentials_exec refuses command %q (shells and direct-dump commands are not allowed)", argv[0])
+	}
+	if value, present := fields["bindings"]; present {
+		var rawBindings []json.RawMessage
+		if uerr := json.Unmarshal(value, &rawBindings); uerr != nil || len(rawBindings) > 16 {
+			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec bindings must be an array of at most 16 objects")
+		}
+		for _, rawBinding := range rawBindings {
+			bindingFields, ferr := protocol.ParseStrictJSONObject(rawBinding, map[string]bool{
+				"ref": true, "item": true, "field": true, "env": true, "mount_filename": true,
+			})
+			if ferr != nil {
+				return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec bindings entries must be strict objects with only ref/item/field/env/mount_filename")
+			}
+			var b mcpExecBinding
+			for key, dst := range map[string]*string{
+				"ref": &b.Ref, "item": &b.Item, "field": &b.Field, "env": &b.Env, "mount_filename": &b.MountFilename,
+			} {
+				v, present := bindingFields[key]
+				if !present {
+					continue
+				}
+				if bytes.Equal(bytes.TrimSpace(v), []byte("null")) || json.Unmarshal(v, dst) != nil {
+					return nil, nil, "", "", "", 0, 0, false, nil, fmt.Errorf("credentials_exec bindings %s must be a string", key)
+				}
+			}
+			b.Ref, b.Item, b.Env = strings.TrimSpace(b.Ref), strings.TrimSpace(b.Item), strings.TrimSpace(b.Env)
+			if (b.Ref == "") == (b.Item == "") {
+				return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec each binding needs exactly one of ref or item")
+			}
+			if b.Item != "" {
+				field, ferr := resolveField(b.Field)
+				if ferr != nil {
+					return nil, nil, "", "", "", 0, 0, false, nil, ferr
+				}
+				b.Field = field
+				if len(b.Item) > 256 {
+					return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec binding item is too long")
+				}
+			}
+			if b.Env != "" && protocol.ValidateEnvName(b.Env) != nil {
+				return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec binding env name is invalid")
+			}
+			if b.MountFilename != "" {
+				if err := cli.ValidateMountFilename(b.MountFilename); err != nil {
+					return nil, nil, "", "", "", 0, 0, false, nil, fmt.Errorf("credentials_exec mount_filename is invalid")
+				}
+			}
+			bindings = append(bindings, b)
+		}
+	}
+	if value, present := fields["purpose"]; present {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || json.Unmarshal(value, &purpose) != nil {
+			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec purpose must be a string")
+		}
+		if len(purpose) > 1024 {
+			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec purpose is too long")
+		}
+	}
+	if value, present := fields["cwd"]; present {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || json.Unmarshal(value, &cwd) != nil || len(cwd) > 1024 {
+			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec cwd must be a short string")
+		}
+	}
+	if value, present := fields["scope_dir"]; present {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || json.Unmarshal(value, &scopeDir) != nil || len(scopeDir) > 1024 {
+			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec scope_dir must be a short string")
+		}
+	}
+	if value, present := fields["timeout_sec"]; present {
+		seconds, cerr := strconv.Atoi(strings.TrimSpace(string(value)))
+		if cerr != nil || seconds < 1 || seconds > mcpExecMaxTimeoutSeconds {
+			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec timeout_sec must be an integer in 1..3600")
+		}
+		timeoutSeconds = seconds
+	}
+	if value, present := fields["lease"]; present {
+		leasePresent = true
+		leaseRaw = value
+	}
+	for _, b := range bindings {
+		if b.Item != "" && strings.TrimSpace(purpose) == "" {
+			return nil, nil, "", "", "", 0, 0, false, nil, errors.New("credentials_exec requires purpose when a binding names an item directly (shown on the phone)")
+		}
+	}
+	return argv, bindings, purpose, cwd, scopeDir, timeoutSeconds, 0, leasePresent, leaseRaw, nil
+}
+
+func mcpExecBaseCommand(argv0 string) string {
+	base := path.Base(strings.TrimSpace(argv0))
+	if base == "." || base == "/" {
+		base = filepath.Base(strings.TrimSpace(argv0))
+	}
+	base = strings.ToLower(strings.TrimSuffix(base, ".exe"))
+	return base
+}
+
+func (h *easygetMCPHandler) callCredentialsExec(ctx context.Context, arguments json.RawMessage) (mcpExecResult, error) {
+	argv, bindings, purpose, cwd, scopeDir, timeoutSeconds, _, leasePresent, leaseRaw, err := parseMCPExecArguments(arguments)
+	if err != nil {
+		return mcpExecResult{}, err
+	}
+	leaseTTL, err := parseMCPLeaseArg(leaseRaw, leasePresent, h.settings.LeaseTTL)
+	if err != nil {
+		return mcpExecResult{}, err
+	}
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	if info, serr := os.Stat(cwd); serr != nil || !info.IsDir() {
+		return mcpExecResult{}, errors.New("credentials_exec cwd is not an existing directory")
+	}
+	if scopeDir == "" {
+		scopeDir = cwd
+	}
+
+	var injections []mcpExecInjection
+	clearInjections := func() {
+		for i := range injections {
+			cli.ClearBytes(injections[i].value)
+		}
+	}
+	defer clearInjections()
+
+	// Item bindings resolve in one batch (lease-first, one approval).
+	var itemBindings []mcpExecBinding
+	var itemPositions []int
+	for _, b := range bindings {
+		if b.Item != "" {
+			itemBindings = append(itemBindings, b)
+			itemPositions = append(itemPositions, len(injections))
+			injections = append(injections, mcpExecInjection{env: b.Env, item: b.Item, mountFile: b.MountFilename})
+		} else {
+			injections = append(injections, mcpExecInjection{env: b.Env, mountFile: b.MountFilename})
+		}
+	}
+	if len(itemBindings) > 0 {
+		reqs := make([]mcpItemRequest, len(itemBindings))
+		for i, b := range itemBindings {
+			reqs[i] = mcpItemRequest{Item: b.Item, Field: b.Field, Env: b.Env}
+		}
+		resolved, rerr := h.resolveMCPItems(ctx, reqs, purpose, leaseTTL, scopeDir)
+		if rerr != nil {
+			clearResolved(resolved)
+			return mcpExecResult{}, rerr
+		}
+		for pos, r := range resolved {
+			injections[itemPositions[pos]].value = r.value
+			injections[itemPositions[pos]].source = r.source
+			if injections[itemPositions[pos]].item == "" {
+				injections[itemPositions[pos]].item = r.req.Item
+			}
+		}
+	}
+	// Ref bindings consume their handles exactly once.
+	bindingIndex := 0
+	for _, b := range bindings {
+		idx := bindingIndex
+		bindingIndex++
+		if b.Ref == "" {
+			continue
+		}
+		handle, ok := h.takeHandle(b.Ref)
+		if !ok {
+			return mcpExecResult{}, errors.New("credentials_exec unknown or expired credential handle (request it again)")
+		}
+		injections[idx].item = handle.Item
+		if injections[idx].env == "" {
+			injections[idx].env = handle.Env
+		}
+		injections[idx].source = handle.Source
+		switch handle.Source {
+		case "approved":
+			injections[idx].value = handle.value
+			handle.value = nil
+		case "lease":
+			unlockPurpose := purpose
+			if unlockPurpose == "" {
+				unlockPurpose = "mcp exec"
+			}
+			unlocked, hit, uerr := tryUnlockRevocableLease(h.settings, h.configPath, protocol.DeliveryEphemeral, handle.Item, handle.Field, handle.ScopeDir, unlockPurpose)
+			if uerr != nil {
+				return mcpExecResult{}, uerr
+			}
+			if !hit {
+				return mcpExecResult{}, errors.New("credentials_exec lease handle is no longer valid (request it again)")
+			}
+			injections[idx].value = unlocked
+		default:
+			return mcpExecResult{}, errors.New("credentials_exec handle has an unknown source")
+		}
+	}
+	seenEnv := map[string]bool{}
+	for i := range injections {
+		if injections[i].env == "" {
+			return mcpExecResult{}, errors.New("credentials_exec each binding needs an env name (on the binding or its handle)")
+		}
+		if seenEnv[injections[i].env] {
+			return mcpExecResult{}, fmt.Errorf("credentials_exec duplicate env name %q", injections[i].env)
+		}
+		seenEnv[injections[i].env] = true
+	}
+
+	env := os.Environ()
+	setEnv := func(key, value string) {
+		prefix := key + "="
+		for i, kv := range env {
+			if strings.HasPrefix(kv, prefix) {
+				env[i] = prefix + value
+				return
+			}
+		}
+		env = append(env, prefix+value)
+	}
+	var mounts []cli.MountedSecret
+	for _, inj := range injections {
+		if inj.mountFile != "" {
+			mounts = append(mounts, cli.MountedSecret{Env: inj.env, Filename: inj.mountFile, Value: inj.value})
+		} else {
+			setEnv(inj.env, string(inj.value))
+		}
+	}
+	var mountSet *cli.SecretMountSet
+	if len(mounts) > 0 {
+		var merr error
+		mountSet, merr = cli.MountSecrets(mounts)
+		if merr != nil {
+			return mcpExecResult{}, merr
+		}
+		defer mountSet.Cleanup()
+		for envName, p := range mountSet.Paths {
+			setEnv(envName, p)
+		}
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
+	cmd.Dir = cwd
+	cmd.Env = env
+	var stdout, stderr limitedCapture
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	timedOut := false
+	exitCode := 0
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+			if runCtx.Err() != nil {
+				timedOut = true
+			}
+		} else if runCtx.Err() != nil {
+			timedOut = true
+			exitCode = -1
+		} else {
+			return mcpExecResult{}, fmt.Errorf("credentials_exec failed to start command: %v", runErr)
+		}
+	}
+
+	secrets := make([]mcpRedactSecret, 0, len(injections))
+	leaseUsed := false
+	for _, inj := range injections {
+		secrets = append(secrets, mcpRedactSecret{item: inj.item, value: inj.value})
+		if inj.source == "lease" {
+			leaseUsed = true
+		}
+	}
+	outStdout, n1 := redactMCPOutput(stdout.buf.String(), secrets)
+	outStderr, n2 := redactMCPOutput(stderr.buf.String(), secrets)
+	return mcpExecResult{
+		ExitCode:      exitCode,
+		Stdout:        outStdout,
+		Stderr:        outStderr,
+		Truncated:     stdout.truncated || stderr.truncated,
+		RedactedCount: n1 + n2,
+		LeaseUsed:     leaseUsed,
+		TimedOut:      timedOut,
+	}, nil
+}
+
+type mcpRedactSecret struct {
+	item  string
+	value []byte
+}
+
+// redactMCPOutput replaces each secret and its common encodings in captured
+// child output. It is a backstop against accidental echo (verbose tools,
+// stack traces); it cannot stop a hostile child from encoding around it.
+func redactMCPOutput(text string, secrets []mcpRedactSecret) (string, int) {
+	variants := map[string]string{}
+	for _, s := range secrets {
+		raw := string(s.value)
+		candidates := []string{raw, strings.TrimSpace(raw)}
+		if escaped, err := json.Marshal(raw); err == nil && len(escaped) > 2 {
+			candidates = append(candidates, string(escaped[1:len(escaped)-1]))
+		}
+		candidates = append(candidates,
+			base64.StdEncoding.EncodeToString(s.value),
+			base64.RawStdEncoding.EncodeToString(s.value),
+			base64.URLEncoding.EncodeToString(s.value),
+			base64.RawURLEncoding.EncodeToString(s.value),
+			url.QueryEscape(raw),
+		)
+		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if len(line) >= 8 {
+				candidates = append(candidates, line)
+			}
+		}
+		replacement := "[REDACTED:EASYGET:" + s.item + "]"
+		for _, candidate := range candidates {
+			if len(candidate) >= 4 {
+				variants[candidate] = replacement
+			}
+		}
+	}
+	ordered := make([]string, 0, len(variants))
+	for v := range variants {
+		ordered = append(ordered, v)
+	}
+	// Longest first so whole-secret encodings win over contained lines.
+	for i := 0; i < len(ordered); i++ {
+		for j := i + 1; j < len(ordered); j++ {
+			if len(ordered[j]) > len(ordered[i]) {
+				ordered[i], ordered[j] = ordered[j], ordered[i]
+			}
+		}
+	}
+	count := 0
+	for _, v := range ordered {
+		n := strings.Count(text, v)
+		if n > 0 {
+			count += n
+			text = strings.ReplaceAll(text, v, variants[v])
+		}
+	}
+	return text, count
+}
+
+func mcpCredentialsExecTool() cli.MCPTool {
+	return cli.MCPTool{
+		Name: "credentials_exec",
+		Description: "Run a command (argv array, never a shell) with credentials injected as env vars or private temp-dir file mounts. " +
+			"Shells and direct-dump commands (cat/env/printenv/base64/...) are refused. Output is captured bounded and secret-redacted; plaintext is never returned. " +
+			"Bindings take either a credentials_request ref or an item name (item bindings may need one phone approval).",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"argv"},
+			"properties": map[string]any{
+				"argv": map[string]any{
+					"type":        "array",
+					"description": "Command and arguments, executed directly without a shell.",
+					"items":       map[string]any{"type": "string"},
+				},
+				"bindings": map[string]any{
+					"type":        "array",
+					"description": "Credential bindings. Each needs exactly one of ref/item, an env var name, and optionally mount_filename to also expose the value as a file in a private temp dir (env var then holds the path).",
+					"items": map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"properties": map[string]any{
+							"ref":            map[string]any{"type": "string"},
+							"item":           map[string]any{"type": "string"},
+							"field":          map[string]any{"type": "string", "enum": []string{"password", "note"}},
+							"env":            map[string]any{"type": "string"},
+							"mount_filename": map[string]any{"type": "string"},
+						},
+					},
+				},
+				"cwd":         map[string]any{"type": "string"},
+				"timeout_sec": map[string]any{"type": "integer", "minimum": 1, "maximum": 3600},
+				"purpose":     map[string]any{"type": "string", "description": "Required when a binding names an item directly."},
+				"lease":       map[string]any{"type": "string"},
+				"scope_dir":   map[string]any{"type": "string"},
+			},
+		},
+	}
+}
