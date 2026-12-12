@@ -262,7 +262,7 @@ private fun rememberTouchExploration(): Boolean {
 
 /** 按住显示：按下真值从下面翻上来，松手立刻翻回；读屏下点一下显示 5 秒。 */
 @Composable
-private fun rememberHoldReveal(): Pair<Boolean, Modifier> {
+internal fun rememberHoldReveal(): Pair<Boolean, Modifier> {
     var shown by remember { mutableStateOf(false) }
     var tapTick by remember { mutableIntStateOf(0) }
     val talkback = rememberTouchExploration()
@@ -292,7 +292,7 @@ private fun rememberHoldReveal(): Pair<Boolean, Modifier> {
 }
 
 @Composable
-private fun Flip(shown: Boolean, masked: @Composable () -> Unit, real: @Composable () -> Unit) {
+internal fun Flip(shown: Boolean, masked: @Composable () -> Unit, real: @Composable () -> Unit) {
     val reduce = LocalReduceMotion.current
     AnimatedContent(
         targetState = shown,
