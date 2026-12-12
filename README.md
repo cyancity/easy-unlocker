@@ -199,3 +199,5 @@ On Windows the app stays in the system tray. When a request arrives it shows a n
 |---|---|
 | `cli/` `android/` `ios/` `desktop/` `internal/` `docs/` etc. | [Apache-2.0](LICENSE) |
 | `broker/` `worker/` | [AGPL-3.0](broker/LICENSE): self-host freely; offer it as a hosted service and your changes must be open-sourced |
+
+<!-- ci auto-merge smoke test -->
