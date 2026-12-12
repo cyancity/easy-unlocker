@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -154,6 +155,10 @@ internal fun SkeletonCards() {
 /**
  * 原地确认：点一下变成 danger 实心「确认…」+ 关闭，[timeoutMs] 内不点自动复原。
  * 吊销这类动作都走它，免得一下点错。
+ *
+ * [resetKey] 是这次确认针对的目标（租约 id、设备 id、事件 id 之类）：目标一换，确认态就清掉。
+ * 在列表里用时外面还要包 `key(目标 id)`，不然 Compose 按位置复用状态，前一行点过的确认态
+ * 会落到挪上来的另一行上，点一次就吊销错目标（审查 P1-1）。
  */
 @Composable
 internal fun InlineConfirm(
@@ -163,9 +168,10 @@ internal fun InlineConfirm(
     modifier: Modifier = Modifier,
     wide: Boolean = false,
     timeoutMs: Long = 5000,
+    resetKey: Any? = Unit,
 ) {
-    var armed by remember { mutableStateOf(false) }
-    LaunchedEffect(armed) {
+    var armed by remember(resetKey) { mutableStateOf(false) }
+    LaunchedEffect(armed, resetKey) {
         if (armed) {
             delay(timeoutMs)
             armed = false
@@ -231,7 +237,7 @@ fun LeasesPane(
                 EmptyState(EuIcons.Link, "现在没有免批租约", "批准不落盘的请求时选了时长，这里就会列出来，随时能吊销。")
             }
             else -> {
-                grouped.forEach { (deviceId, list) ->
+                grouped.forEach { (deviceId, list) -> key(deviceId) {
                     val label = list.firstOrNull()?.deviceName?.ifBlank { null } ?: if (deviceId == "unknown") "不知道是哪台" else deviceId
                     CardBox {
                         Row(
@@ -247,20 +253,26 @@ fun LeasesPane(
                                 Text("${list.size} 条免批租约", style = Eu.t.small, color = Eu.c.muted)
                             }
                             // 不知道是哪台机器的组不给吊销整机（照旧）。
-                            if (deviceId != "unknown") InlineConfirm("吊销整机", "确认吊销 ${list.size} 条", { onRevokeDevice(deviceId) })
+                            // 这台的租约一变（多了、少了、换了），确认态就清掉，按钮上的条数总是当下的。
+                            if (deviceId != "unknown") {
+                                InlineConfirm("吊销整机", "确认吊销 ${list.size} 条", { onRevokeDevice(deviceId) }, resetKey = list.map { it.id })
+                            }
                         }
                         list.forEach { lease ->
-                            Hair()
-                            LeaseRow(lease, state, now) { onRevokeSingle(lease.id) }
+                            key(lease.id) {
+                                Hair()
+                                LeaseRow(lease, state, now) { onRevokeSingle(lease.id) }
+                            }
                         }
                     }
-                }
+                } }
                 InlineConfirm(
                     "全部吊销（${state.leases.size} 条）",
                     "再点一次，吊销全部 ${state.leases.size} 条",
                     onRevokeAll,
                     wide = true,
                     timeoutMs = 3000,
+                    resetKey = state.leases.map { it.id },
                 )
             }
         }
@@ -299,7 +311,7 @@ private fun LeaseRow(lease: ActiveLease, state: UiState, now: Long, onRevoke: ()
                 modifier = Modifier.padding(top = 2.dp),
             )
         }
-        InlineConfirm("吊销", "确认", onRevoke)
+        InlineConfirm("吊销", "确认", onRevoke, resetKey = lease.id)
     }
 }
 
@@ -431,10 +443,17 @@ fun DiskWriteDetailPane(
                             cjkJoin("确认吊销", deviceOf(event), "的全部租约"),
                             { onRevokeDeviceLeases(event.deviceId) },
                             wide = true,
+                            resetKey = event.id to event.deviceId,
                         )
                     }
                     if (matchedVaultItemId.isNotBlank()) {
-                        InlineConfirm("吊销这条凭据的租约", "确认吊销这条凭据的租约", { onRevokeItemLeases(matchedVaultItemId) }, wide = true)
+                        InlineConfirm(
+                            "吊销这条凭据的租约",
+                            "确认吊销这条凭据的租约",
+                            { onRevokeItemLeases(matchedVaultItemId) },
+                            wide = true,
+                            resetKey = event.id to matchedVaultItemId,
+                        )
                     }
                     EuButton("看全部已授权租约", onOpenLeases, style = BtnStyle.Text, wide = true)
                 }
