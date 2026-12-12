@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,9 +14,17 @@ import (
 
 func mcpTestHandler(t *testing.T, brokerURL string) *easygetMCPHandler {
 	t.Helper()
+	// LeaseStore requires a private (0700) config directory; mirror phase3b tests.
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	return &easygetMCPHandler{
 		settings:   cli.Settings{BrokerURL: brokerURL, PairingToken: "dev-tok-mcp", Requester: "dev@host"},
-		configPath: t.TempDir() + "/config",
+		configPath: filepath.Join(cfgDir, "config"),
 		ttl:        300,
 	}
 }
