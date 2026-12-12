@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func configureFillCmd(cmd *exec.Cmd) {
+func configureBrowserCmd(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Cancel = func() error {

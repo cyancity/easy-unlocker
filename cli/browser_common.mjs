@@ -1,0 +1,207 @@
+import http from 'node:http';
+
+export const emit = (payload) => {
+  const line = JSON.stringify(payload);
+  typeof globalThis.cliLog === 'function' ? globalThis.cliLog(line) : process.stdout.write(line + '\n');
+};
+
+export async function resolvePage(cfg) {
+  let ownershipVerified = false;
+  if (typeof globalThis.listTaskSpaces === 'function') {
+    const spaces = await globalThis.listTaskSpaces();
+    const match = Array.isArray(spaces) && spaces.find((s) => String(s?.id) === String(cfg.space_id));
+    if (!match || match.ownership !== 'agent') return null;
+    ownershipVerified = true;
+  }
+  const spaceFn = globalThis.getTaskSpace || globalThis.taskSpace;
+  if (typeof spaceFn !== 'function') return null;
+  const space = await spaceFn(cfg.space_id);
+  if (!space) return null;
+  if (space.ownership !== undefined) {
+    if (space.ownership !== 'agent') return null;
+    ownershipVerified = true;
+  }
+  if (!ownershipVerified) return null;
+
+  const label = cfg.page_label || 'p1';
+  if (typeof space.page === 'function') {
+    try {
+      return (await space.page(label)) || null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof space.pages === 'function') {
+    const pages = await space.pages();
+    if (!Array.isArray(pages)) return null;
+    return pages.find((p) => p?.label === label) || null;
+  }
+  return null;
+}
+
+export async function readRawURL(target) {
+  const raw = typeof target.url === 'function' ? await target.url() : target.url;
+  return typeof raw === 'string' ? raw : '';
+}
+
+export async function readOrigin(target) {
+  const raw = await readRawURL(target);
+  if (!raw) return '';
+  try {
+    return new URL(raw).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export async function readDomOrigin(target) {
+  if (typeof target.evaluate !== 'function') return '';
+  try {
+    const origin = await target.evaluate(() =>
+      typeof window !== 'undefined' && window.location && typeof window.location.origin === 'string'
+        ? window.location.origin.toLowerCase()
+        : '',
+    );
+    return typeof origin === 'string' ? origin : '';
+  } catch {
+    return '';
+  }
+}
+
+export async function resolveTarget(page, cfg) {
+  if (!cfg.frame_origin) return page;
+  if (typeof page.frames !== 'function') return null;
+  const matches = [];
+  for (const f of await page.frames()) {
+    if ((await readOrigin(f)) === cfg.frame_origin) matches.push(f);
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export function attachNavGuard(page, target, onNav) {
+  const cleanups = [];
+  const detach = () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      try { fn(); } catch {}
+    }
+  };
+  const shouldTrip = (frame) => {
+    if (!frame) return true;
+    if (frame === target || frame === page) return true;
+    if (typeof page?.mainFrame === 'function') {
+      try {
+        return frame === page.mainFrame();
+      } catch {
+        return true;
+      }
+    }
+    if (typeof frame.parentFrame === 'function') {
+      try {
+        return frame.parentFrame() === null;
+      } catch {
+        return true;
+      }
+    }
+    return target === page;
+  };
+  const handler = (frame) => {
+    if (shouldTrip(frame)) onNav(frame);
+  };
+  const register = (obj) => {
+    if (!obj || typeof obj.on !== 'function') return;
+    for (const ev of ['framenavigated', 'navigated']) {
+      try {
+        obj.on(ev, handler);
+        cleanups.push(() => {
+          if (typeof obj.off === 'function') obj.off(ev, handler);
+          else if (typeof obj.removeListener === 'function') obj.removeListener(ev, handler);
+        });
+      } catch (err) {
+        detach();
+        throw err;
+      }
+    }
+  };
+  register(page);
+  if (target && target !== page) register(target);
+  return detach;
+}
+
+export async function verifyOrigins(page, target, cfg, navState) {
+  if (navState.navigated) return false;
+  const currentPageOrigin = await readOrigin(page);
+  if (!currentPageOrigin || currentPageOrigin !== cfg.expected_origin) return false;
+  if (cfg.frame_origin) {
+    const currentFrameOrigin = await readOrigin(target);
+    if (!currentFrameOrigin || currentFrameOrigin !== cfg.frame_origin) return false;
+  }
+  return !navState.navigated;
+}
+
+export async function safeVerifyOrigins(page, target, cfg, navState) {
+  try {
+    return await verifyOrigins(page, target, cfg, navState);
+  } catch {
+    return false;
+  }
+}
+
+
+// postLoopback is intentionally node:http-based: global fetch/undici may honor
+// proxy environment variables, while this bridge must only ever reach 127.0.0.1.
+export function postLoopback({ bridgeUrl, nonce, body, contentType, extraHeaders = {} }) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(bridgeUrl);
+    const port = Number(u.port);
+    if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1' || !u.port || !Number.isInteger(port) || port <= 0 || port > 65535) {
+      reject(new Error('non-loopback bridge'));
+      return;
+    }
+    const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: u.pathname,
+        method: 'POST',
+        agent: false,
+        headers: {
+          Host: `127.0.0.1:${u.port}`,
+          'Content-Type': contentType,
+          'Content-Length': payload.length,
+          'X-EasyGet-Nonce': nonce,
+          ...extraHeaders,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        const zeroChunks = () => {
+          for (const c of chunks) {
+            if (Buffer.isBuffer(c)) c.fill(0);
+          }
+          chunks.length = 0;
+        };
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('error', (err) => {
+          zeroChunks();
+          reject(err);
+        });
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks);
+          zeroChunks();
+          let text = '';
+          try {
+            text = raw.toString('utf8');
+          } finally {
+            raw.fill(0);
+          }
+          resolve({ status: res.statusCode || 0, text });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
