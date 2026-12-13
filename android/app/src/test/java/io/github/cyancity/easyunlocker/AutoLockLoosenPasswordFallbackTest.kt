@@ -31,6 +31,7 @@ class AutoLockLoosenPasswordFallbackTest {
     private lateinit var app: Application
     private val password = "vault-pw-1234"
     private val wrongPassword = "nope-nope-nope"
+    private val WRONG_PASSWORD_INLINE = "密码不对，请再试一次"
 
     @Before
     fun setUp() {
@@ -90,19 +91,37 @@ class AutoLockLoosenPasswordFallbackTest {
         assertTrue("不该提示", vm.state.value.toast.isBlank())
     }
 
-    /** 输错：提示「密码不对」，档位不变，框还开着让重输。 */
+    /** 输错：弹层里亮出「密码不对，请再试一次」，档位不变，框还开着让重输；不靠 Toast。 */
     @Test
-    fun wrongPasswordKeepsTheOldTimeoutAndSaysPasswordIsWrong() {
+    fun wrongPasswordKeepsTheOldTimeoutAndShowsInlineError() {
         val vm = newVm(hasBiometric = false)
         vm.askAutoLockPassword(AutoLockTimeout.FIFTEEN_MINUTES)
         vm.confirmAutoLockPassword(wrongPassword)
 
-        awaitUntil("提示密码不对") { vm.state.value.toast == "密码不对" }
+        awaitUntil("弹层里出现错误字") { vm.state.value.autoLockPasswordError.isNotBlank() }
+        assertEquals(WRONG_PASSWORD_INLINE, vm.state.value.autoLockPasswordError)
+        // 错误字必须和弹层同时在，才有地方显示——Toast 会被弹层盖住。
+        assertEquals(AutoLockTimeout.FIFTEEN_MINUTES, vm.state.value.autoLockPasswordTarget)
+        assertTrue("不靠 Toast", vm.state.value.toast.isBlank())
         assertEquals(AutoLockTimeout.FIVE_MINUTES, vm.state.value.autoLock)
         assertEquals(AutoLockTimeout.FIVE_MINUTES, Prefs(app).autoLock)
         assertEquals(AutoLockTimeout.FIVE_MINUTES, VaultSession.autoLock.timeout)
-        // 框没关：错了能接着重输。
+    }
+
+    /** 再次输入就把错误字清掉，不再顶着一行红字让人以为又错了。 */
+    @Test
+    fun typingAgainClearsTheInlineError() {
+        val vm = newVm(hasBiometric = false)
+        vm.askAutoLockPassword(AutoLockTimeout.FIFTEEN_MINUTES)
+        vm.confirmAutoLockPassword(wrongPassword)
+        awaitUntil("弹层里出现错误字") { vm.state.value.autoLockPasswordError.isNotBlank() }
+
+        vm.clearAutoLockPasswordError()
+
+        assertTrue(vm.state.value.autoLockPasswordError.isBlank())
+        // 弹层还开着，档位还是原值：清掉的是错误字，不是这次要改的目标。
         assertEquals(AutoLockTimeout.FIFTEEN_MINUTES, vm.state.value.autoLockPasswordTarget)
+        assertEquals(AutoLockTimeout.FIVE_MINUTES, vm.state.value.autoLock)
     }
 
     /** 输错再输对：照样生效。 */
@@ -111,12 +130,13 @@ class AutoLockLoosenPasswordFallbackTest {
         val vm = newVm(hasBiometric = false)
         vm.askAutoLockPassword(AutoLockTimeout.NEVER)
         vm.confirmAutoLockPassword(wrongPassword)
-        awaitUntil("提示密码不对") { vm.state.value.toast == "密码不对" }
+        awaitUntil("弹层里出现错误字") { vm.state.value.autoLockPasswordError.isNotBlank() }
 
         vm.confirmAutoLockPassword(password)
         awaitUntil("档位改成直到关闭 App") { vm.state.value.autoLock == AutoLockTimeout.NEVER }
         assertEquals(AutoLockTimeout.NEVER, Prefs(app).autoLock)
         assertNull(vm.state.value.autoLockPasswordTarget)
+        assertTrue("落地后错误字一起清掉", vm.state.value.autoLockPasswordError.isBlank())
     }
 
     /** 输对：生效，且重新开 App（新进程 = 新 VM，库已锁）读回来的还是新档位。 */
@@ -200,7 +220,7 @@ class AutoLockLoosenPasswordFallbackTest {
         val vm = newVm(hasBiometric = false)
         vm.askAutoLockPassword(AutoLockTimeout.FIFTEEN_MINUTES)
         vm.confirmAutoLockPassword(wrongPassword)
-        awaitUntil("提示密码不对") { vm.state.value.toast == "密码不对" }
+        awaitUntil("弹层里出现错误字") { vm.state.value.autoLockPasswordError.isNotBlank() }
         vm.confirmAutoLockPassword(password)
         awaitUntil("档位改成 15 分钟") { vm.state.value.autoLock == AutoLockTimeout.FIFTEEN_MINUTES }
 
@@ -220,9 +240,9 @@ class AutoLockLoosenPasswordFallbackTest {
         val wrongTries = 5
         repeat(wrongTries) { i ->
             vm.askAutoLockPassword(AutoLockTimeout.FIFTEEN_MINUTES)
-            vm.clearToast()
             vm.confirmAutoLockPassword("wrong-$i")
-            awaitUntil("第 ${i + 1} 次输错的提示") { vm.state.value.toast == "密码不对" }
+            awaitUntil("第 ${i + 1} 次输错的错误字") { vm.state.value.autoLockPasswordError.isNotBlank() }
+            vm.clearAutoLockPasswordError()
         }
         // 连着错这么多次，密码对了还能改：沿用的是解锁页现状（没有限流）。
         vm.confirmAutoLockPassword(password)

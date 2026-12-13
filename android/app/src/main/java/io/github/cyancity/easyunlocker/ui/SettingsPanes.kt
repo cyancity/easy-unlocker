@@ -446,9 +446,16 @@ fun PasswordSheet(hasPassword: Boolean, onSet: (String) -> Unit, onClear: () -> 
 /**
  * 没有可用指纹时放宽自动上锁：用解锁密码验一次。
  * 密码只活在这个输入框里（不进 state、不进 rememberSaveable），交出去后立即清空。
+ * 输错的提示就写在本弹层里（[error]）：Toast 会被这层盖住，用户看不到。
  */
 @Composable
-fun AutoLockPasswordSheet(targetLabel: String, onConfirm: (String) -> Unit, onCancel: () -> Unit) {
+fun AutoLockPasswordSheet(
+    targetLabel: String,
+    error: String,
+    onTyping: () -> Unit,
+    onConfirm: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
     var pw by remember { mutableStateOf("") }
     Text(
         "放宽自动上锁",
@@ -460,7 +467,24 @@ fun AutoLockPasswordSheet(targetLabel: String, onConfirm: (String) -> Unit, onCa
         color = Tokens.muted, fontSize = 12.sp, lineHeight = 18.sp,
         modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 16.dp),
     )
-    Field(pw, { pw = it }, "解锁密码", secret = true)
+    Field(
+        pw,
+        {
+            if (error.isNotEmpty()) onTyping()
+            pw = it
+        },
+        "解锁密码",
+        secret = true,
+        error = error.isNotEmpty(),
+    )
+    if (error.isNotEmpty()) {
+        Text(
+            error,
+            color = Tokens.warnText, fontSize = 12.sp, lineHeight = 18.sp,
+            modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 8.dp),
+        )
+    }
+    Spacer(Modifier.height(12.dp))
     PrimaryButton("确认", enabled = pw.isNotEmpty()) {
         val next = pw
         pw = ""

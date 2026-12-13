@@ -354,6 +354,7 @@ class MainActivity : FragmentActivity() {
                     },
                     onConfirmAutoLockPassword = vm::confirmAutoLockPassword,
                     onCancelAutoLockPassword = vm::cancelAutoLockPassword,
+                    onAutoLockPasswordTyped = vm::clearAutoLockPasswordError,
                     onLock = vm::lockNow,
                     onSetPassword = { pw -> vm.setPassword(pw) },
                     onClearPassword = { vm.clearPassword() },

@@ -56,6 +56,10 @@ dependencies {
     testImplementation("org.json:json:20240303")
     testImplementation("androidx.test:core:1.5.0")
     testImplementation("org.robolectric:robolectric:4.14.1")
+    // 密码弹层里的错误字要在弹层层级里断言得到，不靠 Toast。
+    testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
 if (file("google-services.json").exists()) {

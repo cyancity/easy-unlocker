@@ -12,7 +12,7 @@
 | --- | --- |
 | 有可用指纹 | 与 #95 完全一致：先 `BiometricPrompt`（`requireBiometric = true`），过了才落地；文案与弹出时机不变 |
 | 没有可用指纹 | 弹解锁密码框：标题「放宽自动上锁」、说明「改成「<目标档位名>」前先输一次解锁密码」、按钮「确认」「取消」 |
-| 取消 / 输错 | 档位不变；输错提示「密码不对」，框开着让重输 |
+| 取消 / 输错 | 档位不变；输错时**弹层里**亮出「密码不对，请再试一次」（再用键盘一输入就清掉），框开着让重输。不用 Toast：主机端到端验收里 Toast 被弹层盖住，四帧截图都看不到 |
 | 输对 | 生效，写 `VaultSession.autoLock.timeout` + `SharedPreferences`，重开 App 仍是新档位 |
 | 改严 / 点同一档 | 立即生效，不弹任何验证 |
 
@@ -24,7 +24,7 @@
 - `data/BiometricCheck.kt`：「有没有可用强指纹」只此一处判断，VM 的闸和 `MainActivity` 的指纹弹层共用同一个 authenticators 和同一个函数，避免一边说有、一边说没有导致静默不弹。
 - `AppViewModel.kt`：`autoLockChange` 用 `current = state.autoLock`、`hasBiometric = BiometricCheck`、`verifyPassword = repo.verifyPassword(it)` 接线。`setAutoLock(value, via)` 只把 via 映成指纹或无，闸不过只 toast、不动值；密码验过后直接 `commitAutoLock`，不经 `blockedReason`。新增 `autoLockProofFor`、`askAutoLockPassword`、`cancelAutoLockPassword`、`confirmAutoLockPassword`（密码在后台线程校验，结果回主线程落地）。若界面说指纹用不了、闸这边却还看到可用指纹，`askAutoLockPassword` 会 toast 一句而不是静默什么都不做。`UiState.autoLockPasswordTarget` 只放目标档位，密码不进 state；`scrubForLock` 会清掉它。
 - `MainActivity.kt`：`onAutoLock` 按 `vm.autoLockProofFor(choice)` 分三路；`confirmBiometric` 新增 `onMissingBiometric`，只有传了它的调用方（就是这处）在没指纹时改走别的路，其他 `requireBiometric` 调用（覆盖条目、签租约、落盘）行为不变。
-- `ui/SettingsPanes.kt` / `ui/AppScreen.kt`：`AutoLockPasswordSheet` 与它的弹层、返回键处理。密码只活在 Compose 的 `remember` 里（不是 `rememberSaveable`），交出去后立刻清空。
+- `ui/SettingsPanes.kt` / `ui/AppScreen.kt`：`AutoLockPasswordSheet` 与它的弹层、返回键处理。错误字是弹层自己的常驻行（`error` 参数），输入框同步标红；密码只活在 Compose 的 `remember` 里（不是 `rememberSaveable`），交出去后立刻清空。
 - `VaultSession.resetForTests()`：单测每个用例要一块新库、一套新的上锁计时，进程级单例得能重来。
 - `app/build.gradle.kts`：加 Robolectric 4.14.1 + `androidx.test:core`，`unitTests.isIncludeAndroidResources = true`——这单要真跑 `AppViewModel`（SharedPreferences、主线程回调），不能只测纯函数。
 
@@ -41,11 +41,12 @@
 这个 App 的解锁页本来就没有连续输错限流（全仓库没有 attempts / 冷却相关代码），密码这条路也就沿用现状：不限。`noRateLimitToday` 用 5 次连错后仍可输对来钉住这个事实，将来加了限流这条测试会失败提醒改这里。
 
 ## 验证
-
-- `cd android && ./gradlew :app:testDebugUnitTest`：190 个用例全过，`failures=0`。
-- 新增 `AutoLockLoosenPasswordFallbackTest`（10 个，Robolectric，真 `AppViewModel` + 真 `VaultRepository`）：无指纹时问密码、取消不变、输错提示且不变、错后输对生效、输对后新开 VM 仍读到新档位、改严不弹验证、有指纹时只认指纹（密码/设备锁屏/空手都被拒且不开密码框）、`setAutoLock(更宽, VIA_PASSWORD)` 晃不过闸、密码不进 state 也不落盘、无指纹无密码时的提示。
+- `cd android && ./gradlew :app:testDebugUnitTest`：195 个用例全过，`failures=0`（含新加的弹层层级用例）。
+- 新增 `AutoLockPasswordSheetTest`（2 个，Robolectric + Compose UI test）：弹层层级里真能查到「密码不对，请再试一次」那行字，没错时不显示。之前它在 state 之外、走 Toast，已经被端到端验收判过。
+- 新增 `AutoLockLoosenPasswordFallbackTest`（11 个，Robolectric，真 `AppViewModel` + 真 `VaultRepository`）：无指纹时问密码、取消不变、输错时错误字和弹层同时在且不靠 Toast、再输入清掉错误字、错后输对生效、输对后新开 VM 仍读到新档位、改严不弹验证、有指纹时只认指纹（密码/设备锁屏/空手都被拒且不开密码框）、`setAutoLock(更宽, VIA_PASSWORD)` 晃不过闸、密码不进 state 也不落盘、无指纹无密码时的提示。
 - 改前红：新 API 还不存在，编译直接失败（`Unresolved reference: autoLockProofFor / confirmAutoLockPassword / AutoLockProof …`），见 PR 描述。
 - 反向验证：把接线临时改成 `verifyPassword = { true }`，4 个用例立刻转红（输错不再被拒），说明测试真的在走密码校验，不是自证。
+- 与本次无关的老毛病：`VaultSyncTest` 偶尔挂 `org.bouncycastle.crypto.InvalidCipherTextException: mac check in GCM failed`（每次挂的用例不同，在未改动的 4b6ecde 基线上也能复现，约三次一次），本单不处理。
 
 ## 没做的
 

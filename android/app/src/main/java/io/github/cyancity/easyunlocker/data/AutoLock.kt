@@ -107,7 +107,8 @@ class AutoLockChanger(
 
     companion object {
         const val LOOSEN_NEEDS_BIOMETRIC = "放宽自动上锁要先验一次指纹"
-        const val WRONG_PASSWORD = "密码不对"
+        /** 输错时弹层里常驻这一行；不用 Toast，Toast 会被弹层盖住。 */
+        const val WRONG_PASSWORD = "密码不对，请再试一次"
     }
 }
 

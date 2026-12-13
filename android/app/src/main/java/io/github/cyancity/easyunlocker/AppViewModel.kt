@@ -113,6 +113,7 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     legacyRecoverySheetOpen = false,
     legacyRecoveryCodeRevealed = "",
     autoLockPasswordTarget = null,
+    autoLockPasswordError = "",
 )
 
 /**
@@ -178,6 +179,11 @@ data class UiState(
      * 只放档位，密码不进 state。
      */
     val autoLockPasswordTarget: AutoLockTimeout? = null,
+    /**
+     * 密码框里常驻的错误字（空 = 不显示）。密码本身不进 state，只放这句提示。
+     * 不能用 Toast：弹层盖着，主机的端到端验收里四帧都看不到。
+     */
+    val autoLockPasswordError: String = "",
     val history: List<HistoryEntry> = emptyList(),
     val openHistoryId: String? = null,
     val importOptions: List<ImportOption> = emptyList(),
@@ -1974,23 +1980,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(toast = "这台手机没有可用指纹，也还没设解锁密码：先到设置里设一个解锁密码")
             return
         }
-        _state.value = _state.value.copy(autoLockPasswordTarget = value)
+        _state.value = _state.value.copy(autoLockPasswordTarget = value, autoLockPasswordError = "")
     }
 
     fun cancelAutoLockPassword() {
-        if (_state.value.autoLockPasswordTarget == null) return
-        _state.value = _state.value.copy(autoLockPasswordTarget = null)
+        if (_state.value.autoLockPasswordTarget == null && _state.value.autoLockPasswordError.isBlank()) return
+        _state.value = _state.value.copy(autoLockPasswordTarget = null, autoLockPasswordError = "")
+    }
+
+    /** 重新开始输入：清掉上一轮的错误字（弹层不关，档位不动）。 */
+    fun clearAutoLockPasswordError() {
+        if (_state.value.autoLockPasswordError.isBlank()) return
+        _state.value = _state.value.copy(autoLockPasswordError = "")
     }
 
     /**
-     * 没可用指纹时，密码验过了才改档位；摸不对只提示“密码不对”、框留着让重输。
-     * 密码只在 [bg] 那个线程里传给保险库现有的解锁校验，用完就没有引用。
+     * 没可用指纹时，密码验过了才改档位；摸不对就把错误字写在弹层里（不靠 Toast，它会被盖住），
+     * 框留着、档位不动。密码只在 [bg] 那个线程里传给保险库现有的解锁校验，用完就没有引用。
      * 验过之后直接落地，不经 `blockedReason`：那里不认“密码”这张凭据。
      */
     fun confirmAutoLockPassword(password: String) {
         val target = _state.value.autoLockPasswordTarget ?: return
         if (!repo.isUnlocked()) {
-            _state.value = _state.value.copy(autoLockPasswordTarget = null)
+            _state.value = _state.value.copy(autoLockPasswordTarget = null, autoLockPasswordError = "")
             return
         }
         val gen = lockGen.get()
@@ -1999,7 +2011,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val reason = changer.passwordError(target, password)
             main.post {
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
-                if (reason == null) commitAutoLock(target) else toast(reason)
+                if (reason == null) {
+                    commitAutoLock(target)
+                } else {
+                    _state.value = _state.value.copy(autoLockPasswordError = reason)
+                }
             }
         }
     }
@@ -2017,7 +2033,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun commitAutoLock(value: AutoLockTimeout) {
         VaultSession.autoLock.timeout = value
         prefs.autoLock = value
-        _state.value = _state.value.copy(autoLock = value, autoLockPasswordTarget = null)
+        _state.value = _state.value.copy(
+            autoLock = value,
+            autoLockPasswordTarget = null,
+            autoLockPasswordError = "",
+        )
     }
 
     fun setAutoCloseSeconds(value: Int) {

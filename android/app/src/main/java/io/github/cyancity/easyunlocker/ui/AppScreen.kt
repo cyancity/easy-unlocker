@@ -133,6 +133,7 @@ fun AppScreen(
     onAutoLock: (AutoLockTimeout) -> Unit,
     onConfirmAutoLockPassword: (String) -> Unit,
     onCancelAutoLockPassword: () -> Unit,
+    onAutoLockPasswordTyped: () -> Unit,
     onLock: () -> Unit,
     onUnlockPassword: (String) -> Unit,
     onSetPassword: (String) -> Unit,
@@ -543,6 +544,8 @@ fun AppScreen(
                     SheetScrim(onDismiss = onCancelAutoLockPassword) {
                         AutoLockPasswordSheet(
                             targetLabel = target.label,
+                            error = state.autoLockPasswordError,
+                            onTyping = onAutoLockPasswordTyped,
                             onConfirm = onConfirmAutoLockPassword,
                             onCancel = onCancelAutoLockPassword,
                         )
