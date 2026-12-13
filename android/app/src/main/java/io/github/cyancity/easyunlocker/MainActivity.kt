@@ -41,6 +41,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.AutoLockProof
+import io.github.cyancity.easyunlocker.data.BiometricCheck
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.BundleWire
@@ -533,7 +534,8 @@ class MainActivity : FragmentActivity() {
         if (authenticating) return
         val manager = BiometricManager.from(this)
         val authenticators = if (requireBiometric) {
-            BiometricManager.Authenticators.BIOMETRIC_STRONG
+            // 和 ViewModel 的闸问同一个常量，免得一边说有一边说没有。
+            BiometricCheck.strongAuthenticators
         } else {
             RecoveryStorage.localAuthAuthenticatorsForSdk(
                 sdkInt = Build.VERSION.SDK_INT,

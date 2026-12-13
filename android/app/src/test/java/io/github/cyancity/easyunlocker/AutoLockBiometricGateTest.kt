@@ -81,12 +81,34 @@ class AutoLockBiometricGateTest {
 
     @Test
     fun passwordPathOnlyWhenBiometricIsMissing() {
-        // 没有可用指纹：密码这一道才算；空手照样不许。
+        // 没有可用指纹：闸只放行指纹（真实设备上这时根本到不了这条路），
+        // 密码能否落地由 AutoLockChanger.passwordError 算，不靠 blockedReason 放行。
         val phone = changer(AutoLockTimeout.FIVE_MINUTES, hasBiometric = false)
-        assertNull(phone.blockedReason(AutoLockTimeout.FIFTEEN_MINUTES, AutoLockProof.PASSWORD))
         assertEquals("放宽自动上锁要先验一次指纹", phone.blockedReason(AutoLockTimeout.FIFTEEN_MINUTES, AutoLockProof.NONE))
+        assertEquals(
+            "密码这道不能靠 proof 传进来就过闸",
+            "放宽自动上锁要先验一次指纹",
+            phone.blockedReason(AutoLockTimeout.FIFTEEN_MINUTES, AutoLockProof.PASSWORD),
+        )
 
         // 密码这条路也只对「改宽松」有意义，改严不需要它。
         assertEquals(AutoLockProof.NONE, phone.proofFor(AutoLockTimeout.ONE_MINUTE))
+    }
+
+    @Test
+    fun viaPasswordNeverPassesTheGate() {
+        // setAutoLock 只把 via 映成 BIOMETRIC / NONE：VIA_PASSWORD 不能变成一个能过闸的证明。
+        assertEquals(AutoLockProof.NONE, AutoLockProof.of(ApprovalPolicy.VIA_PASSWORD))
+        assertEquals(AutoLockProof.NONE, AutoLockProof.of(ApprovalPolicy.VIA_DEVICE_CREDENTIAL))
+        assertEquals(AutoLockProof.BIOMETRIC, AutoLockProof.of(ApprovalPolicy.VIA_BIOMETRIC))
+
+        for (hasBiometric in listOf(true, false)) {
+            val gate = changer(AutoLockTimeout.FIVE_MINUTES, hasBiometric = hasBiometric)
+            assertEquals(
+                "hasBiometric=$hasBiometric",
+                "放宽自动上锁要先验一次指纹",
+                gate.blockedReason(AutoLockTimeout.FIFTEEN_MINUTES, AutoLockProof.of(ApprovalPolicy.VIA_PASSWORD)),
+            )
+        }
     }
 }

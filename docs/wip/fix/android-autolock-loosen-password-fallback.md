@@ -20,8 +20,9 @@
 
 ## 实现
 
-- `data/AutoLock.kt`：新增 `AutoLockProof`（NONE / BIOMETRIC / PASSWORD，`of(via)` 把界面回调的 via 映射过来）和 `AutoLockChanger`——改档位的唯一入口，纯逻辑、不碰 Android。`proofFor` 定这次要过哪道：不更宽 → NONE；有可用指纹 → BIOMETRIC；没有 → PASSWORD。`blockedReason` 管指纹/直通那条路的闸，`passwordError` 管密码那条。密码验证是注入进来的 lambda，线上就是 `VaultRepository.verifyPassword`。
-- `AppViewModel.kt`：`autoLockChange` 用 `current = state.autoLock`、`hasBiometric = usableBiometric()`、`verifyPassword = repo.verifyPassword(it)` 接线。`setAutoLock(value, via)` 走闸后落地（闸不过只 toast、不动值）；新增 `autoLockProofFor`、`askAutoLockPassword`、`cancelAutoLockPassword`、`confirmAutoLockPassword`（密码在后台线程校验，结果回主线程落地）。`UiState.autoLockPasswordTarget` 只放目标档位，密码不进 state；`scrubForLock` 会清掉它。
+- `data/AutoLock.kt`：新增 `AutoLockProof`（NONE / BIOMETRIC / PASSWORD，`of(via)` 只把 via 映成 BIOMETRIC 或 NONE）和 `AutoLockChanger`——改档位的唯一入口，纯逻辑、不碰 Android。`proofFor` 定这次要过哪道：不更宽 → NONE；有可用指纹 → BIOMETRIC；没有 → PASSWORD（`PASSWORD` 只是告诉界面去要解锁密码，**不是能过闸的凭据**）。`blockedReason` 只认指纹，永远不放行 `PASSWORD`；密码那道走 `passwordError`，验过之后由 VM 直接落地。
+- `data/BiometricCheck.kt`：「有没有可用强指纹」只此一处判断，VM 的闸和 `MainActivity` 的指纹弹层共用同一个 authenticators 和同一个函数，避免一边说有、一边说没有导致静默不弹。
+- `AppViewModel.kt`：`autoLockChange` 用 `current = state.autoLock`、`hasBiometric = BiometricCheck`、`verifyPassword = repo.verifyPassword(it)` 接线。`setAutoLock(value, via)` 只把 via 映成指纹或无，闸不过只 toast、不动值；密码验过后直接 `commitAutoLock`，不经 `blockedReason`。新增 `autoLockProofFor`、`askAutoLockPassword`、`cancelAutoLockPassword`、`confirmAutoLockPassword`（密码在后台线程校验，结果回主线程落地）。若界面说指纹用不了、闸这边却还看到可用指纹，`askAutoLockPassword` 会 toast 一句而不是静默什么都不做。`UiState.autoLockPasswordTarget` 只放目标档位，密码不进 state；`scrubForLock` 会清掉它。
 - `MainActivity.kt`：`onAutoLock` 按 `vm.autoLockProofFor(choice)` 分三路；`confirmBiometric` 新增 `onMissingBiometric`，只有传了它的调用方（就是这处）在没指纹时改走别的路，其他 `requireBiometric` 调用（覆盖条目、签租约、落盘）行为不变。
 - `ui/SettingsPanes.kt` / `ui/AppScreen.kt`：`AutoLockPasswordSheet` 与它的弹层、返回键处理。密码只活在 Compose 的 `remember` 里（不是 `rememberSaveable`），交出去后立刻清空。
 - `VaultSession.resetForTests()`：单测每个用例要一块新库、一套新的上锁计时，进程级单例得能重来。
@@ -42,7 +43,7 @@
 ## 验证
 
 - `cd android && ./gradlew :app:testDebugUnitTest`：190 个用例全过，`failures=0`。
-- 新增 `AutoLockLoosenPasswordFallbackTest`（9 个，Robolectric，真 `AppViewModel` + 真 `VaultRepository`）：无指纹时问密码、取消不变、输错提示且不变、错后输对生效、输对后新开 VM 仍读到新档位、改严不弹验证、有指纹时只认指纹（密码/设备锁屏/空手都被拒且不开密码框）、密码不进 state 也不落盘、无指纹无密码时的提示。
+- 新增 `AutoLockLoosenPasswordFallbackTest`（10 个，Robolectric，真 `AppViewModel` + 真 `VaultRepository`）：无指纹时问密码、取消不变、输错提示且不变、错后输对生效、输对后新开 VM 仍读到新档位、改严不弹验证、有指纹时只认指纹（密码/设备锁屏/空手都被拒且不开密码框）、`setAutoLock(更宽, VIA_PASSWORD)` 晃不过闸、密码不进 state 也不落盘、无指纹无密码时的提示。
 - 改前红：新 API 还不存在，编译直接失败（`Unresolved reference: autoLockProofFor / confirmAutoLockPassword / AutoLockProof …`），见 PR 描述。
 - 反向验证：把接线临时改成 `verifyPassword = { true }`，4 个用例立刻转红（输错不再被拒），说明测试真的在走密码校验，不是自证。
 

@@ -152,8 +152,7 @@ class AutoLockLoosenPasswordFallbackTest {
         assertTrue("不该提示", vm.state.value.toast.isBlank())
     }
 
-    /** 有指纹时和 #95 一样：只认指纹，密码 / 设备锁屏 / 空手都不算，也不会弹密码框。 */
-    @Test
+    /** 有指纹时和 #95 一样：只认指纹，密码 / 设备锁屏 / 空手都不算，也不会弹密码框。 */    @Test
     fun withBiometricOnlyFingerprintCanLoosen() {
         val vm = newVm(hasBiometric = true)
         assertEquals(AutoLockProof.BIOMETRIC, vm.autoLockProofFor(AutoLockTimeout.FIFTEEN_MINUTES))
@@ -177,6 +176,22 @@ class AutoLockLoosenPasswordFallbackTest {
         vm.setAutoLock(AutoLockTimeout.FIFTEEN_MINUTES, ApprovalPolicy.VIA_BIOMETRIC)
         assertEquals(AutoLockTimeout.FIFTEEN_MINUTES, vm.state.value.autoLock)
         assertEquals(AutoLockTimeout.FIFTEEN_MINUTES, Prefs(app).autoLock)
+    }
+
+    /**
+     * 没可用指纹时 `setAutoLock(更宽, VIA_PASSWORD)` 也不能晃过闸：
+     * 密码的证明只能从 confirmAutoLockPassword 内部出来，不能靠对外接口传一个 via。
+     */
+    @Test
+    fun passwordViaCannotBypassTheGate() {
+        val vm = newVm(hasBiometric = false)
+        vm.setAutoLock(AutoLockTimeout.FIFTEEN_MINUTES, ApprovalPolicy.VIA_PASSWORD)
+
+        assertEquals(AutoLockTimeout.FIVE_MINUTES, vm.state.value.autoLock)
+        assertEquals(AutoLockTimeout.FIVE_MINUTES, Prefs(app).autoLock)
+        assertEquals(AutoLockTimeout.FIVE_MINUTES, VaultSession.autoLock.timeout)
+        assertEquals("放宽自动上锁要先验一次指纹", vm.state.value.toast)
+        assertNull(vm.state.value.autoLockPasswordTarget)
     }
 
     /** 密码不进状态、不落盘。 */

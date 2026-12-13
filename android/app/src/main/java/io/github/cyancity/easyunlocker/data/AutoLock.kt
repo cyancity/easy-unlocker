@@ -50,12 +50,12 @@ enum class AutoLockProof {
     ;
 
     companion object {
-        /** 界面回调里的 via → 刚过的那道验证。设备锁屏和密码兜底都不算指纹。 */
-        fun of(via: String): AutoLockProof = when (via) {
-            ApprovalPolicy.VIA_BIOMETRIC -> BIOMETRIC
-            ApprovalPolicy.VIA_PASSWORD -> PASSWORD
-            else -> NONE
-        }
+        /**
+         * 界面回调里的 via → 刚过的那道验证。只可能是指纹或无。
+         * 密码不能从这条路进来：密码的证明只能从 [AutoLockChanger.passwordError] 验过之后出来，
+         * 否则任何调用方传一个 via 就绕过了密码。
+         */
+        fun of(via: String): AutoLockProof = if (via == ApprovalPolicy.VIA_BIOMETRIC) BIOMETRIC else NONE
     }
 }
 
@@ -75,7 +75,8 @@ class AutoLockChanger(
     private val hasBiometric: () -> Boolean,
     private val verifyPassword: (String) -> Boolean,
 ) {
-    /** 这次选档位要先过哪道验证；[AutoLockProof.NONE] = 直接生效。 */
+    /** 这次选档位要先过哪道验证；[AutoLockProof.NONE] = 直接生效。
+     * [AutoLockProof.PASSWORD] 只是告诉界面“去要解锁密码”，不是一张能过闸的凭据。 */
     fun proofFor(target: AutoLockTimeout): AutoLockProof {
         if (!target.isLooserThan(current())) return AutoLockProof.NONE
         return if (hasBiometric()) AutoLockProof.BIOMETRIC else AutoLockProof.PASSWORD
@@ -83,14 +84,14 @@ class AutoLockChanger(
 
     /**
      * 指纹（或无需验证）这条路：返回 null = 放行，否则是要提示的文案。
-     * 没可用指纹的设备上，密码这一道只能走 [passwordError]——不能靠这里传个值就过去。
+     * 这里永远不放行 [AutoLockProof.PASSWORD]：密码那道只能在 [passwordError] 返回 null 之后落地，
+     * 不能靠调用方传个值就过去。
      */
     fun blockedReason(target: AutoLockTimeout, proof: AutoLockProof): String? = when (proofFor(target)) {
         AutoLockProof.NONE -> null
-        AutoLockProof.BIOMETRIC -> if (proof == AutoLockProof.BIOMETRIC) null else LOOSEN_NEEDS_BIOMETRIC
-        // 指纹能过固然算；没有可用指纹时，只有密码那条路能过。
-        AutoLockProof.PASSWORD ->
-            if (proof == AutoLockProof.BIOMETRIC || proof == AutoLockProof.PASSWORD) null else LOOSEN_NEEDS_BIOMETRIC
+        // 需要指纹时只认指纹；需要密码时也只认指纹（指纹过了当然算）。
+        AutoLockProof.BIOMETRIC, AutoLockProof.PASSWORD ->
+            if (proof == AutoLockProof.BIOMETRIC) null else LOOSEN_NEEDS_BIOMETRIC
     }
 
     /**

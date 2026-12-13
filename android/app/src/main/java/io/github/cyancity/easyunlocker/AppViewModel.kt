@@ -3,7 +3,6 @@ package io.github.cyancity.easyunlocker
 import android.app.Application
 import android.os.Handler
 import android.os.Looper
-import androidx.biometric.BiometricManager
 import androidx.lifecycle.AndroidViewModel
 import io.github.cyancity.easyunlocker.crypto.BoxPayload
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
@@ -15,6 +14,7 @@ import io.github.cyancity.easyunlocker.data.ApprovalValidation
 import io.github.cyancity.easyunlocker.data.AutoLockChanger
 import io.github.cyancity.easyunlocker.data.AutoLockProof
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
+import io.github.cyancity.easyunlocker.data.BiometricCheck
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
@@ -226,9 +226,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val main = Handler(Looper.getMainLooper())
     /**
      * 这台手机能不能用强指纹：放宽自动上锁时决定走指纹还是解锁密码。
-     * 界面也会再查一次（BiometricPrompt 自己也会），这里只是选路；单测里换掉它。
+     * 和指纹弹层（MainActivity）问的是同一个判断；单测里换掉它。
      */
-    internal var usableBiometric: () -> Boolean = { hasStrongBiometric() }
+    internal var usableBiometric: () -> Boolean = { BiometricCheck.strongAvailable(getApplication()) }
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
     private val autoLockChange = AutoLockChanger(
@@ -1943,8 +1943,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 设置页选中了某一档自动上锁。改严随时生效；改宽松必须先过一道验证，
-     * [via] 是刚过的那道（指纹回调里给的）。放宽到底该走哪道，先看 [autoLockProofFor]。
+     * 设置页选中了某一档自动上锁。改严随时生效；改宽松必须先过一道验证。
+     * [via] 只可能是指纹回调里给的那个：密码不能从这里进来（密码只在 [confirmAutoLockPassword] 里算）。
      */
     fun setAutoLock(value: AutoLockTimeout, via: String = ApprovalPolicy.VIA_NONE) {
         if (!repo.isUnlocked()) return
@@ -1960,7 +1960,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun askAutoLockPassword(value: AutoLockTimeout) {
         if (!repo.isUnlocked()) return
-        if (autoLockChange.proofFor(value) != AutoLockProof.PASSWORD) return
+        when (autoLockChange.proofFor(value)) {
+            AutoLockProof.PASSWORD -> Unit
+            // 界面说系统指纹用不了，闸这边却还看到可用指纹：不能静默什么都不发生。
+            AutoLockProof.BIOMETRIC -> {
+                toast("这台手机的指纹当前用不了，改自动上锁这一步没做成，请先到系统设置里检查指纹")
+                return
+            }
+            // 目标已经不更宽了（别处刚改过）：不需要验证，也不用开框。
+            AutoLockProof.NONE -> return
+        }
         if (!repo.hasPassword()) {
             _state.value = _state.value.copy(toast = "这台手机没有可用指纹，也还没设解锁密码：先到设置里设一个解锁密码")
             return
@@ -1976,6 +1985,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 没可用指纹时，密码验过了才改档位；摸不对只提示“密码不对”、框留着让重输。
      * 密码只在 [bg] 那个线程里传给保险库现有的解锁校验，用完就没有引用。
+     * 验过之后直接落地，不经 `blockedReason`：那里不认“密码”这张凭据。
      */
     fun confirmAutoLockPassword(password: String) {
         val target = _state.value.autoLockPasswordTarget ?: return
@@ -1989,7 +1999,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val reason = changer.passwordError(target, password)
             main.post {
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
-                if (reason == null) applyAutoLock(target, AutoLockProof.PASSWORD) else toast(reason)
+                if (reason == null) commitAutoLock(target) else toast(reason)
             }
         }
     }
@@ -2000,17 +2010,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             toast(reason)
             return
         }
+        commitAutoLock(value)
+    }
+
+    /** 真落地。只有两道走得到这里：闸过了，或密码验过了（[confirmAutoLockPassword]）。 */
+    private fun commitAutoLock(value: AutoLockTimeout) {
         VaultSession.autoLock.timeout = value
         prefs.autoLock = value
         _state.value = _state.value.copy(autoLock = value, autoLockPasswordTarget = null)
-    }
-
-    /** 有可用强指纹才走指纹那道。查不了（老系统/异常）就当没有，宁可走密码。 */
-    private fun hasStrongBiometric(): Boolean = try {
-        BiometricManager.from(getApplication())
-            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
-    } catch (e: Exception) {
-        false
     }
 
     fun setAutoCloseSeconds(value: Int) {
