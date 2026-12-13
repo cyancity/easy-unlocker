@@ -151,7 +151,7 @@ fun AppScreen(
     }
     // 条目列表的滚动位置提到这里：进详情/编辑会让 VaultPane 离开组合，放在它内部每次都会归零。
     val vaultList = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
-    val tabbed = state.screen == Screen.Vault || state.screen == Screen.Pending || state.screen == Screen.Settings
+    val tabbed = state.screen == Screen.Vault || state.screen == Screen.Pending || state.screen == Screen.Settings || state.screen == Screen.Approved
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
     // 所有页面都已换成 v2：各自处理状态栏、手势条和键盘（玻璃顶栏铺到状态栏后面）。
@@ -364,7 +364,13 @@ fun AppScreen(
             )
         }
         if (state.screen == Screen.Approved) {
-            ApprovedScreen(state.lastApprovedItem, state.lastApprovedRequester, state.autoCloseSeconds) { onGo(Screen.Vault) }
+            ApprovedScreen(
+                item = state.lastApprovedItem,
+                requester = state.lastApprovedRequester,
+                autoCloseSeconds = state.autoCloseSeconds,
+                gateway = if (state.paired) state.deviceName else null,
+                onBack = { onGo(Screen.Vault) },
+            )
         }
         if (state.screen == Screen.Edit) {
             EditPane(
@@ -402,7 +408,7 @@ fun AppScreen(
         if (tabbed) {
             EuPillTabBar(
                 selected = when (state.screen) {
-                    Screen.Pending -> EuTab.Pending
+                    Screen.Pending, Screen.Approved -> EuTab.Pending
                     Screen.Settings -> EuTab.Settings
                     else -> EuTab.Vault
                 },
@@ -417,7 +423,7 @@ fun AppScreen(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(bottom = if (tabbed) EuDimens.tabBar + EuDimens.tabBarBottom + 12.dp else 24.dp),
+                    .padding(bottom = if (tabbed) EuDimens.tabBar + EuDimens.tabBarBottom + 20.dp else 24.dp),
             )
         }
         if (sheet != Sheet.None && sheetsAllowed) {

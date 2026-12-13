@@ -211,6 +211,6 @@ class PendingShotsTest {
     }
 
     @Test fun approved() = rule.shoot("pr4-approved", listOf(ShotVariant(360, 800, false), ShotVariant(412, 915, true))) {
-        ApprovedScreen("OPENAI_API_KEY", "主力机终端", 3) {}
+        ApprovedScreen("OPENAI_API_KEY", "主力机终端", 3, null) {}
     }
 }

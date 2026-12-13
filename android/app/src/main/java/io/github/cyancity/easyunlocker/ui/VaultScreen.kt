@@ -57,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
@@ -275,7 +276,7 @@ fun VaultPane(
             sub = vaultSub(state, rows.size),
             onHeight = { barH = it },
             actions = {
-                EuIconButton(EuIcons.Lock, "锁上", onLock, tint = c.muted)
+                EuIconButton(EuIcons.Lock, "锁上", onLock)
                 if (state.paired) EuIconButton(EuIcons.Refresh, "同步", onSync)
                 if (!empty) AccentIconButton(EuIcons.Plus, "添加一条凭据", onAdd)
             },
@@ -483,8 +484,14 @@ private fun CategoryChips(byCat: Map<CredCategory, Int>, total: Int, selected: C
     Box(
         Modifier
             .padding(top = 4.dp)
-            .offset(x = -EuDimens.page)
-            .fillMaxWidth()
+            // 胶囊行要真铺满全屏：父层左右各 16dp 内边距，只做 offset 会把渐隐落在屏幕里 24dp 处，
+            // 右边留一块硬边透明块。按屏宽量、把内容整体左移一个内边距（M05）。
+            .layout { measurable, constraints ->
+                val pad = EuDimens.page.roundToPx()
+                val full = constraints.maxWidth + pad * 2
+                val p = measurable.measure(constraints.copy(minWidth = full, maxWidth = full))
+                layout(full, p.height) { p.place(-pad, 0) }
+            }
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
             .drawWithContent {
                 drawContent()

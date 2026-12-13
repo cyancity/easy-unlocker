@@ -107,7 +107,7 @@ class ChromeShotsTest {
                     }
                 }
             }
-            EuToast("已放行：OPENAI_API_KEY → 主力机终端", Modifier.align(Alignment.BottomCenter).padding(bottom = 96.dp))
+            EuToast("已放行：OPENAI_API_KEY → 主力机终端", Modifier.align(Alignment.BottomCenter).padding(bottom = EuDimens.tabBar + EuDimens.tabBarBottom + 20.dp))
             EuPillTabBar(EuTab.Vault, 2, {}, Modifier.align(Alignment.BottomCenter))
         }
     }

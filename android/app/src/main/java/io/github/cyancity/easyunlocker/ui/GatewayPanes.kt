@@ -92,34 +92,35 @@ private fun GatewayRow(
     onMenu: () -> Unit,
 ) {
     val c = Eu.c
-    // 360 宽下要给地址留地方：不画图标方块，「当前」跟在名字后面。
-    Row(
-        Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    // 上下排：名字和「当前」一行，地址整段折行不截，待批准/切换放第三行（M12）。
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     pairing.name,
-                    style = Eu.t.name.copy(fontWeight = FontWeight.SemiBold),
+                    style = Eu.t.name,
                     color = c.fg,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (active) StatusChip("当前", Tone.Ok, icon = EuIcons.Check)
             }
-            Text(gatewayHost(pairing.url), style = Eu.t.mono.copy(fontSize = Eu.t.small.fontSize), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            EuIconButton(EuIcons.More, "网关操作", onMenu, tint = c.muted)
         }
+        Text(
+            gatewayHost(pairing.url),
+            style = Eu.t.mono,
+            color = c.muted,
+            modifier = Modifier.padding(top = 2.dp),
+        )
         when {
             active -> {}
-            pending > 0 -> Box(Modifier.semantics { contentDescription = "切到这台网关，看 $pending 条待批准" }) {
+            pending > 0 -> Box(Modifier.padding(top = 8.dp).semantics { contentDescription = "切到这台网关，看 $pending 条待批准" }) {
                 EuButton("$pending 条待批准", onOpenPending, style = BtnStyle.Soft)
             }
-            else -> Box(Modifier.semantics { contentDescription = "切到这台网关" }) { EuButton("切换", onSwitch) }
+            else -> Box(Modifier.padding(top = 8.dp).semantics { contentDescription = "切到这台网关" }) { EuButton("切换", onSwitch) }
         }
-        EuIconButton(EuIcons.More, "网关操作", onMenu, tint = c.muted)
     }
 }
 
@@ -279,14 +280,15 @@ private fun PairCodeCard(state: UiState, codeLeft: Long, onToast: (String) -> Un
             )
             Text(
                 state.pairCode,
-                style = Eu.t.mono.copy(fontSize = 30.sp, lineHeight = 38.sp, letterSpacing = 5.sp, fontWeight = FontWeight.SemiBold),
+                style = Eu.t.mono.copy(fontSize = 28.sp, lineHeight = 36.sp, letterSpacing = 2.sp, fontWeight = FontWeight.SemiBold),
                 color = if (codeLeft > 0) c.accentText else c.muted,
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(EuDimens.rCtrl))
                     .background(c.accentQuiet)
-                    .padding(vertical = 16.dp),
+                    .padding(vertical = 16.dp)
+                    .semantics { contentDescription = "配对码 " + state.pairCode.toList().joinToString(" ") },
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (codeLeft > 0) {
@@ -327,14 +329,12 @@ private fun DeviceGroupHeader(pairing: Pairing, active: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(pairing.name, style = Eu.t.small.copy(fontWeight = FontWeight.SemiBold), color = Eu.c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (active) StatusChip("当前", Tone.Ok)
+        Text(pairing.name, style = Eu.t.small.copy(fontWeight = FontWeight.SemiBold), color = Eu.c.fg, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (active) StatusChip("当前", Tone.Ok, icon = EuIcons.Check)
         Text(
             gatewayHost(pairing.url),
             style = Eu.t.mono.copy(fontSize = Eu.t.small.fontSize),
             color = Eu.c.muted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
     }
@@ -343,19 +343,30 @@ private fun DeviceGroupHeader(pairing: Pairing, active: Boolean) {
 @Composable
 private fun SelfDeviceRow(device: PairedDevice, onRenew: () -> Unit, onRename: () -> Unit, onLogout: () -> Unit) {
     val c = Eu.c
+    // 360 宽下「确认登出」和续期、改名挤不下：进确认态时先把另两个收起来（M11）。
+    var armed by remember(device.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(EuIcons.Phone, null, tint = c.muted, modifier = Modifier.size(22.dp))
-            Text(device.name.ifBlank { "这台手机" }, style = Eu.t.name.copy(fontWeight = FontWeight.SemiBold), color = c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            Text(device.name.ifBlank { "这台手机" }, style = Eu.t.name, color = c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             StatusChip("这台手机，审批端", Tone.Accent)
         }
         Text(deviceMeta(device), style = Eu.t.small, color = c.muted, modifier = Modifier.padding(start = 30.dp, top = 4.dp))
         Row(Modifier.padding(start = 18.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            EuButton("续期 180 天", onRenew, style = BtnStyle.Text)
-            EuButton("改名", onRename, style = BtnStyle.Text)
-            Box(Modifier.weight(1f))
+            if (!armed) {
+                EuButton("续期 180 天", onRenew, style = BtnStyle.Text)
+                EuButton("改名", onRename, style = BtnStyle.Text)
+                Box(Modifier.weight(1f))
+            }
             // 登出这台：原地确认，照旧要第二下。
-            InlineConfirm("登出这台", "确认登出", onLogout, resetKey = device.id)
+            InlineConfirm(
+                "登出这台",
+                "确认登出",
+                onLogout,
+                resetKey = device.id,
+                armedState = armed,
+                onArmedChange = { armed = it },
+            )
         }
     }
 }
@@ -363,6 +374,7 @@ private fun SelfDeviceRow(device: PairedDevice, onRenew: () -> Unit, onRename: (
 @Composable
 private fun ExternalDeviceRow(device: PairedDevice, onRename: () -> Unit, onRevoke: () -> Unit) {
     val c = Eu.c
+    var armed by remember(device.id) { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -373,8 +385,8 @@ private fun ExternalDeviceRow(device: PairedDevice, onRename: () -> Unit, onRevo
             Text(device.name.ifBlank { "没起名的设备" }, style = Eu.t.name, color = c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(deviceMeta(device), style = Eu.t.small, color = c.muted)
         }
-        EuButton("改名", onRename, style = BtnStyle.Text)
-        InlineConfirm("撤销", "确认撤销", onRevoke, resetKey = device.id)
+        if (!armed) EuButton("改名", onRename, style = BtnStyle.Text)
+        InlineConfirm("撤销", "确认撤销", onRevoke, resetKey = device.id, armedState = armed, onArmedChange = { armed = it })
     }
 }
 
@@ -410,8 +422,8 @@ fun JoinLinkCard(
                     onToast("加入链接已复制，30 秒后清空")
                 }, copyLabel = if (copied) "已复制" else "复制")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    EuButton("轮换", { onGenerate(true) }, icon = EuIcons.Refresh)
-                    InlineConfirm("作废", "确认作废", onDelete, resetKey = joinLinkUrl)
+                    EuButton("轮换链接", { onGenerate(true) }, style = BtnStyle.Text)
+                    InlineConfirm("作废链接", "确认作废", onDelete, resetKey = joinLinkUrl)
                 }
             } else {
                 EuButton("生成加入链接", { onGenerate(false) }, style = BtnStyle.Soft, icon = EuIcons.Link, wide = true)

@@ -99,6 +99,8 @@ fun EuButton(
     doneText: String = "已复制",
     height: Dp? = null,
     busy: Boolean = false,
+    /** 宽按钮放长文案时可以给 2 行，别截成看不懂的半句（M11）。 */
+    maxLines: Int = 1,
 ) {
     val c = Eu.c
     val isDone = done == true
@@ -125,10 +127,11 @@ fun EuButton(
             .heightIn(min = h)
             .widthIn(min = EuDimens.touch)
             .pressScale(interaction)
+            // 禁用、提交中整颗变淡（底、字、转圈一起），不然看着像还能点（复核 M07）。
+            .alpha(if (enabled && !busy) 1f else 0.5f)
             .clip(shape)
             .background(bgA)
             .clickable(interaction, indication = null, enabled = enabled && !busy, role = Role.Button, onClick = onClick)
-            .alpha(if (enabled) 1f else 0.5f)
             .padding(horizontal = if (style == BtnStyle.Text || style == BtnStyle.TextDanger) 12.dp else 18.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -137,23 +140,23 @@ fun EuButton(
             if (busy) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(18.dp), color = fgA, strokeWidth = 2.dp)
-                    Text(text, style = Eu.t.name.copy(fontWeight = weight), color = fgA, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(text, style = Eu.t.name.copy(fontWeight = weight), color = fgA, maxLines = maxLines, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
                 }
                 return@Box
             }
-            BtnLabel(text, icon, fgA, weight, Modifier.alpha(if (isDone) 0f else 1f).then(if (isDone) Modifier.clearAndSetSemantics { } else Modifier))
+            BtnLabel(text, icon, fgA, weight, Modifier.alpha(if (isDone) 0f else 1f).then(if (isDone) Modifier.clearAndSetSemantics { } else Modifier), maxLines)
             if (done != null) {
-                BtnLabel(doneText, EuIcons.Check, fgA, weight, Modifier.alpha(if (isDone) 1f else 0f).then(if (isDone) Modifier else Modifier.clearAndSetSemantics { }))
+                BtnLabel(doneText, EuIcons.Check, fgA, weight, Modifier.alpha(if (isDone) 1f else 0f).then(if (isDone) Modifier else Modifier.clearAndSetSemantics { }), maxLines)
             }
         }
     }
 }
 
 @Composable
-private fun BtnLabel(text: String, icon: ImageVector?, color: Color, weight: FontWeight, modifier: Modifier) {
+private fun BtnLabel(text: String, icon: ImageVector?, color: Color, weight: FontWeight, modifier: Modifier, maxLines: Int = 1) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (icon != null) Icon(icon, null, tint = color, modifier = Modifier.size(20.dp))
-        Text(text, style = Eu.t.name.copy(fontWeight = weight), color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(text, style = Eu.t.name.copy(fontWeight = weight), color = color, maxLines = maxLines, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
     }
 }
 
@@ -329,6 +332,8 @@ fun EuTextField(
     onChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     label: String? = null,
+    /** 跟在标签后面的灰字说明（"短值，token 或密码"）。 */
+    labelNote: String? = null,
     placeholder: String = "",
     hint: String? = null,
     error: String? = null,
@@ -336,6 +341,8 @@ fun EuTextField(
     secret: Boolean = false,
     multiline: Boolean = false,
     keyboardType: KeyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
+    /** 多行框的最小高：备注 96，单行用途 48 随内容长高。 */
+    minHeight: Dp = 96.dp,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val c = Eu.c
@@ -351,7 +358,10 @@ fun EuTextField(
     val textStyle = (if (mono) Eu.t.monoLarge else Eu.t.name.copy(fontWeight = FontWeight.Normal)).copy(color = c.fg)
     Column(modifier.fillMaxWidth()) {
         if (label != null) {
-            Text(label, style = Eu.t.small.copy(fontWeight = FontWeight.SemiBold), color = c.muted, modifier = Modifier.padding(bottom = 6.dp))
+            Row(Modifier.padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(label, style = Eu.t.small.copy(fontWeight = FontWeight.Medium), color = c.fg)
+                if (labelNote != null) Text(labelNote, style = Eu.t.small, color = c.muted)
+            }
         }
         Row(
             Modifier
@@ -373,7 +383,7 @@ fun EuTextField(
                 interactionSource = interaction,
                 modifier = Modifier
                     .weight(1f)
-                    .then(if (multiline) Modifier.heightIn(min = 96.dp, max = 240.dp) else Modifier)
+                    .then(if (multiline) Modifier.heightIn(min = minHeight, max = 240.dp) else Modifier)
                     .padding(horizontal = 14.dp, vertical = if (multiline) 12.dp else 13.dp)
                     .semantics { if (hasError) error(error.orEmpty()) },
                 decorationBox = { inner ->
@@ -461,9 +471,15 @@ fun RadioRow(label: String, selected: Boolean, onClick: () -> Unit, modifier: Mo
     }
 }
 
-/** 复选行：整行 48 起可点。 */
+/** 复选行：整行 48 起可点。[labelWeight] 给建库页的 15/500 复选行留口，不再复制一份。 */
 @Composable
-fun CheckRow(label: String, checked: Boolean, onToggle: (Boolean) -> Unit, modifier: Modifier = Modifier) {
+fun CheckRow(
+    label: String,
+    checked: Boolean,
+    onToggle: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    labelWeight: FontWeight = FontWeight.Normal,
+) {
     Row(
         modifier
             .fillMaxWidth()
@@ -473,7 +489,7 @@ fun CheckRow(label: String, checked: Boolean, onToggle: (Boolean) -> Unit, modif
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         CheckMark(checked)
-        Text(label, style = Eu.t.body, color = Eu.c.fg, modifier = Modifier.weight(1f))
+        Text(label, style = Eu.t.body.copy(fontWeight = labelWeight), color = Eu.c.fg, modifier = Modifier.weight(1f))
     }
 }
 

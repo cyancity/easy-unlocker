@@ -174,15 +174,18 @@ fun EditPane(
             EuTextField(
                 purpose,
                 { purpose = it; onChange() },
-                label = "用途（显示在列表里，可空）",
+                label = "用途",
+                labelNote = "显示在列表里，可空",
                 placeholder = "一句话，比如：Sellerpen 发验证邮件",
                 // 和详情页原地改用途一样能写多行；列表只显示第一句。
                 multiline = true,
+                minHeight = EuDimens.field,
             )
             EuTextField(
                 secret,
                 { secret = it; onChange() },
-                label = "密码（短值，token 或密码）",
+                label = "密码",
+                labelNote = "短值，token 或密码",
                 placeholder = "粘贴 token 或密码",
                 mono = true,
                 secret = !showSecret,
@@ -199,7 +202,8 @@ fun EditPane(
                 EuTextField(
                     note,
                     { note = it; onChange() },
-                    label = "备注（长文本，可空）",
+                    label = "备注",
+                    labelNote = "长文本，可空",
                     placeholder = "SSH 私钥、整段 .env 放这里",
                     mono = true,
                     multiline = true,
@@ -225,7 +229,6 @@ fun EditPane(
             onBack = onCancel,
             title = if (isNew) "添加凭据" else "编辑凭据",
             onHeight = { barH = it },
-            backIcon = EuIcons.X,
         )
         val shape = RoundedCornerShape(topStart = EuDimens.rSurface, topEnd = EuDimens.rSurface)
         Box(

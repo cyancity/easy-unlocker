@@ -41,6 +41,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import io.github.cyancity.easyunlocker.crypto.OpenSshKey
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
@@ -48,6 +49,7 @@ import io.github.cyancity.easyunlocker.data.BundleWire
 import io.github.cyancity.easyunlocker.data.IcuRomanizer
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
+import io.github.cyancity.easyunlocker.data.Totp
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.ui.AppScreen
 import io.github.cyancity.easyunlocker.ui.UnlockerTheme
@@ -227,6 +229,7 @@ class MainActivity : FragmentActivity() {
                     onFingerprint = {
                         confirmBiometric(
                             title = "指纹解锁",
+                            onLockout = vm::onFingerprintLockedOut,
                             onUnavailable = {
                                 vm.toast("当前设备未录入指纹或未开启锁屏，请改用解锁密码或恢复码解锁")
                             },
@@ -475,17 +478,40 @@ class MainActivity : FragmentActivity() {
 
     private fun copySecret(state: io.github.cyancity.easyunlocker.UiState, field: String) {
         val item = state.items.firstOrNull { it.id == state.openItemId } ?: return
-        val value = if (field == VaultField.NOTE) item.note else item.secret
-        if (value.isEmpty()) {
-            vm.toast(if (field == VaultField.NOTE) "这条没有备注" else "这条没有密码")
+        // 验证码按点下的那一刻现算，走同一条 30 秒清空的敏感剪贴板。
+        if (field == VaultField.CODE) {
+            val explicitCategory = io.github.cyancity.easyunlocker.data.ItemMeta.of(item).categoryExplicit
+            val code = Totp.code(item.secret, requireDigit = !explicitCategory)
+            if (code == null) {
+                vm.toast("这条算不出验证码")
+                return
+            }
+            copySensitiveText("easy-unlocker-totp", code, "已复制验证码，30 秒后清空剪贴板")
             return
         }
-        copySensitiveText("easy-unlocker", value, "已复制 · 30 秒后清空剪贴板")
+        // 备注里的私钥走单独的本机字段，不和密码混；旧路径（按密码复制 CA）保留兜底。
+        val value = when {
+            field == VaultField.KEY -> item.note
+            field == VaultField.NOTE -> item.note
+            item.secret.isEmpty() && OpenSshKey.looksLikePrivateKey(item.note) -> item.note
+            else -> item.secret
+        }
+        if (value.isEmpty()) {
+            vm.toast(
+                when (field) {
+                    VaultField.NOTE -> "这条没有备注"
+                    VaultField.KEY -> "这条没有私钥"
+                    else -> "这条没有密码"
+                },
+            )
+            return
+        }
+        copySensitiveText("easy-unlocker", value, "已复制，30 秒后清空剪贴板")
     }
 
     private fun copyRecoveryCode(code: String) {
         if (code.isBlank()) return
-        copySensitiveText("easy-unlocker-recovery", code, "已复制恢复码 · 30 秒后清空剪贴板")
+        copySensitiveText("easy-unlocker-recovery", code, "已复制恢复码，30 秒后清空剪贴板")
     }
 
     /** 敏感值统一走 VaultSession：30 秒后或任一路径锁库时都会清掉。 */
@@ -549,6 +575,8 @@ class MainActivity : FragmentActivity() {
         strongMissing: String = "落盘请求必须通过指纹确认，请先在系统设置中录入指纹",
         prepareWrapKey: Boolean = false,
         onError: ((String) -> Unit)? = null,
+        /** 指纹试太多次被系统锁定（ERROR_LOCKOUT / ERROR_LOCKOUT_PERMANENT）。 */
+        onLockout: (() -> Unit)? = null,
         onUnavailable: (() -> Unit)? = null,
         onOk: (String) -> Unit,
     ) {
@@ -606,6 +634,9 @@ class MainActivity : FragmentActivity() {
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                 authenticating = false
                 skipUnlockVisual = false
+                if (errorCode == BiometricPrompt.ERROR_LOCKOUT || errorCode == BiometricPrompt.ERROR_LOCKOUT_PERMANENT) {
+                    onLockout?.invoke()
+                }
                 onError?.invoke(errString.toString())
                 if (lockAfterAuth || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                     lockAfterAuth = false
