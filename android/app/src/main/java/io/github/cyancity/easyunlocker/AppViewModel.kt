@@ -11,7 +11,10 @@ import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.data.ActiveLease
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.ApprovalValidation
+import io.github.cyancity.easyunlocker.data.AutoLockChanger
+import io.github.cyancity.easyunlocker.data.AutoLockProof
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
+import io.github.cyancity.easyunlocker.data.BiometricCheck
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
@@ -88,13 +91,6 @@ internal fun otherGatewayUnboundReason(names: List<String>): String =
     if (names.isEmpty()) UNBOUND_REASON else "这台手机在网关「${names.joinToString("、")}」上的授权已失效，已上锁"
 
 /**
- * 改自动上锁的那道闸：改严（或选同一档）随时可以；改宽松、包括改回「直到关闭 App」，
- * 必须刚按过指纹（[via] 由界面在指纹通过后传进来）。返回 null = 放行，否则是被拒的提示文案。
- */
-internal fun autoLockBlockedReason(from: AutoLockTimeout, to: AutoLockTimeout, via: String): String? =
-    if (to.isLooserThan(from) && via != ApprovalPolicy.VIA_BIOMETRIC) "放宽自动上锁要先验一次指纹" else null
-
-/**
  * 锁库时界面上要清掉的东西：条目、正在编辑的表单、一次性配对码、加入链接、租约与落盘记录、
  * 待输恢复码的导入提示。三条锁库路径（手动 / 自动 / 远端）都走这里，不各清各的。
  */
@@ -116,6 +112,8 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     diskWriteEvents = emptyList(),
     legacyRecoverySheetOpen = false,
     legacyRecoveryCodeRevealed = "",
+    autoLockPasswordTarget = null,
+    autoLockPasswordError = "",
 )
 
 /**
@@ -176,6 +174,16 @@ data class UiState(
     val vaultImportPrompt: Boolean = false,
     val autoCloseSeconds: Int = 3,
     val autoLock: AutoLockTimeout = AutoLockTimeout.DEFAULT,
+    /**
+     * 放宽自动上锁要输解锁密码时，等着的目标档位；null = 没开框。
+     * 只放档位，密码不进 state。
+     */
+    val autoLockPasswordTarget: AutoLockTimeout? = null,
+    /**
+     * 密码框里常驻的错误字（空 = 不显示）。密码本身不进 state，只放这句提示。
+     * 不能用 Toast：弹层盖着，主机的端到端验收里四帧都看不到。
+     */
+    val autoLockPasswordError: String = "",
     val history: List<HistoryEntry> = emptyList(),
     val openHistoryId: String? = null,
     val importOptions: List<ImportOption> = emptyList(),
@@ -222,8 +230,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val pairingStore = PairingStore(app)
     private val syncer = VaultSyncer(repo)
     private val main = Handler(Looper.getMainLooper())
+    /**
+     * 这台手机能不能用强指纹：放宽自动上锁时决定走指纹还是解锁密码。
+     * 和指纹弹层（MainActivity）问的是同一个判断；单测里换掉它。
+     */
+    internal var usableBiometric: () -> Boolean = { BiometricCheck.strongAvailable(getApplication()) }
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
+    private val autoLockChange = AutoLockChanger(
+        current = { _state.value.autoLock },
+        hasBiometric = { usableBiometric() },
+        // 解锁页那条校验：密码解一层 password.wrap，和内存里的库钥匙常数时间比对。
+        verifyPassword = { repo.verifyPassword(it) },
+    )
     private var watching = false
     /** 已经为哪台网关拉过设备表：设置页那行不该等到点进设备页才有内容，但也不必每次 onStart 都拉。 */
     private var devicesLoadedFor = ""
@@ -1929,16 +1948,96 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(sound = value)
     }
 
-    /** 改严随时可以；改宽松（含改回直到关闭 App）必须刚按过指纹，[via] 由界面在指纹通过后传进来。 */
+    /**
+     * 设置页选中了某一档自动上锁。改严随时生效；改宽松必须先过一道验证。
+     * [via] 只可能是指纹回调里给的那个：密码不能从这里进来（密码只在 [confirmAutoLockPassword] 里算）。
+     */
     fun setAutoLock(value: AutoLockTimeout, via: String = ApprovalPolicy.VIA_NONE) {
         if (!repo.isUnlocked()) return
-        autoLockBlockedReason(_state.value.autoLock, value, via)?.let { reason ->
-            _state.value = _state.value.copy(toast = reason)
+        applyAutoLock(value, AutoLockProof.of(via))
+    }
+
+    /** 界面该弹哪道验证：不用验 / 指纹 / 解锁密码（没可用指纹时）。 */
+    fun autoLockProofFor(value: AutoLockTimeout): AutoLockProof = autoLockChange.proofFor(value)
+
+    /**
+     * 这台手机没有可用指纹：放宽自动上锁改用解锁密码。密码框的输入不走 state，只在 Compose 里活。
+     * 还没设解锁密码就没东西可验，不去开一个永远输不对的框。
+     */
+    fun askAutoLockPassword(value: AutoLockTimeout) {
+        if (!repo.isUnlocked()) return
+        when (autoLockChange.proofFor(value)) {
+            AutoLockProof.PASSWORD -> Unit
+            // 界面说系统指纹用不了，闸这边却还看到可用指纹：不能静默什么都不发生。
+            AutoLockProof.BIOMETRIC -> {
+                toast("这台手机的指纹当前用不了，改自动上锁这一步没做成，请先到系统设置里检查指纹")
+                return
+            }
+            // 目标已经不更宽了（别处刚改过）：不需要验证，也不用开框。
+            AutoLockProof.NONE -> return
+        }
+        if (!repo.hasPassword()) {
+            _state.value = _state.value.copy(toast = "这台手机没有可用指纹，也还没设解锁密码：先到设置里设一个解锁密码")
             return
         }
+        _state.value = _state.value.copy(autoLockPasswordTarget = value, autoLockPasswordError = "")
+    }
+
+    fun cancelAutoLockPassword() {
+        if (_state.value.autoLockPasswordTarget == null && _state.value.autoLockPasswordError.isBlank()) return
+        _state.value = _state.value.copy(autoLockPasswordTarget = null, autoLockPasswordError = "")
+    }
+
+    /** 重新开始输入：清掉上一轮的错误字（弹层不关，档位不动）。 */
+    fun clearAutoLockPasswordError() {
+        if (_state.value.autoLockPasswordError.isBlank()) return
+        _state.value = _state.value.copy(autoLockPasswordError = "")
+    }
+
+    /**
+     * 没可用指纹时，密码验过了才改档位；摸不对就把错误字写在弹层里（不靠 Toast，它会被盖住），
+     * 框留着、档位不动。密码只在 [bg] 那个线程里传给保险库现有的解锁校验，用完就没有引用。
+     * 验过之后直接落地，不经 `blockedReason`：那里不认“密码”这张凭据。
+     */
+    fun confirmAutoLockPassword(password: String) {
+        val target = _state.value.autoLockPasswordTarget ?: return
+        if (!repo.isUnlocked()) {
+            _state.value = _state.value.copy(autoLockPasswordTarget = null, autoLockPasswordError = "")
+            return
+        }
+        val gen = lockGen.get()
+        val changer = autoLockChange
+        bg {
+            val reason = changer.passwordError(target, password)
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                if (reason == null) {
+                    commitAutoLock(target)
+                } else {
+                    _state.value = _state.value.copy(autoLockPasswordError = reason)
+                }
+            }
+        }
+    }
+
+    /** 闸过了才真改：内存计时、SharedPreferences、界面里的档位三处一起动。 */
+    private fun applyAutoLock(value: AutoLockTimeout, proof: AutoLockProof) {
+        autoLockChange.blockedReason(value, proof)?.let { reason ->
+            toast(reason)
+            return
+        }
+        commitAutoLock(value)
+    }
+
+    /** 真落地。只有两道走得到这里：闸过了，或密码验过了（[confirmAutoLockPassword]）。 */
+    private fun commitAutoLock(value: AutoLockTimeout) {
         VaultSession.autoLock.timeout = value
         prefs.autoLock = value
-        _state.value = _state.value.copy(autoLock = value)
+        _state.value = _state.value.copy(
+            autoLock = value,
+            autoLockPasswordTarget = null,
+            autoLockPasswordError = "",
+        )
     }
 
     fun setAutoCloseSeconds(value: Int) {

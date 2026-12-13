@@ -40,6 +40,8 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
+import io.github.cyancity.easyunlocker.data.AutoLockProof
+import io.github.cyancity.easyunlocker.data.BiometricCheck
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.BundleWire
@@ -336,17 +338,23 @@ class MainActivity : FragmentActivity() {
                     },
                     onAutoClose = vm::setAutoCloseSeconds,
                     onAutoLock = { choice ->
-                        if (choice.isLooserThan(vm.state.value.autoLock)) {
-                            confirmBiometric(
+                        when (vm.autoLockProofFor(choice)) {
+                            // 改严、或点同一档：直接生效，不弹任何验证。
+                            AutoLockProof.NONE -> vm.setAutoLock(choice)
+                            // 有可用指纹：照 #95 先按指纹。指纹真用不了（系统里没录入）就改用解锁密码。
+                            AutoLockProof.BIOMETRIC -> confirmBiometric(
                                 title = "放宽自动上锁",
                                 subtitle = "改成「${choice.label}」前先验一次指纹",
                                 requireBiometric = true,
-                                strongMissing = "放宽自动上锁要先验一次指纹，请先在系统设置里录入指纹",
+                                onMissingBiometric = { vm.askAutoLockPassword(choice) },
                             ) { via -> vm.setAutoLock(choice, via) }
-                        } else {
-                            vm.setAutoLock(choice)
+                            // 没可用指纹：直接问解锁密码。
+                            AutoLockProof.PASSWORD -> vm.askAutoLockPassword(choice)
                         }
                     },
+                    onConfirmAutoLockPassword = vm::confirmAutoLockPassword,
+                    onCancelAutoLockPassword = vm::cancelAutoLockPassword,
+                    onAutoLockPasswordTyped = vm::clearAutoLockPasswordError,
                     onLock = vm::lockNow,
                     onSetPassword = { pw -> vm.setPassword(pw) },
                     onClearPassword = { vm.clearPassword() },
@@ -517,6 +525,8 @@ class MainActivity : FragmentActivity() {
         subtitle: String = "认证只在本机完成",
         requireBiometric: Boolean = false,
         strongMissing: String = "落盘请求必须通过指纹确认，请先在系统设置中录入指纹",
+        /** 这台手机没有可用强指纹时的另一条路（只传了它的调用方走它）。 */
+        onMissingBiometric: (() -> Unit)? = null,
         prepareWrapKey: Boolean = false,
         onError: ((String) -> Unit)? = null,
         onUnavailable: (() -> Unit)? = null,
@@ -525,7 +535,8 @@ class MainActivity : FragmentActivity() {
         if (authenticating) return
         val manager = BiometricManager.from(this)
         val authenticators = if (requireBiometric) {
-            BiometricManager.Authenticators.BIOMETRIC_STRONG
+            // 和 ViewModel 的闸问同一个常量，免得一边说有一边说没有。
+            BiometricCheck.strongAuthenticators
         } else {
             RecoveryStorage.localAuthAuthenticatorsForSdk(
                 sdkInt = Build.VERSION.SDK_INT,
@@ -537,6 +548,10 @@ class MainActivity : FragmentActivity() {
         val can = manager.canAuthenticate(authenticators)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {
             if (requireBiometric) {
+                if (onMissingBiometric != null) {
+                    onMissingBiometric()
+                    return
+                }
                 val msg = strongMissing
                 vm.toast(msg)
                 onError?.invoke(msg)
