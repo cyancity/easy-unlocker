@@ -236,8 +236,14 @@ private fun FieldsCard(item: VaultItem, meta: ItemMeta, ca: OpenSshKey.Private?,
                     SecretRow(cat.secretLabel, "私钥不在屏幕上显示", item.secret, reveal = false, hint = "复制后 30 秒自动清空剪贴板") { onCopy(VaultField.PASSWORD) }
                 totpSeed != null ->
                     SecretRow("种子", "••••••••", item.secret, reveal = true, hint = "复制后 30 秒自动清空剪贴板") { onCopy(VaultField.PASSWORD) }
-                else ->
-                    SecretRow(cat.secretLabel, maskedSecret(item.secret, cat), item.secret, reveal = true) { onCopy(VaultField.PASSWORD) }
+                else -> SecretRow(
+                    cat.secretLabel,
+                    maskedSecret(item.secret, cat),
+                    item.secret,
+                    reveal = true,
+                    // 两栏并排时「复制验证码」会被截，退成「复制」；行标题已经说明复制什么。
+                    copyLabel = if (cat == CredCategory.TOTP) "复制" else "复制${cat.secretLabel}",
+                ) { onCopy(VaultField.PASSWORD) }
             }
         }
     }
@@ -352,7 +358,15 @@ internal fun Flip(shown: Boolean, masked: @Composable () -> Unit, real: @Composa
 }
 
 @Composable
-private fun SecretRow(label: String, masked: String, real: String, reveal: Boolean, hint: String? = null, onCopy: () -> Unit) {
+private fun SecretRow(
+    label: String,
+    masked: String,
+    real: String,
+    reveal: Boolean,
+    hint: String? = null,
+    copyLabel: String = "复制$label",
+    onCopy: () -> Unit,
+) {
     val c = Eu.c
     val (shown, holdMod) = rememberHoldReveal()
     val (copied, markCopied) = rememberCopiedFlag()
@@ -371,7 +385,7 @@ private fun SecretRow(label: String, masked: String, real: String, reveal: Boole
                 HoldButton("按住显示$label", holdMod, Modifier.weight(1f))
             }
             EuButton(
-                "复制$label",
+                copyLabel,
                 { onCopy(); markCopied() },
                 Modifier.weight(1f),
                 style = BtnStyle.Primary,
