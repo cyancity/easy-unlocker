@@ -22,8 +22,8 @@ object Totp {
     )
 
     /** 当前验证码；解不出种子返回 null。 */
-    fun code(secret: String, atMillis: Long = System.currentTimeMillis()): String? =
-        parse(secret)?.let { code(it, atMillis) }
+    fun code(secret: String, atMillis: Long = System.currentTimeMillis(), requireDigit: Boolean = true): String? =
+        parse(secret, requireDigit)?.let { code(it, atMillis) }
 
     fun code(config: Config, atMillis: Long = System.currentTimeMillis()): String? {
         val counter = atMillis / 1000 / config.period
@@ -39,15 +39,16 @@ object Totp {
         return (config.period - elapsed).toInt().coerceIn(1, config.period)
     }
 
-    fun looksLikeSeed(secret: String): Boolean = parse(secret) != null
+    fun looksLikeSeed(secret: String, requireDigit: Boolean = true): Boolean = parse(secret, requireDigit) != null
 
     /**
      * 解析种子：
      * - `otpauth://totp/...?secret=...&algorithm=SHA256&digits=8&period=60`，参数名大小写不敏感；
      *   算法不支持（比如 MD5）返回 null，不猜一个码出来。
-     * - 裸 Base32：至少 16 位、至少含一个 Base32 数字（2–7），挡掉纯字母密码被当成种子的情况。
+     * - 裸 Base32：至少 16 位；[requireDigit] 时还要求至少一个 2–7 数字。
+     *   条目类别是显式写的 totp 就不要求数字（真种子约 3.6% 是全字母）；按名字猜出来的类别才用数字挡纯字母密码。
      */
-    fun parse(secret: String): Config? {
+    fun parse(secret: String, requireDigit: Boolean = true): Config? {
         val text = secret.trim()
         if (text.isEmpty()) return null
         if (text.startsWith("otpauth://", ignoreCase = true)) {
@@ -64,10 +65,10 @@ object Totp {
             if (digits !in 6..8) return null
             val period = params["period"]?.toIntOrNull() ?: PERIOD_SECONDS
             if (period !in 1..3600) return null
-            val key = decodeSeed(raw, strong = false) ?: return null
+            val key = decodeSeed(raw) ?: return null
             return Config(key, algorithm, digits, period)
         }
-        val key = decodeSeed(text, strong = true) ?: return null
+        val key = decodeSeed(text, minLength = 16, requireDigit = requireDigit) ?: return null
         return Config(key)
     }
 
@@ -92,15 +93,16 @@ object Totp {
 
     /**
      * Base32 解码（RFC 4648，无填充也行）；非法字符返回 null。
-     * [strong] 时还要求至少 16 位、至少一个 2–7 数字，避免把普通字母密码当种子。
+     * [minLength] / [requireDigit] 用来避免把普通字母密码当种子。
      */
-    internal fun decodeSeed(secret: String, strong: Boolean = false): ByteArray? {
+    internal fun decodeSeed(secret: String, minLength: Int = 0, requireDigit: Boolean = false): ByteArray? {
         val clean = secret
             .filterNot { it.isWhitespace() || it == '-' }
             .trimEnd('=')
             .uppercase()
         if (clean.isEmpty()) return null
-        if (strong && (clean.length < 16 || clean.none { it in '2'..'7' })) return null
+        if (clean.length < minLength) return null
+        if (requireDigit && clean.none { it in '2'..'7' }) return null
         var buffer = 0
         var bits = 0
         val out = ArrayList<Byte>(clean.length * 5 / 8 + 1)

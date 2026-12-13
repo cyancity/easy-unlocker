@@ -218,6 +218,13 @@ class ReviewFixesTest {
         rule.onAllNodesWithText("PASSWORD").assertCountEquals(0)
     }
 
+    /** 显式 totp 条目：全字母 16 位种子也能出码（真种子约 3.6% 是这样）。 */
+    @Test
+    fun explicitTotpAllLetterSeedShowsCode() {
+        showItem(totpItem("t4a", "内部两步验证", "ABCDEFGHIJKLMNOP", cat = "totp"))
+        rule.onAllNodesWithText("还剩", substring = true).assertCountEquals(1)
+    }
+
     /** 名字被猜成两步验证的普通条目（纯字母值）同样不能出假码。 */
     @Test
     fun guessedTotpWithAlphabeticValueDoesNotShowCode() {

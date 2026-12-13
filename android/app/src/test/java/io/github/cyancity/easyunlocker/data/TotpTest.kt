@@ -2,6 +2,7 @@ package io.github.cyancity.easyunlocker.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -70,6 +71,15 @@ class TotpTest {
     }
 
     /** 不认识的算法不猜，直接从界面退回遮罩行。 */
+    /** 显式 totp 条目不要求出现 2–7 数字；按名字猜出来的类别仍要求，挡纯字母密码。 */
+    @Test
+    fun digitRuleOnlyAppliesToGuessedCategory() {
+        val allLetters = "ABCDEFGHIJKLMNOP"
+        assertNotNull(Totp.parse(allLetters, requireDigit = false))
+        assertNull(Totp.parse(allLetters, requireDigit = true))
+        assertNotNull(Totp.code(allLetters, 59_000L, requireDigit = false))
+    }
+
     @Test
     fun rejectsUnsupportedAlgorithm() {
         assertNull(Totp.parse("otpauth://totp/T?secret=$seed&algorithm=MD5&digits=6"))

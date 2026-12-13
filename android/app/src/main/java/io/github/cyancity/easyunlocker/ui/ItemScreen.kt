@@ -228,7 +228,7 @@ private fun FieldsCard(item: VaultItem, meta: ItemMeta, ca: OpenSshKey.Private?,
     // 私钥被写进了备注：不管类别是什么，私钥都不当备注露出；复制走专门的本机字段。
     val keyInNote = OpenSshKey.looksLikePrivateKey(item.note)
     // 两步验证的 secret 只有能解成合法种子才特别显示；否则退回普通遮罩行，绝不算一个假码。
-    val totpSeed = if (cat == CredCategory.TOTP) Totp.parse(item.secret) else null
+    val totpSeed = if (cat == CredCategory.TOTP) Totp.parse(item.secret, requireDigit = !meta.categoryExplicit) else null
     if (item.secret.isNotEmpty()) {
         rows += {
             when {

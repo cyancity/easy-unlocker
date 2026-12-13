@@ -480,7 +480,8 @@ class MainActivity : FragmentActivity() {
         val item = state.items.firstOrNull { it.id == state.openItemId } ?: return
         // 验证码按点下的那一刻现算，走同一条 30 秒清空的敏感剪贴板。
         if (field == VaultField.CODE) {
-            val code = Totp.code(item.secret)
+            val explicitCategory = io.github.cyancity.easyunlocker.data.ItemMeta.of(item).categoryExplicit
+            val code = Totp.code(item.secret, requireDigit = !explicitCategory)
             if (code == null) {
                 vm.toast("这条算不出验证码")
                 return
