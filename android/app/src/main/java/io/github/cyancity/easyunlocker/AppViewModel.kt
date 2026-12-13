@@ -3,6 +3,7 @@ package io.github.cyancity.easyunlocker
 import android.app.Application
 import android.os.Handler
 import android.os.Looper
+import androidx.biometric.BiometricManager
 import androidx.lifecycle.AndroidViewModel
 import io.github.cyancity.easyunlocker.crypto.BoxPayload
 import io.github.cyancity.easyunlocker.crypto.OpenSshKey
@@ -11,6 +12,8 @@ import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.data.ActiveLease
 import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.ApprovalValidation
+import io.github.cyancity.easyunlocker.data.AutoLockChanger
+import io.github.cyancity.easyunlocker.data.AutoLockProof
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
@@ -88,13 +91,6 @@ internal fun otherGatewayUnboundReason(names: List<String>): String =
     if (names.isEmpty()) UNBOUND_REASON else "这台手机在网关「${names.joinToString("、")}」上的授权已失效，已上锁"
 
 /**
- * 改自动上锁的那道闸：改严（或选同一档）随时可以；改宽松、包括改回「直到关闭 App」，
- * 必须刚按过指纹（[via] 由界面在指纹通过后传进来）。返回 null = 放行，否则是被拒的提示文案。
- */
-internal fun autoLockBlockedReason(from: AutoLockTimeout, to: AutoLockTimeout, via: String): String? =
-    if (to.isLooserThan(from) && via != ApprovalPolicy.VIA_BIOMETRIC) "放宽自动上锁要先验一次指纹" else null
-
-/**
  * 锁库时界面上要清掉的东西：条目、正在编辑的表单、一次性配对码、加入链接、租约与落盘记录、
  * 待输恢复码的导入提示。三条锁库路径（手动 / 自动 / 远端）都走这里，不各清各的。
  */
@@ -116,6 +112,7 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     diskWriteEvents = emptyList(),
     legacyRecoverySheetOpen = false,
     legacyRecoveryCodeRevealed = "",
+    autoLockPasswordTarget = null,
 )
 
 /**
@@ -176,6 +173,11 @@ data class UiState(
     val vaultImportPrompt: Boolean = false,
     val autoCloseSeconds: Int = 3,
     val autoLock: AutoLockTimeout = AutoLockTimeout.DEFAULT,
+    /**
+     * 放宽自动上锁要输解锁密码时，等着的目标档位；null = 没开框。
+     * 只放档位，密码不进 state。
+     */
+    val autoLockPasswordTarget: AutoLockTimeout? = null,
     val history: List<HistoryEntry> = emptyList(),
     val openHistoryId: String? = null,
     val importOptions: List<ImportOption> = emptyList(),
@@ -222,8 +224,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val pairingStore = PairingStore(app)
     private val syncer = VaultSyncer(repo)
     private val main = Handler(Looper.getMainLooper())
+    /**
+     * 这台手机能不能用强指纹：放宽自动上锁时决定走指纹还是解锁密码。
+     * 界面也会再查一次（BiometricPrompt 自己也会），这里只是选路；单测里换掉它。
+     */
+    internal var usableBiometric: () -> Boolean = { hasStrongBiometric() }
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
+    private val autoLockChange = AutoLockChanger(
+        current = { _state.value.autoLock },
+        hasBiometric = { usableBiometric() },
+        // 解锁页那条校验：密码解一层 password.wrap，和内存里的库钥匙常数时间比对。
+        verifyPassword = { repo.verifyPassword(it) },
+    )
     private var watching = false
     /** 已经为哪台网关拉过设备表：设置页那行不该等到点进设备页才有内容，但也不必每次 onStart 都拉。 */
     private var devicesLoadedFor = ""
@@ -1929,16 +1942,75 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(sound = value)
     }
 
-    /** 改严随时可以；改宽松（含改回直到关闭 App）必须刚按过指纹，[via] 由界面在指纹通过后传进来。 */
+    /**
+     * 设置页选中了某一档自动上锁。改严随时生效；改宽松必须先过一道验证，
+     * [via] 是刚过的那道（指纹回调里给的）。放宽到底该走哪道，先看 [autoLockProofFor]。
+     */
     fun setAutoLock(value: AutoLockTimeout, via: String = ApprovalPolicy.VIA_NONE) {
         if (!repo.isUnlocked()) return
-        autoLockBlockedReason(_state.value.autoLock, value, via)?.let { reason ->
-            _state.value = _state.value.copy(toast = reason)
+        applyAutoLock(value, AutoLockProof.of(via))
+    }
+
+    /** 界面该弹哪道验证：不用验 / 指纹 / 解锁密码（没可用指纹时）。 */
+    fun autoLockProofFor(value: AutoLockTimeout): AutoLockProof = autoLockChange.proofFor(value)
+
+    /**
+     * 这台手机没有可用指纹：放宽自动上锁改用解锁密码。密码框的输入不走 state，只在 Compose 里活。
+     * 还没设解锁密码就没东西可验，不去开一个永远输不对的框。
+     */
+    fun askAutoLockPassword(value: AutoLockTimeout) {
+        if (!repo.isUnlocked()) return
+        if (autoLockChange.proofFor(value) != AutoLockProof.PASSWORD) return
+        if (!repo.hasPassword()) {
+            _state.value = _state.value.copy(toast = "这台手机没有可用指纹，也还没设解锁密码：先到设置里设一个解锁密码")
+            return
+        }
+        _state.value = _state.value.copy(autoLockPasswordTarget = value)
+    }
+
+    fun cancelAutoLockPassword() {
+        if (_state.value.autoLockPasswordTarget == null) return
+        _state.value = _state.value.copy(autoLockPasswordTarget = null)
+    }
+
+    /**
+     * 没可用指纹时，密码验过了才改档位；摸不对只提示“密码不对”、框留着让重输。
+     * 密码只在 [bg] 那个线程里传给保险库现有的解锁校验，用完就没有引用。
+     */
+    fun confirmAutoLockPassword(password: String) {
+        val target = _state.value.autoLockPasswordTarget ?: return
+        if (!repo.isUnlocked()) {
+            _state.value = _state.value.copy(autoLockPasswordTarget = null)
+            return
+        }
+        val gen = lockGen.get()
+        val changer = autoLockChange
+        bg {
+            val reason = changer.passwordError(target, password)
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                if (reason == null) applyAutoLock(target, AutoLockProof.PASSWORD) else toast(reason)
+            }
+        }
+    }
+
+    /** 闸过了才真改：内存计时、SharedPreferences、界面里的档位三处一起动。 */
+    private fun applyAutoLock(value: AutoLockTimeout, proof: AutoLockProof) {
+        autoLockChange.blockedReason(value, proof)?.let { reason ->
+            toast(reason)
             return
         }
         VaultSession.autoLock.timeout = value
         prefs.autoLock = value
-        _state.value = _state.value.copy(autoLock = value)
+        _state.value = _state.value.copy(autoLock = value, autoLockPasswordTarget = null)
+    }
+
+    /** 有可用强指纹才走指纹那道。查不了（老系统/异常）就当没有，宁可走密码。 */
+    private fun hasStrongBiometric(): Boolean = try {
+        BiometricManager.from(getApplication())
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
+    } catch (e: Exception) {
+        false
     }
 
     fun setAutoCloseSeconds(value: Int) {

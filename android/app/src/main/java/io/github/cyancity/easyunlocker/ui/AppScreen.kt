@@ -131,6 +131,8 @@ fun AppScreen(
     onSound: (Boolean) -> Unit,
     onAutoClose: (Int) -> Unit,
     onAutoLock: (AutoLockTimeout) -> Unit,
+    onConfirmAutoLockPassword: (String) -> Unit,
+    onCancelAutoLockPassword: () -> Unit,
     onLock: () -> Unit,
     onUnlockPassword: (String) -> Unit,
     onSetPassword: (String) -> Unit,
@@ -150,10 +152,11 @@ fun AppScreen(
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
 
-    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoverySheetOpen || state.itemLeasePrompt != null) {
+    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoverySheetOpen || state.itemLeasePrompt != null || state.autoLockPasswordTarget != null) {
         when {
             state.itemLeasePrompt != null -> onDismissItemLeasePrompt()
             state.legacyRecoverySheetOpen -> onCloseLegacyRecovery()
+            state.autoLockPasswordTarget != null -> onCancelAutoLockPassword()
             sheet != Sheet.None -> sheet = Sheet.None
             state.screen == Screen.Import -> onCancelImport()
             state.screen == Screen.Devices || state.screen == Screen.Leases || state.screen == Screen.DiskWrites -> onGo(Screen.Settings)
@@ -531,6 +534,19 @@ fun AppScreen(
                         onConfirm = onConfirmVaultImport,
                         onCancel = onCancelVaultImport,
                     )
+                }
+            }
+        }
+        if (sheetsAllowed) {
+            state.autoLockPasswordTarget?.let { target ->
+                Box(Modifier.fillMaxSize()) {
+                    SheetScrim(onDismiss = onCancelAutoLockPassword) {
+                        AutoLockPasswordSheet(
+                            targetLabel = target.label,
+                            onConfirm = onConfirmAutoLockPassword,
+                            onCancel = onCancelAutoLockPassword,
+                        )
+                    }
                 }
             }
         }

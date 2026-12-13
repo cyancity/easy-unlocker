@@ -443,6 +443,33 @@ fun PasswordSheet(hasPassword: Boolean, onSet: (String) -> Unit, onClear: () -> 
     QuietButton("取消", onClick = onCancel)
 }
 
+/**
+ * 没有可用指纹时放宽自动上锁：用解锁密码验一次。
+ * 密码只活在这个输入框里（不进 state、不进 rememberSaveable），交出去后立即清空。
+ */
+@Composable
+fun AutoLockPasswordSheet(targetLabel: String, onConfirm: (String) -> Unit, onCancel: () -> Unit) {
+    var pw by remember { mutableStateOf("") }
+    Text(
+        "放宽自动上锁",
+        color = Tokens.fg, fontSize = 17.sp, fontWeight = W650, lineHeight = 24.sp,
+        modifier = Modifier.padding(horizontal = 6.dp),
+    )
+    Text(
+        "改成「$targetLabel」前先输一次解锁密码",
+        color = Tokens.muted, fontSize = 12.sp, lineHeight = 18.sp,
+        modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 16.dp),
+    )
+    Field(pw, { pw = it }, "解锁密码", secret = true)
+    PrimaryButton("确认", enabled = pw.isNotEmpty()) {
+        val next = pw
+        pw = ""
+        onConfirm(next)
+    }
+    Spacer(Modifier.height(10.dp))
+    QuietButton("取消", onClick = onCancel)
+}
+
 /** 导出去哪儿：存文件走系统文件管理器，分享走系统分享页。产物是同一份密文。 */
 @Composable
 fun ExportSheet(onSave: () -> Unit, onShare: () -> Unit, onCancel: () -> Unit) {

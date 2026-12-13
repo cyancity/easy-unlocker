@@ -1,0 +1,53 @@
+# 放宽自动上锁：没指纹时改用解锁密码
+
+状态：PR 已开，等 CI + 审查。基分支 `main`，分支 `fix/android-autolock-loosen-password-fallback`。
+
+## 背景
+
+#95 给主干补了「放宽自动上锁必须先验一次指纹」。但设备没有可用指纹时，它只弹一句「请先在系统设置里录入指纹」就拒绝——这类用户永远改不了档位。设计师定：没有可用指纹时改用保险库解锁密码验证。
+
+## 目标行为
+
+| 场景 | 行为 |
+| --- | --- |
+| 有可用指纹 | 与 #95 完全一致：先 `BiometricPrompt`（`requireBiometric = true`），过了才落地；文案与弹出时机不变 |
+| 没有可用指纹 | 弹解锁密码框：标题「放宽自动上锁」、说明「改成「<目标档位名>」前先输一次解锁密码」、按钮「确认」「取消」 |
+| 取消 / 输错 | 档位不变；输错提示「密码不对」，框开着让重输 |
+| 输对 | 生效，写 `VaultSession.autoLock.timeout` + `SharedPreferences`，重开 App 仍是新档位 |
+| 改严 / 点同一档 | 立即生效，不弹任何验证 |
+
+原来那句「放宽自动上锁要先验一次指纹，请先在系统设置里录入指纹」删了。
+
+## 实现
+
+- `data/AutoLock.kt`：新增 `AutoLockProof`（NONE / BIOMETRIC / PASSWORD，`of(via)` 把界面回调的 via 映射过来）和 `AutoLockChanger`——改档位的唯一入口，纯逻辑、不碰 Android。`proofFor` 定这次要过哪道：不更宽 → NONE；有可用指纹 → BIOMETRIC；没有 → PASSWORD。`blockedReason` 管指纹/直通那条路的闸，`passwordError` 管密码那条。密码验证是注入进来的 lambda，线上就是 `VaultRepository.verifyPassword`。
+- `AppViewModel.kt`：`autoLockChange` 用 `current = state.autoLock`、`hasBiometric = usableBiometric()`、`verifyPassword = repo.verifyPassword(it)` 接线。`setAutoLock(value, via)` 走闸后落地（闸不过只 toast、不动值）；新增 `autoLockProofFor`、`askAutoLockPassword`、`cancelAutoLockPassword`、`confirmAutoLockPassword`（密码在后台线程校验，结果回主线程落地）。`UiState.autoLockPasswordTarget` 只放目标档位，密码不进 state；`scrubForLock` 会清掉它。
+- `MainActivity.kt`：`onAutoLock` 按 `vm.autoLockProofFor(choice)` 分三路；`confirmBiometric` 新增 `onMissingBiometric`，只有传了它的调用方（就是这处）在没指纹时改走别的路，其他 `requireBiometric` 调用（覆盖条目、签租约、落盘）行为不变。
+- `ui/SettingsPanes.kt` / `ui/AppScreen.kt`：`AutoLockPasswordSheet` 与它的弹层、返回键处理。密码只活在 Compose 的 `remember` 里（不是 `rememberSaveable`），交出去后立刻清空。
+- `VaultSession.resetForTests()`：单测每个用例要一块新库、一套新的上锁计时，进程级单例得能重来。
+- `app/build.gradle.kts`：加 Robolectric 4.14.1 + `androidx.test:core`，`unitTests.isIncludeAndroidResources = true`——这单要真跑 `AppViewModel`（SharedPreferences、主线程回调），不能只测纯函数。
+
+## 密码校验复用了什么
+
+`VaultRepository.verifyPassword`（`android/app/src/main/java/io/github/cyancity/easyunlocker/data/VaultRepository.kt:160`，实现见 `:160-172`）：拿密码解一层 `password.wrap`（Argon2id + AES-GCM），再和内存里的库钥匙做 `MessageDigest.isEqual` 常数时间比对。批准页的密码兜底用的也是它。没有另存密码、没有存哈希、没有明文比对。
+
+## 没指纹又没设解锁密码
+
+开一个永远输不对的框没有意义：`askAutoLockPassword` 直接提示「这台手机没有可用指纹，也还没设解锁密码：先到设置里设一个解锁密码」，不动档位。
+
+## 限流
+
+这个 App 的解锁页本来就没有连续输错限流（全仓库没有 attempts / 冷却相关代码），密码这条路也就沿用现状：不限。`noRateLimitToday` 用 5 次连错后仍可输对来钉住这个事实，将来加了限流这条测试会失败提醒改这里。
+
+## 验证
+
+- `cd android && ./gradlew :app:testDebugUnitTest`：190 个用例全过，`failures=0`。
+- 新增 `AutoLockLoosenPasswordFallbackTest`（9 个，Robolectric，真 `AppViewModel` + 真 `VaultRepository`）：无指纹时问密码、取消不变、输错提示且不变、错后输对生效、输对后新开 VM 仍读到新档位、改严不弹验证、有指纹时只认指纹（密码/设备锁屏/空手都被拒且不开密码框）、密码不进 state 也不落盘、无指纹无密码时的提示。
+- 改前红：新 API 还不存在，编译直接失败（`Unresolved reference: autoLockProofFor / confirmAutoLockPassword / AutoLockProof …`），见 PR 描述。
+- 反向验证：把接线临时改成 `verifyPassword = { true }`，4 个用例立刻转红（输错不再被拒），说明测试真的在走密码校验，不是自证。
+
+## 没做的
+
+- 没起模拟器、没做 UI 手点验收（本机是负责人主机，模拟器禁用；按安排由虚拟机上的同事做）。
+- 密码框的视觉细节（间距、字号）照搬设置页 `PasswordSheet` 的写法，没有视觉评审。
+- iOS 没动。

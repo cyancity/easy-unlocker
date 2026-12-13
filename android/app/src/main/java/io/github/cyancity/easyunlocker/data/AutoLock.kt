@@ -24,19 +24,89 @@ enum class AutoLockTimeout(val key: String, val millis: Long?, val label: String
     /** 条目详情页底部整句。 */
     val detailFooter: String get() = if (this == NEVER) "$hint，已屏蔽截屏" else "$hint · 已屏蔽截屏"
 
-    /** 比 [other] 更宽松（在后台留得更久），直到关闭 App 最松。改宽松之前要先验一次指纹。 */
+    /** 比 [other] 更宽松（在后台留得更久），直到关闭 App 最松。改宽松之前要先过一次验证。 */
     fun isLooserThan(other: AutoLockTimeout): Boolean = (millis ?: Long.MAX_VALUE) > (other.millis ?: Long.MAX_VALUE)
 
     companion object {
         /**
          * 默认：关掉 App（划掉、被系统杀、重启手机）前不用再验证。不做「手机锁屏就上锁」。
          * 只在用户主动选过时才写 SharedPreferences，没选过的老用户读到的是 null，升级后自然跟着新默认走；
-         * 主动选过的（包括选过 5 分钟）原样保留。升级后第一次进来的默认值不算「改宽松」，不弹指纹验证
+         * 主动选过的（包括选过 5 分钟）原样保留。升级后第一次进来的默认值不算「改宽松」，不弹验证
          * （此时选中的就是 DEFAULT 本身，isLooserThan(DEFAULT) 为 false）。
          */
         val DEFAULT = NEVER
 
         fun fromKey(key: String?): AutoLockTimeout = entries.firstOrNull { it.key == key } ?: DEFAULT
+    }
+}
+
+/**
+ * 改「自动上锁」时刚过的是哪一道验证。改严、或点同一档不需要任何验证（[NONE]）。
+ */
+enum class AutoLockProof {
+    NONE,
+    BIOMETRIC,
+    PASSWORD,
+    ;
+
+    companion object {
+        /** 界面回调里的 via → 刚过的那道验证。设备锁屏和密码兜底都不算指纹。 */
+        fun of(via: String): AutoLockProof = when (via) {
+            ApprovalPolicy.VIA_BIOMETRIC -> BIOMETRIC
+            ApprovalPolicy.VIA_PASSWORD -> PASSWORD
+            else -> NONE
+        }
+    }
+}
+
+/**
+ * 改「自动上锁」的唯一入口（设置页选中某一档就走这里）。
+ *
+ * 改严、或点同一档，随时生效；改宽松（包括改回「直到关闭 App」）必须先过一次验证：
+ * 这台手机有可用指纹时只认指纹（#95 定的规矩，锁屏密码、解锁密码都不算）；
+ * 没有可用指纹时改用保险库解锁密码——[verifyPassword] 线上就是 `VaultRepository.verifyPassword`，
+ * 也就是解锁页那条校验：拿密码解一层 password.wrap，和内存里的库钥匙做常数时间比对。
+ * 密码只在这一个调用里过一遍，不存、不落盘、不进 state、不进日志。
+ *
+ * 纯逻辑：不碰 Android、不读时钟，判断和落地都在外面。
+ */
+class AutoLockChanger(
+    private val current: () -> AutoLockTimeout,
+    private val hasBiometric: () -> Boolean,
+    private val verifyPassword: (String) -> Boolean,
+) {
+    /** 这次选档位要先过哪道验证；[AutoLockProof.NONE] = 直接生效。 */
+    fun proofFor(target: AutoLockTimeout): AutoLockProof {
+        if (!target.isLooserThan(current())) return AutoLockProof.NONE
+        return if (hasBiometric()) AutoLockProof.BIOMETRIC else AutoLockProof.PASSWORD
+    }
+
+    /**
+     * 指纹（或无需验证）这条路：返回 null = 放行，否则是要提示的文案。
+     * 没可用指纹的设备上，密码这一道只能走 [passwordError]——不能靠这里传个值就过去。
+     */
+    fun blockedReason(target: AutoLockTimeout, proof: AutoLockProof): String? = when (proofFor(target)) {
+        AutoLockProof.NONE -> null
+        AutoLockProof.BIOMETRIC -> if (proof == AutoLockProof.BIOMETRIC) null else LOOSEN_NEEDS_BIOMETRIC
+        // 指纹能过固然算；没有可用指纹时，只有密码那条路能过。
+        AutoLockProof.PASSWORD ->
+            if (proof == AutoLockProof.BIOMETRIC || proof == AutoLockProof.PASSWORD) null else LOOSEN_NEEDS_BIOMETRIC
+    }
+
+    /**
+     * 没可用指纹这条路的密码校验：返回 null = 密码对、可以落地，否则是要提示的文案。
+     * 只在后台线程调（Argon2id 不便宜），密码别往别处传。
+     */
+    fun passwordError(target: AutoLockTimeout, password: String): String? = when (proofFor(target)) {
+        AutoLockProof.NONE -> null
+        // 有可用指纹的设备只认指纹，不走密码这条路。
+        AutoLockProof.BIOMETRIC -> LOOSEN_NEEDS_BIOMETRIC
+        AutoLockProof.PASSWORD -> if (password.isNotEmpty() && verifyPassword(password)) null else WRONG_PASSWORD
+    }
+
+    companion object {
+        const val LOOSEN_NEEDS_BIOMETRIC = "放宽自动上锁要先验一次指纹"
+        const val WRONG_PASSWORD = "密码不对"
     }
 }
 
