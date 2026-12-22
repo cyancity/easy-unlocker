@@ -5,6 +5,8 @@ on:
     types: [opened, reopened, synchronize, ready_for_review, edited]
   pull_request_review:
     types: [submitted, edited, dismissed]
+  workflow_run:
+    types: [completed]
   workflow_dispatch:
 
 # This workflow only reads GitHub metadata. It never checks out or executes PR code.
@@ -30,8 +32,9 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.event.repository.name }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -58,6 +61,16 @@ jobs:
               block "PR 描述的 ${marker} 段落为空"
             fi
           }
+
+          if [ "${EVENT_NAME:-}" = "workflow_run" ] && [ "${WORKFLOW_NAME:-}" = "PR Automation Guard" ]; then
+            echo "Guard workflow completed; skip recursive workflow_run validation."
+            exit 0
+          fi
+
+          if [ "${EVENT_NAME:-}" = "workflow_run" ] && [ -z "${PR_NUMBER:-}" ] && [ -n "${EVENT_HEAD_SHA:-}" ]; then
+            PR_NUMBER="$(gh api "repos/${OWNER}/${REPO}/commits/${EVENT_HEAD_SHA}/pulls" \
+              -H 'Accept: application/vnd.github+json' --jq '.[0].number // empty')"
+          fi
 
           if [ -z "${PR_NUMBER:-}" ] || [ -z "${EVENT_HEAD_SHA:-}" ]; then
             echo "No PR number/head SHA in this event; nothing to guard."
