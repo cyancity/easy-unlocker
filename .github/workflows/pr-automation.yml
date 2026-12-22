@@ -5,8 +5,8 @@ on:
     types: [opened, reopened, synchronize, ready_for_review, edited]
   pull_request_review:
     types: [submitted, edited, dismissed]
-  pull_request_review_thread:
-    types: [resolved, unresolved]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
   workflow_run:
     workflows: ["Android CI", "Windows Go CI", "iOS CI"]
     types: [completed]
