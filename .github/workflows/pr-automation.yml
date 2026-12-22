@@ -33,8 +33,9 @@ jobs:
           REPO: ${{ github.event.repository.name }}
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -67,9 +68,12 @@ jobs:
             exit 0
           fi
 
-          if [ "${EVENT_NAME:-}" = "workflow_run" ] && [ -z "${PR_NUMBER:-}" ] && [ -n "${EVENT_HEAD_SHA:-}" ]; then
-            PR_NUMBER="$(gh api "repos/${OWNER}/${REPO}/commits/${EVENT_HEAD_SHA}/pulls" \
-              -H 'Accept: application/vnd.github+json' --jq '.[0].number // empty')"
+          if [ "${EVENT_NAME:-}" = "workflow_run" ]; then
+            EVENT_HEAD_SHA="${WORKFLOW_HEAD_SHA:-}"
+            if [ -n "${EVENT_HEAD_SHA:-}" ]; then
+              PR_NUMBER="$(gh api "repos/${OWNER}/${REPO}/commits/${EVENT_HEAD_SHA}/pulls" \
+                -H 'Accept: application/vnd.github+json' --jq '.[0].number // empty')"
+            fi
           fi
 
           if [ -z "${PR_NUMBER:-}" ] || [ -z "${EVENT_HEAD_SHA:-}" ]; then
