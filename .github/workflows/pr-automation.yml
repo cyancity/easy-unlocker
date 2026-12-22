@@ -92,7 +92,7 @@ jobs:
           section_has_content '假设|assumptions?'
           section_has_content '验收证据|evidence|verification'
 
-          mapfile -t changed_files < <(gh api --paginate "repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}/files" --jq '.files[].filename')
+          mapfile -t changed_files < <(gh api --paginate "repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename')
           ui_change=0
           for path in "${changed_files[@]}"; do
             if [[ "$path" =~ (^|/)(src|app|components|pages|public|assets)/ ]] || [[ "$path" =~ \.(html?|css|scss|less|tsx?|jsx?|vue|svelte|svg|png|jpe?g|webp|gif)$ ]]; then
