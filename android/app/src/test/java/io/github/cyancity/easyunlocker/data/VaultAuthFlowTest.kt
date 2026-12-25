@@ -240,16 +240,23 @@ class VaultAuthFlowTest {
         assertEquals("", happy.biometricSealError)
 
         // Failure path: Keystore fails during create -> surfaced clearly, never swallowed.
-        wrap.failNextWrapWith = RuntimeException("Keystore error")
-        val failOutcome = repo.create(VaultCrypto.newRecoveryCode(), sealBiometric = true)
+        val failDir = tmp.newFolder("create-flow-seal-fail")
+        val failWrap = AuthGatedKeyWrap().apply {
+            authenticated = true
+            failNextWrapWith = RuntimeException("Keystore error")
+        }
+        val failRepo = VaultRepository(failDir, null, failWrap, PasswordWrap(File(failDir, "password.wrap")))
+        val failOutcome = failRepo.create(VaultCrypto.newRecoveryCode(), sealBiometric = true)
         assertTrue(failOutcome is BiometricSealOutcome.Failed)
-        assertFalse(repo.canFingerprint())
+        assertFalse(failRepo.canFingerprint())
         val failedDecision = VaultAuthFlow.decideAfterCreate(failOutcome, authSucceeded = true)
         assertEquals(PostAuthDestination.SECURITY_ONBOARDING, failedDecision.destination)
         assertTrue(failedDecision.biometricSealError.contains("指纹封存失败"))
 
         // Device without biometrics/lockscreen -> creates vault, enters onboarding with clear note.
-        val noBioOutcome = repo.create(VaultCrypto.newRecoveryCode(), sealBiometric = false)
+        val noBioDir = tmp.newFolder("create-flow-no-bio")
+        val noBioRepo = VaultRepository(noBioDir, null, AuthGatedKeyWrap(), PasswordWrap(File(noBioDir, "password.wrap")))
+        val noBioOutcome = noBioRepo.create(VaultCrypto.newRecoveryCode(), sealBiometric = false)
         assertEquals(BiometricSealOutcome.NotAttempted, noBioOutcome)
         val noBioDecision = VaultAuthFlow.decideAfterCreate(
             sealOutcome = noBioOutcome,

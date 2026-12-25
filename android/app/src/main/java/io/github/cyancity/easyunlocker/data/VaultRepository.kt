@@ -20,6 +20,10 @@ import java.util.UUID
 data class VaultExport(val blob: String, val wrap: String, val replaceToken: String)
 
 const val VAULT_FILE_CORRUPTED = "密码库文件损坏"
+const val RECOVERY_OR_CORRUPT_MESSAGE = "恢复码不对，或密码库文件已损坏"
+const val IMPORT_RECOVERY_OR_CORRUPT_MESSAGE = "恢复码不对，或备份文件已损坏"
+const val WRAP_UNLOCK_MISMATCH_MESSAGE = "这个密码或指纹打不开当前密码库，请改用恢复码解锁"
+const val VAULT_ALREADY_EXISTS_MESSAGE = "密码库已存在，不能覆盖新建"
 const val IMPORT_COMMITTED_MESSAGE = "已导入，请用新库的恢复码重新解锁"
 const val CREATE_COMMITTED_MESSAGE = "已创建，请用新库的恢复码重新解锁"
 
@@ -130,6 +134,14 @@ class VaultRepository internal constructor(
     @Volatile
     private var recoveredImportCommittedFlag = false
 
+    /** 当前内存里的钥匙是不是靠恢复码打开的；只用于判定「旧密码包钥匙与当前库不同」时允许重设密码。 */
+    @Volatile
+    private var unlockedViaRecovery = false
+
+    /** 坏标记被隔离后无法确认旧密码包是否属于当前库：重设/清除密码前不外传密码包。 */
+    @Volatile
+    private var exportWrapBlocked = false
+
     init {
         cleanupStaleVaultAndMarkerTemps()
         recoverImportMarkerOnStartup()
@@ -197,6 +209,21 @@ class VaultRepository internal constructor(
     internal var beforeImportMarkerWriteForTest: ((String) -> Unit)? = null
     /** 单测钩子：删导入标记（默认 file.delete）；返回 false 或删完仍存在都算删不掉。 */
     internal var deleteImportMarkerForTest: ((File) -> Boolean)? = null
+    /** 单测钩子：读导入标记（默认 readText）；抛异常模拟读不出，返回坏内容模拟内容损坏。 */
+    internal var readImportMarkerForTest: ((File) -> String)? = null
+    /** 单测钩子：隔离坏标记（默认 markerFile.renameTo(target)）；返回 false 模拟隔离失败。 */
+    internal var quarantineImportMarkerForTest: ((File, File) -> Boolean)? = null
+    /** 单测钩子：打开/导入库实际解密之前被调；可抛 OutOfMemoryError 验证 OOM 不被报成文件损坏。 */
+    internal var beforeVaultDecryptForTest: (() -> Unit)? = null
+
+    private sealed interface MarkerLoad {
+        data object Absent : MarkerLoad
+        data class Valid(val marker: ImportMarker) : MarkerLoad
+        /** 文件读得到但内容坏了：改名隔离。 */
+        data class Corrupt(val error: Throwable) : MarkerLoad
+        /** 文件读不出：可能是有效的 committed 标记，保留不动，下次再试。 */
+        data class Unreadable(val error: Throwable) : MarkerLoad
+    }
 
     /** 当前盘上 vault.eu1 的只读校验材料（一次性解析，多份旧文件逐份核对时复用）。 */
     private class RecoveryVerifyTarget(
@@ -425,6 +452,7 @@ class VaultRepository internal constructor(
         cache = null
         unlockEpoch++
         onboardingPasswordAllowed = false
+        unlockedViaRecovery = false
     }
 
     /** 持锁时的当前钥匙副本、解锁代次与 password.wrap 内容摘要：锁外算新包用，算完再回锁内核对。 */
@@ -432,12 +460,13 @@ class VaultRepository internal constructor(
         val epoch: Long,
         val keyCopy: ByteArray,
         val wrapDigest: String?,
+        val unlockedViaRecovery: Boolean,
     )
 
     @Synchronized
     private fun beginPasswordCommit(): PasswordCommitStart {
         val k = key ?: error("库已上锁，请先解锁")
-        return PasswordCommitStart(unlockEpoch, k.copyOf(), passwordWrap.contentDigest())
+        return PasswordCommitStart(unlockEpoch, k.copyOf(), passwordWrap.contentDigest(), unlockedViaRecovery)
     }
 
     /**
@@ -457,6 +486,8 @@ class VaultRepository internal constructor(
         passwordWrap.writeContent(preparedContent)
         passwordClearedHere = false
         onboardingPasswordAllowed = false
+        exportWrapBlocked = false
+        clearQuarantinedMarkers()
         return true
     }
 
@@ -469,6 +500,7 @@ class VaultRepository internal constructor(
 
     @Synchronized
     fun create(recoveryCode: String, sealBiometric: Boolean = true): BiometricSealOutcome {
+        if (file.exists()) throw IllegalStateException(VAULT_ALREADY_EXISTS_MESSAGE)
         finalizeImportMarkerBeforeSave()
         val salt = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
         val recovery = VaultCrypto.normalizeRecovery(recoveryCode)
@@ -504,15 +536,33 @@ class VaultRepository internal constructor(
     }
 
     fun unlock(recoveryCode: String) {
+        finalizeImportMarkerForAccess()
         val derived = unlockFromRecovery(recoveryCode)
-        openWithDerived(derived, allowOnboardingIfNoPassword = true, wrongKeyMessage = "恢复码不对")
+        openWithDerived(
+            derived,
+            allowOnboardingIfNoPassword = true,
+            wrongKeyMessage = RECOVERY_OR_CORRUPT_MESSAGE,
+            unlockedViaRecovery = true,
+        )
     }
 
     fun unlockWithFingerprint() {
+        val hadWrap = wrap.hasWrap()
+        finalizeImportMarkerForAccess()
         if (wrap.hasWrap()) {
-            openWithDerived(wrap.unwrap(), allowOnboardingIfNoPassword = false)
+            val derived = try {
+                wrap.unwrap()
+            } catch (e: Exception) {
+                throw IllegalArgumentException(WRAP_UNLOCK_MISMATCH_MESSAGE)
+            }
+            openWithDerived(
+                derived,
+                allowOnboardingIfNoPassword = false,
+                wrongKeyMessage = WRAP_UNLOCK_MISMATCH_MESSAGE,
+            )
             return
         }
+        if (hadWrap) throw IllegalArgumentException(WRAP_UNLOCK_MISMATCH_MESSAGE)
         error("还没有指纹封存，请用恢复码或解锁密码解锁一次")
     }
 
@@ -594,7 +644,10 @@ class VaultRepository internal constructor(
                 throw IllegalArgumentException(WRONG_OLD_PASSWORD)
             }
             try {
-                if (!java.security.MessageDigest.isEqual(unwrapped, start.keyCopy)) {
+                val sameKey = java.security.MessageDigest.isEqual(unwrapped, start.keyCopy)
+                // 导入换库后旧密码包清不掉、或坏标记留包时，旧密码可能仍能解开旧包，
+                // 但解出的钥匙不属于已用恢复码打开的当前库：验明旧密码后允许重设为当前库的密码包。
+                if (!sameKey && !start.unlockedViaRecovery) {
                     throw IllegalArgumentException(WRONG_OLD_PASSWORD)
                 }
             } finally {
@@ -640,6 +693,8 @@ class VaultRepository internal constructor(
                 passwordWrap.clear()
                 passwordClearedHere = true
                 onboardingPasswordAllowed = false
+                exportWrapBlocked = false
+                clearQuarantinedMarkers()
                 true
             }
         } finally {
@@ -744,18 +799,31 @@ class VaultRepository internal constructor(
         passwordWrap.clear()
         passwordClearedHere = true
         onboardingPasswordAllowed = false
+        exportWrapBlocked = false
+        clearQuarantinedMarkers()
         return true
     }
 
     fun passwordClearedExplicitly(): Boolean = passwordClearedHere
 
     fun unlockWithPassword(password: String) {
+        val hadWrap = passwordWrap.hasWrap()
+        finalizeImportMarkerForAccess()
+        if (!passwordWrap.hasWrap()) {
+            if (hadWrap) throw IllegalArgumentException(WRAP_UNLOCK_MISMATCH_MESSAGE)
+            error("密码不对")
+        }
         val derived = try {
             passwordWrap.unwrap(password)
         } catch (e: Exception) {
+            if (!passwordWrap.hasWrap()) throw IllegalArgumentException(WRAP_UNLOCK_MISMATCH_MESSAGE)
             error("密码不对")
         }
-        openWithDerived(derived, allowOnboardingIfNoPassword = false)
+        openWithDerived(
+            derived,
+            allowOnboardingIfNoPassword = false,
+            wrongKeyMessage = WRAP_UNLOCK_MISMATCH_MESSAGE,
+        )
     }
 
     /**
@@ -790,6 +858,7 @@ class VaultRepository internal constructor(
         derived: ByteArray,
         allowOnboardingIfNoPassword: Boolean,
         wrongKeyMessage: String? = null,
+        unlockedViaRecovery: Boolean = false,
     ) {
         val parsed = try {
             readFile()
@@ -799,39 +868,58 @@ class VaultRepository internal constructor(
         }
         val nonce = try {
             VaultCrypto.unb64(parsed.nonce)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             derived.fill(0)
             throw VaultFileCorruptedException()
+        } catch (e: Error) {
+            derived.fill(0)
+            throw e
         }
         val ciphertext = try {
             VaultCrypto.unb64(parsed.ciphertext)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             derived.fill(0)
             throw VaultFileCorruptedException()
+        } catch (e: Error) {
+            derived.fill(0)
+            throw e
         }
         val plain = try {
+            beforeVaultDecryptForTest?.invoke()
             VaultCrypto.decryptVault(derived, nonce, ciphertext)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             derived.fill(0)
             if (wrongKeyMessage != null) throw IllegalArgumentException(wrongKeyMessage)
             throw VaultFileCorruptedException()
+        } catch (e: Error) {
+            derived.fill(0)
+            throw e
         }
         var decoded = try {
             VaultCodec.decodePlain(String(plain, Charsets.UTF_8))
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             derived.fill(0)
             throw VaultFileCorruptedException()
+        } catch (e: Error) {
+            derived.fill(0)
+            throw e
         } finally {
             plain.fill(0)
         }
         key?.fill(0)
         key = derived
         unlockEpoch++
+        this.unlockedViaRecovery = unlockedViaRecovery
         onboardingPasswordAllowed = allowOnboardingIfNoPassword && !passwordWrap.hasWrap()
         // 老库没有 vault_id：解锁时补一个并落盘，之后配对就能声明租户。
+        // 补写失败不挡本次打开，条目不丢；内存里先带上新 id，下次解锁或保存再补写。
         if (decoded.vaultId.isBlank()) {
             decoded = decoded.copy(vaultId = UUID.randomUUID().toString())
-            save(decoded)
+            try {
+                save(decoded)
+            } catch (e: Exception) {
+                // 落盘失败留待下次 unlock/save 重试，仍用内存里的完整条目打开。
+            }
         }
         cache = decoded
     }
@@ -978,7 +1066,7 @@ class VaultRepository internal constructor(
         if (!file.exists()) throw VaultFileCorruptedException()
         val raw = try {
             file.readBytes()
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         val parsed = parseVaultFileOrThrow(String(raw, Charsets.UTF_8))
@@ -991,15 +1079,16 @@ class VaultRepository internal constructor(
     @Synchronized
     fun exportIfUnlocked(): VaultExport? {
         val k = key ?: return null
+        finalizeImportMarkerForAccess()
         if (!file.exists()) return null
         val raw = try {
             file.readText()
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         val parsed = parseVaultFileOrThrow(raw)
         validateDecryptWithKey(k, parsed)
-        return VaultExport(raw, passwordWrap.wrapJson(), vaultReplaceToken)
+        return VaultExport(raw, passwordWrapForExport(), vaultReplaceToken)
     }
 
     fun exportPayloadIfUnlocked(): Pair<String, String>? =
@@ -1014,6 +1103,7 @@ class VaultRepository internal constructor(
     fun mergeRemote(blob: String): RemoteMerge {
         val k = key ?: return RemoteMerge.Locked
         val local = cache ?: return RemoteMerge.Locked
+        finalizeImportMarkerForAccess()
         val token = vaultReplaceToken
         val remote = try {
             decryptBlob(k, blob)
@@ -1028,7 +1118,7 @@ class VaultRepository internal constructor(
         if (localChanged) save(merged.result, notifySaved = false)
         val snapshotRaw = try {
             file.readText()
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         // 本地快照不合格必须抛错（VaultSync 归为 Failed），不能返回 Rejected 被当成网关库解不开/可覆盖。
@@ -1038,7 +1128,7 @@ class VaultRepository internal constructor(
             stats = merged.stats,
             localChanged = localChanged,
             remoteBehind = !VaultMerger.sameContent(merged.result, remote),
-            snapshot = snapshotRaw to passwordWrap.wrapJson(),
+            snapshot = snapshotRaw to passwordWrapForExport(),
             replaceToken = token,
         )
     }
@@ -1053,8 +1143,12 @@ class VaultRepository internal constructor(
         }
     }
 
-    /** password.wrap 原文（密文 JSON），桌面端同步解锁用；没设密码时给空串。 */
-    fun passwordWrapJson(): String = passwordWrap.wrapJson()
+    /** password.wrap 原文（密文 JSON），桌面端同步解锁用；没设密码或导入标记未收尾时给空串。 */
+    fun passwordWrapJson(): String = passwordWrapForExport()
+
+    /** 导入标记没清完、或坏标记被隔离后无法确认密码包归属时，绝不把本机密码包带出去。 */
+    private fun passwordWrapForExport(): String =
+        if (markerFile.exists() || exportWrapBlocked || hasQuarantinedMarker()) "" else passwordWrap.wrapJson()
 
     /**
      * 每次落盘完成后的回调（静默 vault 同步挂在上面）。
@@ -1066,7 +1160,7 @@ class VaultRepository internal constructor(
     fun importBytes(raw: ByteArray, recoveryCode: String) {
         finalizeImportMarkerBeforeSave()
         val rawText = String(raw, Charsets.UTF_8)
-        val parsed = VaultCodec.parseFile(rawText)
+        val parsed = parseVaultFileOrThrow(rawText)
         val recovery = VaultCrypto.normalizeRecovery(recoveryCode)
         val derived = try {
             VaultCrypto.deriveKey(recovery, VaultCrypto.unb64(parsed.salt), parsed.ops, parsed.memKiB)
@@ -1086,14 +1180,21 @@ class VaultRepository internal constructor(
             throw e
         }
         val plain = try {
+            beforeVaultDecryptForTest?.invoke()
             VaultCrypto.decryptVault(derived, nonce, ciphertext)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
+            derived.fill(0)
+            throw IllegalArgumentException(IMPORT_RECOVERY_OR_CORRUPT_MESSAGE)
+        } catch (e: Error) {
             derived.fill(0)
             throw e
         }
         val decoded = try {
             VaultCodec.decodePlain(String(plain, Charsets.UTF_8))
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
+            derived.fill(0)
+            throw IllegalArgumentException(IMPORT_RECOVERY_OR_CORRUPT_MESSAGE)
+        } catch (e: Error) {
             derived.fill(0)
             throw e
         } finally {
@@ -1162,7 +1263,10 @@ class VaultRepository internal constructor(
             val cleaned = cleanupOldImportAuth(pendingMarker)
             if (cleaned) {
                 // 删标记失败不抛错：保留 committed 标记，下次启动/保存前只按旧包哈希继续清，不误删新密码包。
-                tryDeleteImportMarker()
+                if (tryDeleteImportMarker()) {
+                    exportWrapBlocked = false
+                    clearQuarantinedMarkers()
+                }
             }
         } catch (e: Throwable) {
             if (!renamed) {
@@ -1186,7 +1290,7 @@ class VaultRepository internal constructor(
         if (!file.exists()) throw IllegalStateException("密码库文件不存在，无法保存")
         val raw = try {
             file.readText()
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         val parsed = parseVaultFileOrThrow(raw)
@@ -1230,7 +1334,7 @@ class VaultRepository internal constructor(
         if (!file.exists()) throw VaultFileCorruptedException()
         val raw = try {
             file.readText()
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         return parseVaultFileOrThrow(raw)
@@ -1240,7 +1344,7 @@ class VaultRepository internal constructor(
         if (raw.isBlank()) throw VaultFileCorruptedException()
         val parsed = try {
             VaultCodec.parseFile(raw)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         if (parsed.salt.isBlank() || parsed.nonce.isBlank() || parsed.ciphertext.isBlank() ||
@@ -1250,17 +1354,17 @@ class VaultRepository internal constructor(
         }
         val salt = try {
             VaultCrypto.unb64(parsed.salt)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         val nonce = try {
             VaultCrypto.unb64(parsed.nonce)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         val ciphertext = try {
             VaultCrypto.unb64(parsed.ciphertext)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         if (salt.isEmpty() || nonce.isEmpty() || ciphertext.size <= 16) throw VaultFileCorruptedException()
@@ -1274,13 +1378,13 @@ class VaultRepository internal constructor(
                 VaultCrypto.unb64(parsed.nonce),
                 VaultCrypto.unb64(parsed.ciphertext),
             )
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         }
         try {
             // 本地库兼容老数据，宽松解码即可；只要 GCM 能验证密文属于当前钥匙且明文是合法库。
             VaultCodec.decodePlain(String(plain, Charsets.UTF_8), strict = false)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             throw VaultFileCorruptedException()
         } finally {
             plain.fill(0)
@@ -1374,9 +1478,46 @@ class VaultRepository internal constructor(
         return ok
     }
 
-    private fun loadImportMarker(): ImportMarker? {
-        if (!markerFile.exists()) return null
-        return runCatching { ImportMarker.parse(markerFile.readText()) }.getOrNull()
+    private fun loadImportMarkerState(): MarkerLoad {
+        if (!markerFile.exists()) return MarkerLoad.Absent
+        val raw = try {
+            readImportMarkerForTest?.invoke(markerFile) ?: markerFile.readText()
+        } catch (e: Exception) {
+            return MarkerLoad.Unreadable(e)
+        }
+        return try {
+            MarkerLoad.Valid(ImportMarker.parse(raw))
+        } catch (e: Exception) {
+            MarkerLoad.Corrupt(e)
+        }
+    }
+
+    /** 内容损坏的标记改名隔离，不删除证据；隔离后无法确认旧包归属，先抑制密码包外传。 */
+    private fun quarantineCorruptImportMarker(): Boolean {
+        exportWrapBlocked = true
+        if (!markerFile.exists()) return true
+        val dir = markerFile.absoluteFile.parentFile ?: filesDir
+        val target = File(dir, "$IMPORT_MARKER_QUARANTINE_PREFIX${System.currentTimeMillis()}.bad")
+        val moved = runCatching {
+            val hook = quarantineImportMarkerForTest
+            if (hook != null) hook(markerFile, target) else markerFile.renameTo(target)
+        }.getOrDefault(false)
+        if (moved && !markerFile.exists()) {
+            syncDirBestEffort(dir)
+            return true
+        }
+        return false
+    }
+
+    private fun hasQuarantinedMarker(): Boolean =
+        filesDir.listFiles().orEmpty().any { it.isFile && it.name.startsWith(IMPORT_MARKER_QUARANTINE_PREFIX) }
+
+    private fun clearQuarantinedMarkers() {
+        runCatching {
+            filesDir.listFiles().orEmpty().forEach { f ->
+                if (f.isFile && f.name.startsWith(IMPORT_MARKER_QUARANTINE_PREFIX)) runCatching { f.delete() }
+            }
+        }
     }
 
     private fun writeImportMarker(marker: ImportMarker, stage: String) {
@@ -1422,22 +1563,63 @@ class VaultRepository internal constructor(
         return true
     }
 
-    /** save()/create()/importBytes() 写盘前先把残留标记收尾；收尾失败直接抛错，库文件保持原样。 */
-    private fun finalizeImportMarkerBeforeSave() {
-        if (!markerFile.exists()) return
-        val marker = loadImportMarker()
-        if (marker == null) {
-            if (!tryDeleteImportMarker()) throw IllegalStateException("导入收尾未完成，请稍后重试")
-            return
+    /** 解锁/导出/同步前尽力收尾一次残留标记；失败绝不挡住恢复码解锁或同步。 */
+    @Synchronized
+    private fun finalizeImportMarkerForAccess() {
+        try {
+            when (val state = loadImportMarkerState()) {
+                MarkerLoad.Absent -> Unit
+                is MarkerLoad.Corrupt -> { quarantineCorruptImportMarker() }
+                is MarkerLoad.Unreadable -> Unit
+                is MarkerLoad.Valid -> finalizeValidMarkerForAccess(state.marker)
+            }
+        } catch (e: Exception) {
+            // 收尾失败留到下次启动/保存前重试，不挡解锁与同步。
         }
+    }
+
+    private fun finalizeValidMarkerForAccess(marker: ImportMarker) {
+        when (marker.state) {
+            MARKER_STATE_COMMITTED -> {
+                if (cleanupOldImportAuth(marker)) tryDeleteImportMarker()
+            }
+            MARKER_STATE_PENDING -> {
+                val current = currentVaultSha()
+                if (current == marker.newVaultSha) {
+                    // 改名已成功，只是没来得及写 committed；补写失败也按已提交继续清旧包。
+                    runCatching {
+                        writeImportMarker(marker.copy(state = MARKER_STATE_COMMITTED), MARKER_STATE_COMMITTED)
+                    }
+                    if (cleanupOldImportAuth(marker)) tryDeleteImportMarker()
+                } else {
+                    // old 原样保留旧包；新旧都对不上也不动凭证，都只删标记。
+                    tryDeleteImportMarker()
+                }
+            }
+        }
+    }
+
+    /** save()/create()/importBytes() 写盘前先把残留标记收尾；坏标记两种都放行保存、不自动清包。 */
+    private fun finalizeImportMarkerBeforeSave() {
+        when (val state = loadImportMarkerState()) {
+            MarkerLoad.Absent -> return
+            is MarkerLoad.Corrupt -> { quarantineCorruptImportMarker() }
+            is MarkerLoad.Unreadable -> Unit
+            is MarkerLoad.Valid -> finalizeValidMarkerBeforeSave(state.marker)
+        }
+    }
+
+    private fun finalizeValidMarkerBeforeSave(marker: ImportMarker) {
         when (marker.state) {
             MARKER_STATE_COMMITTED -> finalizeCommittedMarker(marker)
             MARKER_STATE_PENDING -> {
                 val current = currentVaultSha()
                 when (current) {
                     marker.newVaultSha -> {
-                        // 改名成功但没来得及改写 committed：按已提交处理。
-                        writeImportMarker(marker.copy(state = MARKER_STATE_COMMITTED), MARKER_STATE_COMMITTED)
+                        // 改名成功但没来得及改写 committed：按已提交收尾；补写失败也继续清旧包。
+                        runCatching {
+                            writeImportMarker(marker.copy(state = MARKER_STATE_COMMITTED), MARKER_STATE_COMMITTED)
+                        }
                         finalizeCommittedMarker(marker)
                     }
                     marker.oldVaultSha -> {
@@ -1467,12 +1649,21 @@ class VaultRepository internal constructor(
 
     /** 启动恢复：只根据标记和当前盘上哈希做幂等清理，绝不碰正在使用的新密码/指纹包。 */
     private fun recoverImportMarkerOnStartup() {
-        if (!markerFile.exists()) return
-        val marker = loadImportMarker()
-        if (marker == null) {
-            tryDeleteImportMarker()
-            return
+        val state = loadImportMarkerState()
+        when (state) {
+            MarkerLoad.Absent -> return
+            is MarkerLoad.Corrupt -> {
+                // 内容坏了改名隔离，不动密码包/指纹包。
+                quarantineCorruptImportMarker()
+                return
+            }
+            is MarkerLoad.Unreadable -> {
+                // 读不出可能只是临时 IO 错误，保留标记下次再试，不删也不清包。
+                return
+            }
+            is MarkerLoad.Valid -> Unit
         }
+        val marker = state.marker
         val current = currentVaultSha()
         when {
             marker.state == MARKER_STATE_COMMITTED -> {
@@ -1597,6 +1788,7 @@ class VaultRepository internal constructor(
         private const val IMPORT_MARKER_NAME = "vault.import.pending"
         private const val VAULT_TMP_PREFIX = "vault.eu1."
         private const val MARKER_TMP_PREFIX = "vault.import.pending."
+        private const val IMPORT_MARKER_QUARANTINE_PREFIX = "vault.import.pending.quarantine-"
         private const val TMP_SUFFIX = ".tmp"
         private const val MARKER_STATE_PENDING = "pending"
         private const val MARKER_STATE_COMMITTED = "committed"

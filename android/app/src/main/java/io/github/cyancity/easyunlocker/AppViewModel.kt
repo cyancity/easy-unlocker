@@ -485,6 +485,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         message = e.message ?: "失败",
                         toast = e.message ?: "失败",
                         loading = false,
+                        // 解锁前按标记收尾可能清掉旧密码包/指纹包，失败提示里也要把界面状态刷新成真实情况。
+                        hasPassword = repo.hasPassword(),
+                        canFingerprint = repo.canFingerprint(),
                     )
                 }
             }
@@ -2510,6 +2513,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             vaultOverwritePrompt = true,
                             vaultOverwriteAvailable = true,
                             items = repo.items(),
+                            hasPassword = repo.hasPassword(),
+                            canFingerprint = repo.canFingerprint(),
                         )
                     } else {
                         pendingOverwriteRequest = null
@@ -2518,6 +2523,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             vaultOverwritePrompt = false,
                             vaultOverwriteAvailable = markerToken != null,
                             items = repo.items(),
+                            hasPassword = repo.hasPassword(),
+                            canFingerprint = repo.canFingerprint(),
                         )
                     }
                     return@post
@@ -2529,6 +2536,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _state.value = _state.value.copy(
                         vaultOverwritePrompt = overwritePrompt,
                         vaultOverwriteAvailable = overwriteAvailable,
+                        hasPassword = repo.hasPassword(),
+                        canFingerprint = repo.canFingerprint(),
                     )
                     return@post
                 }
@@ -2537,6 +2546,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     vaultOverwritePrompt = overwritePrompt,
                     vaultOverwriteAvailable = overwriteAvailable,
                     items = repo.items(),
+                    hasPassword = repo.hasPassword(),
+                    canFingerprint = repo.canFingerprint(),
                 )
             }
         }.start()
