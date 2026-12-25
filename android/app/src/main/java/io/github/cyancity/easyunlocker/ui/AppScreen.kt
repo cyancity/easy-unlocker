@@ -213,6 +213,7 @@ fun AppScreen(
                 LegacyRecoveryNoticeBanner(
                     paths = state.legacyRecoveryFiles,
                     failedPaths = state.legacyRecoveryDeleteFailedPaths,
+                    checking = state.legacyRecoveryChecking,
                     onManage = onOpenLegacyRecovery,
                 )
             }
@@ -518,6 +519,7 @@ fun AppScreen(
                         code = state.legacyRecoveryCodeRevealed,
                         paths = state.legacyRecoveryFiles,
                         failedPaths = state.legacyRecoveryDeleteFailedPaths,
+                        foreignPaths = state.legacyRecoveryForeignPaths,
                         noLockscreenNote = state.legacyRecoveryNoLockscreenNote,
                         onCopy = onCopyRecovery,
                         onExport = onExportRecovery,

@@ -15,8 +15,31 @@ data class RecoveryCleanupResult(
     val removedExternal: Boolean = false,
     val removedInternal: Boolean = false,
     val failedPaths: List<String> = emptyList(),
+    /** 存在但不属于当前库（内容核对不通过）因而没有删除的文件路径。 */
+    val foreignPaths: List<String> = emptyList(),
 ) {
     val removedAny: Boolean get() = removedExternal || removedInternal
+}
+
+/**
+ * 逐一核对旧明文恢复码文件后的结果：
+ * - [code] 是能解开当前库的那条恢复码（没有则为空串）；
+ * - [verifiedPaths] 是内容匹配且能解当前库的文件；
+ * - [foreignPaths] 是存在但解不开当前库、不属于当前库的文件。
+ * toString 只给路径与数量，避免日志意外带出恢复码明文。
+ */
+class LegacyRecoveryVerificationResult internal constructor(
+    val code: String,
+    val verifiedPaths: List<String>,
+    val foreignPaths: List<String>,
+) {
+    val hasLegacyFiles: Boolean get() = verifiedPaths.isNotEmpty() || foreignPaths.isNotEmpty()
+    val hasVerifiedCode: Boolean get() = code.isNotEmpty()
+    val hasForeignFiles: Boolean get() = foreignPaths.isNotEmpty()
+    val allPaths: List<String> get() = verifiedPaths + foreignPaths
+
+    override fun toString(): String =
+        "LegacyRecoveryVerificationResult(verified=${verifiedPaths.size}, foreign=${foreignPaths.size})"
 }
 
 enum class LegacyRecoveryAccess {
@@ -108,6 +131,21 @@ object RecoveryStorage {
         return null
     }
 
+    /** 清零并删除单个旧明文恢复码文件；返回是否已删除（权限不足时文件留下并返回 false）。 */
+    fun wipeAndDeleteLegacyFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile) return false
+        runCatching {
+            val len = file.length().coerceAtLeast(64L).coerceAtMost(1024L * 1024L).toInt()
+            RandomAccessFile(file, "rw").use { raf ->
+                raf.seek(0L)
+                raf.write(ByteArray(len))
+                raf.fd.sync()
+            }
+        }
+        val deleted = runCatching { file.delete() }.getOrDefault(false)
+        return deleted || !file.exists()
+    }
+
     fun purgeLegacyPlaintextFiles(internalDir: File, externalDocsDir: File?): RecoveryCleanupResult {
         val status = inspectLegacyPlaintextFiles(internalDir, externalDocsDir)
         var removedExternal = false
@@ -116,20 +154,12 @@ object RecoveryStorage {
 
         fun wipeAndDelete(file: File): Boolean {
             if (!file.exists() || !file.isFile) return false
-            runCatching {
-                val len = file.length().coerceAtLeast(64L).coerceAtMost(1024L * 1024L).toInt()
-                RandomAccessFile(file, "rw").use { raf ->
-                    raf.seek(0L)
-                    raf.write(ByteArray(len))
-                    raf.fd.sync()
-                }
-            }
-            val deleted = runCatching { file.delete() }.getOrDefault(false)
+            val deleted = wipeAndDeleteLegacyFile(file)
             if (!deleted && file.exists()) {
                 failed += file.path
                 return false
             }
-            return true
+            return deleted
         }
 
         status.externalFiles.forEach { if (wipeAndDelete(it)) removedExternal = true }

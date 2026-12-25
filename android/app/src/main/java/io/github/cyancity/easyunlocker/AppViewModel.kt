@@ -33,6 +33,7 @@ import io.github.cyancity.easyunlocker.data.JoinRequest
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryChallenge
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryVaultAuthKind
+import io.github.cyancity.easyunlocker.data.LegacyRecoveryVerificationResult
 import io.github.cyancity.easyunlocker.data.OnboardingSource
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.Pairing
@@ -118,6 +119,7 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     diskWriteEvents = emptyList(),
     legacyRecoverySheetOpen = false,
     legacyRecoveryCodeRevealed = "",
+    legacyRecoveryForeignPaths = emptyList(),
     legacyRecoveryAuthPromptOpen = false,
     legacyRecoveryAuthError = "",
     legacyRecoveryAuthBusy = false,
@@ -169,6 +171,8 @@ data class UiState(
     val biometricSealRequestId: Int = 0,
     val onboardingSource: OnboardingSource = OnboardingSource.CREATE,
     val legacyRecoveryFiles: List<String> = emptyList(),
+    /** 盘上存在但不属于当前库（内容解不开当前库）的旧恢复码文件路径；只提示，不删除。 */
+    val legacyRecoveryForeignPaths: List<String> = emptyList(),
     val legacyRecoveryDeleteFailedPaths: List<String> = emptyList(),
     val legacyRecoverySheetOpen: Boolean = false,
     val legacyRecoveryCodeRevealed: String = "",
@@ -297,6 +301,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val challenge: LegacyRecoveryChallenge,
         val kind: LegacyRecoveryVaultAuthKind,
         val lockGen: Int,
+        val seq: Long,
     )
 
     private sealed interface PasswordOsAction {
@@ -487,8 +492,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 给界面用的当前系统锁屏三态（锁着没密码没指纹时的本机认证分支）。 */
     internal fun deviceCredentialStatusNow(): DeviceCredentialStatus = deviceCredentialStatus()
 
-    /** 已解锁且有密码：打开“验证旧密码 / 强指纹”小弹层。 */
+    /** 已解锁且有密码：打开“验证旧密码 / 强指纹”小弹层。核对中不重复打开。 */
     fun promptLegacyRecoveryAuth() {
+        if (_state.value.legacyRecoveryChecking) return
         if (!repo.isUnlocked() || !repo.hasPassword()) return
         clearPendingLegacyRecoveryAuth()
         legacyRecoveryReqSeq.incrementAndGet()
@@ -504,11 +510,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun closeLegacyRecoveryAuthPrompt() {
         clearPendingLegacyRecoveryAuth()
         legacyRecoveryReqSeq.incrementAndGet()
-        if (!_state.value.legacyRecoveryAuthPromptOpen && _state.value.legacyRecoveryAuthError.isBlank() && !_state.value.legacyRecoveryAuthBusy) return
+        if (!_state.value.legacyRecoveryAuthPromptOpen && _state.value.legacyRecoveryAuthError.isBlank() && !_state.value.legacyRecoveryAuthBusy && !_state.value.legacyRecoveryChecking) return
         _state.value = _state.value.copy(
             legacyRecoveryAuthPromptOpen = false,
             legacyRecoveryAuthError = "",
             legacyRecoveryAuthBusy = false,
+            legacyRecoveryChecking = false,
         )
     }
 
@@ -519,13 +526,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun failLegacyAuth(message: String) {
         if (_state.value.legacyRecoveryAuthPromptOpen) {
-            _state.value = _state.value.copy(legacyRecoveryAuthError = message, legacyRecoveryAuthBusy = false)
+            _state.value = _state.value.copy(
+                legacyRecoveryAuthError = message,
+                legacyRecoveryAuthBusy = false,
+                legacyRecoveryChecking = false,
+            )
         } else {
-            toast(message)
+            _state.value = _state.value.copy(legacyRecoveryChecking = false, toast = message)
         }
     }
 
-    /** 验旧密码后打开旧恢复码弹层；旧密码明文只经过本方法的参数，不进 state。 */
+    /** 旧恢复码验身类型与当前库状态是否仍匹配（后台核对回来、落地前再核一次）。 */
+    private fun legacyRecoveryStateMatches(kind: LegacyRecoveryVaultAuthKind): Boolean = when (kind) {
+        LegacyRecoveryVaultAuthKind.OLD_PASSWORD,
+        LegacyRecoveryVaultAuthKind.STRONG_BIOMETRIC -> repo.isUnlocked() && repo.hasPassword()
+        LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL -> repo.isUnlocked() && !repo.hasPassword()
+        LegacyRecoveryVaultAuthKind.LOCAL_AUTH -> !repo.isUnlocked() && !repo.hasPassword() && !repo.canFingerprint()
+    }
+
+    /** 验旧密码后，在后台逐份核对旧恢复码是否属于当前库再打开弹层；旧密码明文不进 state。 */
     fun submitLegacyRecoveryOldPassword(oldPassword: String) {
         if (!repo.isUnlocked() || !repo.hasPassword()) {
             failLegacyAuth("请先用解锁密码或指纹解锁保险库，解锁后再查看旧恢复码")
@@ -551,6 +570,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 challenge = challenge,
                 kind = LegacyRecoveryVaultAuthKind.OLD_PASSWORD,
                 lockGen = gen,
+                seq = seq,
             )
         }
         _state.value = _state.value.copy(legacyRecoveryAuthError = "", legacyRecoveryAuthBusy = true)
@@ -559,20 +579,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             synchronized(pendingLegacyAuthLock) {
                 if (pendingLegacyRecoveryAuth?.id == id) pendingLegacyRecoveryAuth = null
             }
-            main.post {
+            main.post outer@{
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get()) ||
                     legacyRecoveryReqSeq.get() != seq
-                ) return@post
+                ) return@outer
                 if (!verified) {
                     failLegacyAuth("旧密码不对，请再试一次")
-                    return@post
+                    return@outer
                 }
                 _state.value = _state.value.copy(
                     legacyRecoveryAuthPromptOpen = false,
                     legacyRecoveryAuthError = "",
                     legacyRecoveryAuthBusy = false,
+                    legacyRecoveryChecking = true,
                 )
-                openLegacyRecoveryAfterVerifiedAuth(noLockscreenNote = false)
+                bg {
+                    val result = runCatching { repo.readVerifiedLegacyRecoveryForCurrentVault() }.getOrNull()
+                    main.post inner@{
+                        val stillSame = lockGen.get() == gen &&
+                            legacyRecoveryReqSeq.get() == seq &&
+                            repo.isUnlocked() &&
+                            repo.hasPassword()
+                        if (!stillSame) {
+                            if (lockGen.get() == gen && legacyRecoveryReqSeq.get() == seq) {
+                                _state.value = _state.value.copy(legacyRecoveryChecking = false)
+                            }
+                            return@inner
+                        }
+                        if (result == null) {
+                            _state.value = _state.value.copy(
+                                legacyRecoveryChecking = false,
+                                toast = "暂时无法核对旧恢复码，请稍后再试",
+                            )
+                            return@inner
+                        }
+                        landVerifiedLegacyRecovery(result, noLockscreenNote = false)
+                    }
+                }
             }
         }
     }
@@ -589,6 +632,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 发起系统认证一次性凭证（强指纹 / 已解锁无密码的系统锁屏 / 锁着时的本机认证）。 */
     fun startLegacyRecoverySystemAuth(kind: LegacyRecoveryVaultAuthKind): Long? {
+        if (_state.value.legacyRecoveryChecking) return null
         clearPendingLegacyRecoveryAuth()
         val challenge = runCatching { repo.issueLegacyRecoveryChallenge(kind) }.getOrElse { err ->
             failLegacyAuth(err.message ?: "当前状态不能发起验证")
@@ -596,17 +640,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val id = legacyRecoveryAuthSeq.incrementAndGet()
         val gen = lockGen.get()
-        legacyRecoveryReqSeq.incrementAndGet()
+        val seq = legacyRecoveryReqSeq.incrementAndGet()
         synchronized(pendingLegacyAuthLock) {
-            pendingLegacyRecoveryAuth = PendingLegacyRecoveryAuth(id, challenge, kind, gen)
+            pendingLegacyRecoveryAuth = PendingLegacyRecoveryAuth(id, challenge, kind, gen, seq)
         }
         _state.value = _state.value.copy(legacyRecoveryAuthError = "")
         return id
     }
 
     /**
-     * 系统认证回调后消费一次性凭证并由仓库读取旧恢复码。
-     * 不信任外部 via 字符串：凭证类型、仓库实例与解锁代次都在仓库锁内核对。
+     * 系统认证回调后消费一次性凭证，并在后台逐份核对旧恢复码属于当前库后读取。
+     * 不信任外部 via 字符串：凭证类型、仓库实例、解锁代次、请求序号与库状态都会核对。
      * 只有“锁着且没密码没指纹”的老路径允许在设备没有系统锁屏时按现状放行并带说明。
      */
     internal fun confirmLegacyRecoverySystemAuth(requestId: Long, systemAuthPassed: Boolean) {
@@ -616,11 +660,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             pendingLegacyRecoveryAuth = null
             cur
         }
-        if (pending.lockGen != lockGen.get()) {
+        if (pending.lockGen != lockGen.get() ||
+            legacyRecoveryReqSeq.get() != pending.seq ||
+            !legacyRecoveryStateMatches(pending.kind)
+        ) {
             pending.challenge.consumed = true
             return
         }
         val requirePassed = pending.kind != LegacyRecoveryVaultAuthKind.LOCAL_AUTH
+        if (!requirePassed || systemAuthPassed) {
+            _state.value = _state.value.copy(legacyRecoveryChecking = true)
+        }
         bg {
             val ok = runCatching {
                 repo.consumeLegacyRecoveryChallenge(
@@ -629,31 +679,58 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     systemAuthPassed = systemAuthPassed,
                 )
             }.getOrDefault(false)
-            main.post {
-                if (pending.lockGen != lockGen.get()) return@post
-                if (!ok || (requirePassed && !systemAuthPassed)) {
+            if (!ok || (requirePassed && !systemAuthPassed)) {
+                main.post {
+                    if (pending.lockGen != lockGen.get() ||
+                        legacyRecoveryReqSeq.get() != pending.seq ||
+                        !legacyRecoveryStateMatches(pending.kind)
+                    ) return@post
                     failLegacyAuth("身份验证未通过，无法查看旧恢复码")
+                }
+                return@bg
+            }
+            val result = runCatching { repo.readVerifiedLegacyRecoveryForCurrentVault() }.getOrNull()
+            main.post {
+                val stillSame = pending.lockGen == lockGen.get() &&
+                    legacyRecoveryReqSeq.get() == pending.seq &&
+                    legacyRecoveryStateMatches(pending.kind)
+                if (!stillSame) {
+                    if (pending.lockGen == lockGen.get() && legacyRecoveryReqSeq.get() == pending.seq) {
+                        _state.value = _state.value.copy(legacyRecoveryChecking = false)
+                    }
                     return@post
                 }
-                _state.value = _state.value.copy(
-                    legacyRecoveryAuthPromptOpen = false,
-                    legacyRecoveryAuthError = "",
-                    legacyRecoveryAuthBusy = false,
-                )
-                openLegacyRecoveryAfterVerifiedAuth(noLockscreenNote = !systemAuthPassed)
+                if (result == null) {
+                    _state.value = _state.value.copy(
+                        legacyRecoveryChecking = false,
+                        legacyRecoveryAuthBusy = false,
+                        toast = "暂时无法核对旧恢复码，请稍后再试",
+                    )
+                    return@post
+                }
+                landVerifiedLegacyRecovery(result, noLockscreenNote = !systemAuthPassed)
             }
         }
     }
 
     fun cancelLegacyRecoveryAuth(requestId: Long? = null, message: String = "") {
-        clearPendingLegacyRecoveryAuth(onlyIfId = requestId)
+        val matched = synchronized(pendingLegacyAuthLock) {
+            val cur = pendingLegacyRecoveryAuth
+            val hit = requestId == null || cur?.id == requestId
+            if (hit && cur != null) {
+                cur.challenge.consumed = true
+                pendingLegacyRecoveryAuth = null
+            }
+            hit
+        }
+        if (matched) legacyRecoveryReqSeq.incrementAndGet()
         if (message.isNotBlank()) failLegacyAuth(message)
     }
 
     /**
      * 没密码、系统明确回答没设锁屏（NOT_SET_UP）时，查看旧明文恢复码前的最后一道核对：
-     * 先在后台用当前库文件自己的盐和参数派生、实际解密，确认旧恢复码确实能解开当前这个库；
-     * 解不开就不显示、也不许删（弹层保持关闭，恢复码绝不进 state），只提示「这份旧恢复码不属于当前的库」。
+     * 先在后台用当前库文件自己的盐和参数逐份派生、实际解密，确认旧恢复码确实能解开当前这个库；
+     * 解不开就不显示、也不许删（弹层保持关闭，恢复码绝不进 state），只提示「这份旧恢复码属于以前的库，不属于当前的库」。
      * 系统锁屏状态查询不明（UNKNOWN）时不放行，提示稍后再试。Argon2id 在后台线程跑，回主线程前核对锁库代次与库状态。
      */
     fun openLegacyRecoveryWithoutAuth() {
@@ -677,8 +754,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             legacyRecoveryChecking = true,
         )
         bg {
-            val legacy = repo.inspectLegacyRecoveryFiles()
-            val belongs = if (!legacy.hasLegacyFiles) true else repo.legacyRecoveryBelongsToCurrentVault()
+            val result = runCatching { repo.readVerifiedLegacyRecoveryForCurrentVault() }.getOrNull()
             main.post {
                 val stillSame = lockGen.get() == gen &&
                     legacyRecoveryReqSeq.get() == seq &&
@@ -686,31 +762,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     !repo.hasPassword() &&
                     (unlocked || !repo.canFingerprint())
                 if (!stillSame) {
-                    if (legacyRecoveryReqSeq.get() == seq) {
+                    if (lockGen.get() == gen && legacyRecoveryReqSeq.get() == seq) {
                         _state.value = _state.value.copy(legacyRecoveryChecking = false)
                     }
                     return@post
                 }
-                _state.value = _state.value.copy(legacyRecoveryChecking = false)
-                if (!belongs) {
+                if (result == null) {
                     _state.value = _state.value.copy(
-                        legacyRecoverySheetOpen = false,
-                        legacyRecoveryCodeRevealed = "",
-                        legacyRecoveryNoLockscreenNote = false,
-                        toast = "这份旧恢复码不属于当前的库",
+                        legacyRecoveryChecking = false,
+                        toast = "暂时无法核对旧恢复码，请稍后再试",
                     )
                     return@post
                 }
-                openLegacyRecoveryAfterVerifiedAuth(noLockscreenNote = true)
+                landVerifiedLegacyRecovery(result, noLockscreenNote = true)
             }
         }
     }
 
-    private fun openLegacyRecoveryAfterVerifiedAuth(noLockscreenNote: Boolean) {
-        val legacy = repo.inspectLegacyRecoveryFiles()
-        if (!legacy.hasLegacyFiles) {
+    /** 所有查看入口共同的结果落地：只显示能解开当前库的那条，核对不通过的文件只提示、不显示也不删。 */
+    private fun landVerifiedLegacyRecovery(result: LegacyRecoveryVerificationResult, noLockscreenNote: Boolean) {
+        if (!result.hasLegacyFiles) {
             _state.value = _state.value.copy(
                 legacyRecoveryFiles = emptyList(),
+                legacyRecoveryForeignPaths = emptyList(),
                 legacyRecoveryDeleteFailedPaths = emptyList(),
                 legacyRecoverySheetOpen = false,
                 legacyRecoveryCodeRevealed = "",
@@ -723,10 +797,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
             return
         }
-        val code = repo.readLegacyRecoveryAfterVerifiedAccess().orEmpty()
-        _state.value = _state.value.copy(
-            legacyRecoveryFiles = legacy.displayPaths,
-            legacyRecoveryCodeRevealed = code,
+        if (!result.hasVerifiedCode) {
+            _state.value = _state.value.copy(
+                legacyRecoveryFiles = result.allPaths,
+                legacyRecoveryForeignPaths = result.foreignPaths,
+                legacyRecoveryDeleteFailedPaths = emptyList(),
+                legacyRecoverySheetOpen = false,
+                legacyRecoveryCodeRevealed = "",
+                legacyRecoveryNoLockscreenNote = false,
+                legacyRecoveryAuthPromptOpen = false,
+                legacyRecoveryAuthError = "",
+                legacyRecoveryAuthBusy = false,
+                legacyRecoveryChecking = false,
+                toast = "这份旧恢复码属于以前的库，不属于当前的库",
+            )
+            return
+        }
+        val next = _state.value.copy(
+            legacyRecoveryFiles = result.allPaths,
+            legacyRecoveryForeignPaths = result.foreignPaths,
+            legacyRecoveryDeleteFailedPaths = emptyList(),
+            legacyRecoveryCodeRevealed = result.code,
             legacyRecoveryNoLockscreenNote = noLockscreenNote,
             legacyRecoveryAuthPromptOpen = false,
             legacyRecoveryAuthError = "",
@@ -734,40 +825,77 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             legacyRecoveryChecking = false,
             legacyRecoverySheetOpen = true,
         )
+        _state.value = if (result.hasForeignFiles) {
+            next.copy(toast = "有旧恢复码文件不属于当前的库，未删除，请核对后手动处理")
+        } else {
+            next
+        }
     }
 
     fun closeLegacyRecoveryMigration() {
         _state.value = _state.value.copy(
             legacyRecoverySheetOpen = false,
             legacyRecoveryCodeRevealed = "",
+            legacyRecoveryForeignPaths = emptyList(),
             legacyRecoveryNoLockscreenNote = false,
         )
     }
 
-    /** 只有验身通过后打开的旧恢复码弹层里才能确认删除；不允许绕过验身直接清盘。 */
+    /**
+     * 只有验身并核对通过后打开的旧恢复码弹层里才能确认删除；不允许绕过验身直接清盘。
+     * 逐文件重新核对：只删内容匹配且能解开当前库的文件，不属于当前库或删除失败的文件留在盘上并提示。
+     */
     fun confirmDeleteLegacyRecoveryFiles() {
         if (!_state.value.legacyRecoverySheetOpen) {
             toast("请先验证身份并查看旧恢复码")
             return
         }
-        val result = repo.deleteLegacyRecoveryFiles()
-        val remaining = repo.inspectLegacyRecoveryFiles()
-        val failed = (result.failedPaths + remaining.displayPaths).distinct()
-        if (failed.isEmpty()) {
-            _state.value = _state.value.copy(
-                legacyRecoveryFiles = emptyList(),
-                legacyRecoveryDeleteFailedPaths = emptyList(),
-                legacyRecoverySheetOpen = false,
-                legacyRecoveryCodeRevealed = "",
-                legacyRecoveryNoLockscreenNote = false,
-                toast = "旧版明文恢复码文件已清零删除",
-            )
-        } else {
-            _state.value = _state.value.copy(
-                legacyRecoveryFiles = remaining.displayPaths,
-                legacyRecoveryDeleteFailedPaths = failed,
-                toast = "部分旧恢复码文件删除失败，请按提示路径手动删除",
-            )
+        if (_state.value.legacyRecoveryChecking) return
+        val gen = lockGen.get()
+        val seq = legacyRecoveryReqSeq.get()
+        _state.value = _state.value.copy(legacyRecoveryChecking = true)
+        bg {
+            val result = runCatching { repo.deleteLegacyRecoveryFiles() }.getOrNull()
+            val remaining = repo.inspectLegacyRecoveryFiles()
+            main.post {
+                if (lockGen.get() != gen || legacyRecoveryReqSeq.get() != seq) return@post
+                if (result == null) {
+                    _state.value = _state.value.copy(
+                        legacyRecoveryChecking = false,
+                        toast = "清理旧恢复码文件失败，请稍后重试",
+                    )
+                    return@post
+                }
+                val remainingPaths = remaining.displayPaths
+                val foreign = result.foreignPaths.distinct()
+                val failed = (result.failedPaths + remainingPaths.filter { it !in foreign }).distinct()
+                if (failed.isEmpty() && foreign.isEmpty()) {
+                    _state.value = _state.value.copy(
+                        legacyRecoveryFiles = emptyList(),
+                        legacyRecoveryForeignPaths = emptyList(),
+                        legacyRecoveryDeleteFailedPaths = emptyList(),
+                        legacyRecoverySheetOpen = false,
+                        legacyRecoveryCodeRevealed = "",
+                        legacyRecoveryNoLockscreenNote = false,
+                        legacyRecoveryChecking = false,
+                        toast = "旧版明文恢复码文件已清零删除",
+                    )
+                } else {
+                    val note = when {
+                        failed.isNotEmpty() && foreign.isNotEmpty() ->
+                            "部分旧恢复码文件删除失败，请按提示路径手动删除；有旧恢复码文件不属于当前的库，未删除，请核对后手动处理"
+                        failed.isNotEmpty() -> "部分旧恢复码文件删除失败，请按提示路径手动删除"
+                        else -> "有旧恢复码文件不属于当前的库，未删除，请核对后手动处理"
+                    }
+                    _state.value = _state.value.copy(
+                        legacyRecoveryFiles = remainingPaths,
+                        legacyRecoveryForeignPaths = foreign,
+                        legacyRecoveryDeleteFailedPaths = failed,
+                        legacyRecoveryChecking = false,
+                        toast = note,
+                    )
+                }
+            }
         }
     }
 
@@ -1032,7 +1160,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         if (!ok) return@fold
                         openVault(Screen.Vault)
                         _state.value = _state.value.copy(
-                            hasPassword = true,
+                            hasPassword = repo.hasPassword(),
                             canFingerprint = hasBio,
                             toast = if (hasBio) "保险库已就绪：已启用指纹和解锁密码" else "解锁密码已设置（可随时开启指纹封存）",
                         )
@@ -1143,13 +1271,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 密码已真的写盘成功：不再看弹层序号或锁库代次，如实提示并更新 hasPassword、收掉弹层、清错误/busy。
-     * 已锁库时弹层早已被锁库清理收掉，这里只落地提示与 hasPassword，绝不把解锁态的东西写回来。
+     * 密码已真的写盘成功：如实提示并按仓库实际状态更新 hasPassword。
+     * 只有仍解锁、还是发起这次请求的那个弹层（代次与弹层序号都没变且弹层仍开着）才关闭弹层并清 error/busy；
+     * 用户已经关掉/新开了弹层、或中途锁库时，绝不动新弹层的状态，提示照常给。
      */
-    private fun landPasswordWriteSuccess(toast: String, hasPassword: Boolean) {
+    private fun landPasswordWriteSuccess(gen: Int, seq: Long, toast: String) {
+        val currentHasPassword = repo.hasPassword()
+        val sameSheet = lockGen.get() == gen &&
+            passwordSheetReqSeq.get() == seq &&
+            _state.value.passwordSheetOpen
+        if (!sameSheet) {
+            _state.value = _state.value.copy(
+                hasPassword = currentHasPassword,
+                toast = toast,
+            )
+            return
+        }
         clearPendingPasswordOsAuth()
         _state.value = _state.value.copy(
-            hasPassword = hasPassword,
+            hasPassword = currentHasPassword,
             passwordSheetOpen = false,
             passwordSheetError = "",
             passwordSheetBusy = false,
@@ -1216,7 +1356,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }
                             return@fold
                         }
-                        landPasswordWriteSuccess("解锁密码已更新", hasPassword = true)
+                        landPasswordWriteSuccess(gen, seq, "解锁密码已更新")
                     },
                     onFailure = { err ->
                         landPasswordWriteFailure(gen, seq, err.message ?: VaultRepository.WRONG_OLD_PASSWORD)
@@ -1267,7 +1407,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }
                             return@fold
                         }
-                        landPasswordWriteSuccess("解锁密码已清除", hasPassword = false)
+                        landPasswordWriteSuccess(gen, seq, "解锁密码已清除")
                     },
                     onFailure = { err ->
                         landPasswordWriteFailure(gen, seq, err.message ?: VaultRepository.WRONG_OLD_PASSWORD)
@@ -1321,7 +1461,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }
                             return@fold
                         }
-                        landPasswordWriteSuccess("解锁密码已设置", hasPassword = true)
+                        landPasswordWriteSuccess(gen, seq, "解锁密码已设置")
                     },
                     onFailure = { err ->
                         landPasswordWriteFailure(gen, seq, err.message ?: VaultRepository.WRONG_RECOVERY_CODE)
@@ -1464,12 +1604,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         val cleared = pending.action is PasswordOsAction.Clear
                         landPasswordWriteSuccess(
+                            gen = gen,
+                            seq = seq,
                             toast = when {
                                 cleared -> "解锁密码已清除"
                                 hadPassword -> "解锁密码已更新"
                                 else -> "解锁密码已设置"
                             },
-                            hasPassword = !cleared,
                         )
                     },
                     onFailure = { err ->

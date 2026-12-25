@@ -1,14 +1,15 @@
 package io.github.cyancity.easyunlocker.data
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
 import androidx.biometric.BiometricManager
 
 /**
  * 系统锁屏/生物识别可用性的三态结果：
- * - [AVAILABLE]：系统明确回答可以用（BIOMETRIC_SUCCESS）；
- * - [NOT_SET_UP]：系统明确回答没设锁屏（BIOMETRIC_ERROR_NONE_ENROLLED）；
- * - [UNKNOWN]：其余错误码、状态不明或查询抛异常——绝不能当成「没锁屏」放行。
+ * - [AVAILABLE]：系统明确有锁屏且 canAuthenticate 返回 BIOMETRIC_SUCCESS；
+ * - [NOT_SET_UP]：KeyguardManager.isDeviceSecure 明确为 false（没设系统锁屏）；
+ * - [UNKNOWN]：取不到系统服务、查询抛异常、isDeviceSecure=true 但 canAuthenticate 未成功——绝不能当成「没锁屏」放行。
  */
 enum class DeviceCredentialStatus {
     AVAILABLE,
@@ -47,23 +48,57 @@ object BiometricCheck {
         false
     }
 
-    /** 把系统 canAuthenticate 的返回码归成三态：只有明确「没设锁屏」才算 NOT_SET_UP。 */
-    fun deviceCredentialStatusFrom(code: Int): DeviceCredentialStatus = when (code) {
-        BiometricManager.BIOMETRIC_SUCCESS -> DeviceCredentialStatus.AVAILABLE
-        BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> DeviceCredentialStatus.NOT_SET_UP
-        else -> DeviceCredentialStatus.UNKNOWN
+    /**
+     * 把 KeyguardManager.isDeviceSecure 的结果和 canAuthenticate 返回码归成三态。
+     *
+     * 安卓 12 起平台 PreAuthInfo 的返回顺序变了：没设 PIN/锁屏的设备上 canAuthenticate 可能回
+     * BIOMETRIC_ERROR_HW_UNAVAILABLE(1) 或 BIOMETRIC_ERROR_NO_HARDWARE(12)，只看返回码会误判成 UNKNOWN
+     * 而一直提示「请稍后再试」。所以先看 KeyguardManager.isDeviceSecure：
+     * - 明确 false：没设系统锁屏，直接 NOT_SET_UP（不管 canAuthenticate 回什么错误码）；
+     * - true：确实有锁屏，再要求 canAuthenticate 明确成功（BIOMETRIC_SUCCESS）才 AVAILABLE，其余都 UNKNOWN；
+     * - null（取不到系统服务）或抛错：UNKNOWN，绝不当成没锁屏（fail-closed）。
+     */
+    fun deviceCredentialStatusFrom(
+        keyguardSecure: Boolean?,
+        canAuthenticateResult: Int,
+    ): DeviceCredentialStatus = when (keyguardSecure) {
+        false -> DeviceCredentialStatus.NOT_SET_UP
+        true -> if (canAuthenticateResult == BiometricManager.BIOMETRIC_SUCCESS) {
+            DeviceCredentialStatus.AVAILABLE
+        } else {
+            DeviceCredentialStatus.UNKNOWN
+        }
+        null -> DeviceCredentialStatus.UNKNOWN
     }
 
-    /** 三态查询：查询本身抛异常也归为 UNKNOWN，不当成没锁屏。 */
-    fun deviceCredentialStatusOf(query: () -> Int): DeviceCredentialStatus = try {
-        deviceCredentialStatusFrom(query())
+    /** 三态查询：先问 isDeviceSecure；查询本身抛异常也归为 UNKNOWN，不当成没锁屏。 */
+    fun deviceCredentialStatusOf(
+        keyguardSecure: () -> Boolean?,
+        query: () -> Int,
+    ): DeviceCredentialStatus = try {
+        when (val secure = keyguardSecure()) {
+            false -> DeviceCredentialStatus.NOT_SET_UP
+            null -> DeviceCredentialStatus.UNKNOWN
+            true -> deviceCredentialStatusFrom(secure, query())
+        }
     } catch (e: Exception) {
         DeviceCredentialStatus.UNKNOWN
     }
 
     /** 系统锁屏/生物识别认证的三态可用性；报错或状态不明都是 UNKNOWN（fail-closed）。 */
-    fun deviceCredentialStatus(context: Context): DeviceCredentialStatus =
-        deviceCredentialStatusOf { BiometricManager.from(context).canAuthenticate(deviceCredentialAuthenticators()) }
+    fun deviceCredentialStatus(context: Context): DeviceCredentialStatus {
+        val keyguardSecure = try {
+            val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            keyguard?.isDeviceSecure
+        } catch (e: Exception) {
+            null
+        }
+        if (keyguardSecure != true) return deviceCredentialStatusFrom(keyguardSecure, 0)
+        return deviceCredentialStatusOf(
+            keyguardSecure = { true },
+            query = { BiometricManager.from(context).canAuthenticate(deviceCredentialAuthenticators()) },
+        )
+    }
 
     /** 是否开启了可用的系统锁屏/生物识别认证；查不了按未开启处理（fail-closed，回退到恢复码）。 */
     fun deviceCredentialAvailable(context: Context): Boolean =

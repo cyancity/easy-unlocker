@@ -131,32 +131,45 @@ class VaultRepository internal constructor(
     /** 单测钩子：新包已算好、回锁内提交之前被调（不持仓库锁），用来复现「算完还没提交时取消/锁库」。 */
     internal var preparedWrapGateForTest: (() -> Unit)? = null
 
-    /**
-     * 只读校验：这份恢复码能不能解开当前盘上的 vault.eu1（用库文件自己的盐、参数派生后实际解密）。
-     * 用于「没密码、没锁屏直接查看旧明文恢复码」前核对旧恢复码确实属于当前库，不写任何文件、不改库状态；
-     * 库文件不存在、格式不对或解不开都返回 false。Argon2id 耗时，别在主线程调。派生钥匙与明文用完清零。
-     */
-    fun verifyRecoveryCodeForCurrentVault(code: String): Boolean {
-        if (!file.exists()) return false
-        val parsed = runCatching { readFile() }.getOrNull() ?: return false
+    /** 当前盘上 vault.eu1 的只读校验材料（一次性解析，多份旧文件逐份核对时复用）。 */
+    private class RecoveryVerifyTarget(
+        val salt: ByteArray,
+        val ops: Int,
+        val memKiB: Int,
+        val nonce: ByteArray,
+        val ciphertext: ByteArray,
+    )
+
+    private fun loadRecoveryVerifyTarget(): RecoveryVerifyTarget? {
+        if (!file.exists()) return null
+        val parsed = runCatching { readFile() }.getOrNull() ?: return null
+        return runCatching {
+            RecoveryVerifyTarget(
+                salt = VaultCrypto.unb64(parsed.salt),
+                ops = parsed.ops,
+                memKiB = parsed.memKiB,
+                nonce = VaultCrypto.unb64(parsed.nonce),
+                ciphertext = VaultCrypto.unb64(parsed.ciphertext),
+            )
+        }.getOrNull()
+    }
+
+    /** 用当前库文件自己的盐和参数派生后实际解密；派生钥匙与明文用完清零，只读。 */
+    private fun codeUnlocksVault(target: RecoveryVerifyTarget, code: String): Boolean {
         val recovery = try {
             VaultCrypto.normalizeRecovery(code)
         } catch (e: Exception) {
             return false
         }
         val derived = try {
-            VaultCrypto.deriveKey(recovery, VaultCrypto.unb64(parsed.salt), parsed.ops, parsed.memKiB)
+            VaultCrypto.deriveKey(recovery, target.salt, target.ops, target.memKiB)
         } catch (e: Exception) {
             return false
         } finally {
             recovery.fill(0)
         }
         return try {
-            val plain = VaultCrypto.decryptVault(
-                derived,
-                VaultCrypto.unb64(parsed.nonce),
-                VaultCrypto.unb64(parsed.ciphertext),
-            )
+            val plain = VaultCrypto.decryptVault(derived, target.nonce, target.ciphertext)
             plain.fill(0)
             true
         } catch (e: Exception) {
@@ -164,6 +177,16 @@ class VaultRepository internal constructor(
         } finally {
             derived.fill(0)
         }
+    }
+
+    /**
+     * 只读校验：这份恢复码能不能解开当前盘上的 vault.eu1（用库文件自己的盐、参数派生后实际解密）。
+     * 用于核对旧恢复码确实属于当前库，不写任何文件、不改库状态；
+     * 库文件不存在、格式不对或解不开都返回 false。Argon2id 耗时，别在主线程调。派生钥匙与明文用完清零。
+     */
+    fun verifyRecoveryCodeForCurrentVault(code: String): Boolean {
+        val target = loadRecoveryVerifyTarget() ?: return false
+        return codeUnlocksVault(target, code)
     }
 
     /**
@@ -253,21 +276,80 @@ class VaultRepository internal constructor(
         }
     }
 
-    /** 仅在已通过上述一次性凭证验证后由仓库自身读取旧明文恢复码；仓库外请走验证流程。 */
-    internal fun readLegacyRecoveryAfterVerifiedAccess(): String? =
-        RecoveryStorage.readLegacyPlaintextRecovery(filesDir, externalDocsDir)
-
     /**
-     * 只读核对：盘上旧明文恢复码文件里的恢复码能不能解开当前 vault.eu1。
-     * 用于「没密码、没锁屏直接查看旧明文恢复码」前确认它确实属于当前库；明文不离开仓库、不写任何文件。
+     * 读出旧明文恢复码并逐一核对是否属于当前库，所有查看入口（旧密码/强指纹/系统锁屏/无锁屏直接放行）
+     * 都只经这个方法拿恢复码：
+     * - 每份文件（external 与 internal）都单独用当前库文件自己的盐和参数实际解密验证，不能只看第一份；
+     * - 返回能解开当前库的那条恢复码，以及核对通过和核对不通过（不属于当前库）的文件路径；
+     * - 打开/导出旧恢复码前必须用这个结果判断，解不开的文件不许显示也不许删除；
+     * - 只读不写盘，不碰库状态；派生钥匙与明文用完清零。Argon2id 耗时，别在主线程调。
      */
-    fun legacyRecoveryBelongsToCurrentVault(): Boolean {
-        val code = RecoveryStorage.readLegacyPlaintextRecovery(filesDir, externalDocsDir) ?: return false
-        return verifyRecoveryCodeForCurrentVault(code)
+    fun readVerifiedLegacyRecoveryForCurrentVault(): LegacyRecoveryVerificationResult {
+        val status = inspectLegacyRecoveryFiles()
+        if (!status.hasLegacyFiles) return LegacyRecoveryVerificationResult("", emptyList(), emptyList())
+        val target = loadRecoveryVerifyTarget()
+        val verifiedPaths = mutableListOf<String>()
+        val foreignPaths = mutableListOf<String>()
+        var verifiedCode = ""
+        for (f in status.externalFiles + status.internalFiles) {
+            val code = runCatching { f.readText().trim() }.getOrNull().orEmpty()
+            val belongs = target != null && code.isNotEmpty() && codeUnlocksVault(target, code)
+            if (belongs) {
+                verifiedPaths += f.path
+                if (verifiedCode.isEmpty()) verifiedCode = code
+            } else {
+                foreignPaths += f.path
+            }
+        }
+        return LegacyRecoveryVerificationResult(verifiedCode, verifiedPaths, foreignPaths)
     }
 
-    fun deleteLegacyRecoveryFiles(): RecoveryCleanupResult =
-        RecoveryStorage.purgeLegacyPlaintextFiles(filesDir, externalDocsDir)
+    /** 仅在已通过验身与归属核对后由仓库自身给出属于当前库的旧恢复码；仓库外请走验证流程。 */
+    internal fun readLegacyRecoveryAfterVerifiedAccess(): String? =
+        readVerifiedLegacyRecoveryForCurrentVault().code.takeIf { it.isNotEmpty() }
+
+    /**
+     * 只读核对：盘上任一旧明文恢复码文件里是否有能解开当前 vault.eu1 的恢复码。
+     * 明文不离开仓库、不写任何文件。
+     */
+    fun legacyRecoveryBelongsToCurrentVault(): Boolean =
+        readVerifiedLegacyRecoveryForCurrentVault().hasVerifiedCode
+
+    /**
+     * 按文件逐一核对后删除旧明文恢复码：只有内容匹配且真能解开当前库的文件才清零删除；
+     * 不属于当前库的文件原样保留并列入 [RecoveryCleanupResult.foreignPaths]。
+     */
+    fun deleteLegacyRecoveryFiles(): RecoveryCleanupResult {
+        val status = inspectLegacyRecoveryFiles()
+        val target = loadRecoveryVerifyTarget()
+        var removedExternal = false
+        var removedInternal = false
+        val failed = mutableListOf<String>()
+        val foreign = mutableListOf<String>()
+
+        fun handle(file: File, external: Boolean) {
+            val code = runCatching { file.readText().trim() }.getOrNull().orEmpty()
+            val belongs = target != null && code.isNotEmpty() && codeUnlocksVault(target, code)
+            if (!belongs) {
+                foreign += file.path
+                return
+            }
+            if (RecoveryStorage.wipeAndDeleteLegacyFile(file)) {
+                if (external) removedExternal = true else removedInternal = true
+            } else if (file.exists()) {
+                failed += file.path
+            }
+        }
+
+        status.externalFiles.forEach { handle(it, external = true) }
+        status.internalFiles.forEach { handle(it, external = false) }
+        return RecoveryCleanupResult(
+            removedExternal = removedExternal,
+            removedInternal = removedInternal,
+            failedPaths = failed,
+            foreignPaths = foreign,
+        )
+    }
 
     @Synchronized
     fun lock() {

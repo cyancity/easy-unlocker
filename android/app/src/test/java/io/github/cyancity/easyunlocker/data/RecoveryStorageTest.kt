@@ -363,21 +363,42 @@ class RecoveryStorageTest {
 
     @Test
     fun deviceCredentialStatusIsThreeStateAndNeverTreatsErrorsAsNoLockscreen() {
-        // 只有系统明确回答「没设锁屏」才是 NOT_SET_UP；其余错误码、状态不明和抛异常都是 UNKNOWN。
-        assertEquals(DeviceCredentialStatus.AVAILABLE, BiometricCheck.deviceCredentialStatusFrom(0))
-        assertEquals(DeviceCredentialStatus.NOT_SET_UP, BiometricCheck.deviceCredentialStatusFrom(11))
-        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(1)) // HW_UNAVAILABLE
-        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(12)) // NO_HARDWARE
-        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(15)) // SECURITY_UPDATE_REQUIRED
-        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(-1)) // STATUS_UNKNOWN
-        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(-2)) // UNSUPPORTED
-        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(999))
-        assertEquals(DeviceCredentialStatus.AVAILABLE, BiometricCheck.deviceCredentialStatusOf { 0 })
-        assertEquals(DeviceCredentialStatus.NOT_SET_UP, BiometricCheck.deviceCredentialStatusOf { 11 })
-        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusOf { 1 })
+        // 没设锁屏（isDeviceSecure=false）：不管 canAuthenticate 回 1/12（安卓 12 PreAuthInfo 顺序变化）还是别的，都是 NOT_SET_UP。
+        for (code in listOf(0, 1, 11, 12, 15, -1, -2, 999)) {
+            assertEquals(
+                "isDeviceSecure=false code=$code",
+                DeviceCredentialStatus.NOT_SET_UP,
+                BiometricCheck.deviceCredentialStatusFrom(keyguardSecure = false, canAuthenticateResult = code),
+            )
+        }
+        // 明确有锁屏（isDeviceSecure=true）：只有 canAuthenticate 成功才 AVAILABLE，其余错误码/不明都是 UNKNOWN（fail-closed）。
+        assertEquals(DeviceCredentialStatus.AVAILABLE, BiometricCheck.deviceCredentialStatusFrom(true, 0))
+        for (code in listOf(1, 11, 12, 15, -1, -2, 999)) {
+            assertEquals(
+                "isDeviceSecure=true code=$code",
+                DeviceCredentialStatus.UNKNOWN,
+                BiometricCheck.deviceCredentialStatusFrom(true, code),
+            )
+        }
+        // 取不到 KeyguardManager（null）绝不当成没锁屏。
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(null, 0))
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(null, 11))
+        // 三态查询：keyguard 明确 false 时直接 NOT_SET_UP（不看 canAuthenticate 错误码 1/12）。
+        assertEquals(DeviceCredentialStatus.NOT_SET_UP, BiometricCheck.deviceCredentialStatusOf({ false }, { 1 }))
+        assertEquals(DeviceCredentialStatus.NOT_SET_UP, BiometricCheck.deviceCredentialStatusOf({ false }, { 12 }))
+        // keyguard=true：canAuthenticate 成功才 AVAILABLE，失败/抛异常都是 UNKNOWN。
+        assertEquals(DeviceCredentialStatus.AVAILABLE, BiometricCheck.deviceCredentialStatusOf({ true }, { 0 }))
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusOf({ true }, { 11 }))
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusOf({ true }, { 1 }))
         assertEquals(
             DeviceCredentialStatus.UNKNOWN,
-            BiometricCheck.deviceCredentialStatusOf { throw IllegalStateException("系统服务异常") },
+            BiometricCheck.deviceCredentialStatusOf({ true }, { throw IllegalStateException("系统服务异常") }),
+        )
+        // KeyguardManager 服务取不到（null）或查询本身抛异常：都归 UNKNOWN。
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusOf({ null }, { 0 }))
+        assertEquals(
+            DeviceCredentialStatus.UNKNOWN,
+            BiometricCheck.deviceCredentialStatusOf({ throw IllegalStateException("取不到锁屏服务") }, { 0 }),
         )
     }
 }

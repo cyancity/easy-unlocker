@@ -959,7 +959,7 @@ class PasswordChangeSecurityTest {
         assertEquals(LegacyRecoveryAccess.ALLOW_DIRECT, vm.legacyRecoveryAccess())
         vm.openLegacyRecoveryWithoutAuth()
         awaitUntil("不属于当前库：提示且不打开弹层") {
-            vm.state.value.toast == "这份旧恢复码不属于当前的库" && !vm.state.value.legacyRecoveryChecking
+            vm.state.value.toast == "这份旧恢复码属于以前的库，不属于当前的库" && !vm.state.value.legacyRecoveryChecking
         }
         assertFalse(vm.state.value.legacyRecoverySheetOpen)
         assertTrue(vm.state.value.legacyRecoveryCodeRevealed.isEmpty())
@@ -974,7 +974,7 @@ class PasswordChangeSecurityTest {
         assertFalse(repo.isUnlocked())
         vm.openLegacyRecoveryWithoutAuth()
         awaitUntil("锁着时不属于当前库：提示且不打开弹层") {
-            vm.state.value.toast == "这份旧恢复码不属于当前的库" && !vm.state.value.legacyRecoveryChecking
+            vm.state.value.toast == "这份旧恢复码属于以前的库，不属于当前的库" && !vm.state.value.legacyRecoveryChecking
         }
         assertFalse(vm.state.value.legacyRecoverySheetOpen)
         assertTrue(vm.state.value.legacyRecoveryCodeRevealed.isEmpty())
@@ -987,7 +987,7 @@ class PasswordChangeSecurityTest {
         awaitUntil("用 B 的恢复码解锁回到库") { repo.isUnlocked() && vm.state.value.screen != Screen.Unlock }
         vm.openLegacyRecoveryWithoutAuth()
         awaitUntil("已解锁时不属于当前库：提示且不打开弹层") {
-            vm.state.value.toast == "这份旧恢复码不属于当前的库" && !vm.state.value.legacyRecoveryChecking
+            vm.state.value.toast == "这份旧恢复码属于以前的库，不属于当前的库" && !vm.state.value.legacyRecoveryChecking
         }
         assertFalse(vm.state.value.legacyRecoverySheetOpen)
         assertTrue(vm.state.value.legacyRecoveryCodeRevealed.isEmpty())

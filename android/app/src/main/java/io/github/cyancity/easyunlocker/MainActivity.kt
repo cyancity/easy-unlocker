@@ -201,36 +201,38 @@ class MainActivity : FragmentActivity() {
                         saveRecovery.launch("easy-unlocker-recovery.txt")
                     },
                     onOpenLegacyRecovery = {
-                        when (vm.legacyRecoveryAccess()) {
-                            // 已解锁且有密码：必须先验旧密码或强指纹，不再因为“已解锁”直接放行。
-                            LegacyRecoveryAccess.REQUIRE_OLD_PASSWORD_OR_BIOMETRIC -> vm.promptLegacyRecoveryAuth()
-                            // 已解锁且没密码：先过系统锁屏（device credential）认证。
-                            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL -> startLegacyRecoverySystemAuth(
-                                LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL,
-                                title = "验证系统锁屏以查看旧恢复码",
-                                requireBiometric = false,
-                                passedVia = { via -> via == ApprovalPolicy.VIA_BIOMETRIC || via == ApprovalPolicy.VIA_DEVICE_CREDENTIAL },
-                            )
-                            // 没有可用系统认证才维持现状：直接放行并显示无锁屏说明。
-                            LegacyRecoveryAccess.ALLOW_DIRECT -> vm.openLegacyRecoveryWithoutAuth()
-                            LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK ->
-                                vm.toast("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")
-                            LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH -> {
-                                when (vm.deviceCredentialStatusNow()) {
-                                    DeviceCredentialStatus.AVAILABLE -> startLegacyRecoverySystemAuth(
-                                        LegacyRecoveryVaultAuthKind.LOCAL_AUTH,
-                                        title = "验证本人以查看旧恢复码",
-                                        requireBiometric = false,
-                                        passedVia = { via -> via == ApprovalPolicy.VIA_BIOMETRIC || via == ApprovalPolicy.VIA_DEVICE_CREDENTIAL },
-                                    )
-                                    // 锁着、没密码、没指纹、设备明确没设锁屏：先核对旧恢复码属于当前库再放行并带说明。
-                                    DeviceCredentialStatus.NOT_SET_UP -> vm.openLegacyRecoveryWithoutAuth()
-                                    // 锁屏状态查询报错/不明：不当成没锁屏，提示稍后再试。
-                                    DeviceCredentialStatus.UNKNOWN -> vm.toast("暂时无法确认系统锁屏状态，请稍后再试")
+                        if (!vm.state.value.legacyRecoveryChecking) {
+                            when (vm.legacyRecoveryAccess()) {
+                                // 已解锁且有密码：必须先验旧密码或强指纹，不再因为“已解锁”直接放行。
+                                LegacyRecoveryAccess.REQUIRE_OLD_PASSWORD_OR_BIOMETRIC -> vm.promptLegacyRecoveryAuth()
+                                // 已解锁且没密码：先过系统锁屏（device credential）认证。
+                                LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL -> startLegacyRecoverySystemAuth(
+                                    LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL,
+                                    title = "验证系统锁屏以查看旧恢复码",
+                                    requireBiometric = false,
+                                    passedVia = { via -> via == ApprovalPolicy.VIA_BIOMETRIC || via == ApprovalPolicy.VIA_DEVICE_CREDENTIAL },
+                                )
+                                // 没有可用系统认证才维持现状：直接放行并显示无锁屏说明。
+                                LegacyRecoveryAccess.ALLOW_DIRECT -> vm.openLegacyRecoveryWithoutAuth()
+                                LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK ->
+                                    vm.toast("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")
+                                LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH -> {
+                                    when (vm.deviceCredentialStatusNow()) {
+                                        DeviceCredentialStatus.AVAILABLE -> startLegacyRecoverySystemAuth(
+                                            LegacyRecoveryVaultAuthKind.LOCAL_AUTH,
+                                            title = "验证本人以查看旧恢复码",
+                                            requireBiometric = false,
+                                            passedVia = { via -> via == ApprovalPolicy.VIA_BIOMETRIC || via == ApprovalPolicy.VIA_DEVICE_CREDENTIAL },
+                                        )
+                                        // 锁着、没密码、没指纹、设备明确没设锁屏：先核对旧恢复码属于当前库再放行并带说明。
+                                        DeviceCredentialStatus.NOT_SET_UP -> vm.openLegacyRecoveryWithoutAuth()
+                                        // 锁屏状态查询报错/不明：不当成没锁屏，提示稍后再试。
+                                        DeviceCredentialStatus.UNKNOWN -> vm.toast("暂时无法确认系统锁屏状态，请稍后再试")
+                                    }
                                 }
+                                LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL_CHECK_FAILED ->
+                                    vm.toast("暂时无法确认系统锁屏状态，请稍后再试")
                             }
-                            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL_CHECK_FAILED ->
-                                vm.toast("暂时无法确认系统锁屏状态，请稍后再试")
                         }
                     },
                     onCloseLegacyRecovery = vm::closeLegacyRecoveryMigration,
@@ -651,7 +653,7 @@ class MainActivity : FragmentActivity() {
         requireBiometric: Boolean,
         passedVia: (String) -> Boolean,
     ) {
-        if (authenticating) return
+        if (authenticating || vm.state.value.legacyRecoveryChecking) return
         val requestId = vm.startLegacyRecoverySystemAuth(kind) ?: return
         confirmBiometric(
             title = title,
