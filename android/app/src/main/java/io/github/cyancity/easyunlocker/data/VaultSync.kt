@@ -22,16 +22,17 @@ interface VaultRemote {
     fun upload(blob: String, wrap: String, expectedRev: Long?): VaultPush
 }
 
-/** VaultRepository.mergeRemote 的结果。 */
+/** VaultRepository.mergeRemote 的结果。replaceToken = 这次合并在 repo 锁内对应的换库令牌。 */
 sealed interface RemoteMerge {
     data object Locked : RemoteMerge
-    data object Rejected : RemoteMerge
+    data class Rejected(val replaceToken: String) : RemoteMerge
     /** snapshot = 合并落盘后在同一把锁里读出的 (vault.eu1, password.wrap)。 */
     data class Merged(
         val stats: MergeStats,
         val localChanged: Boolean,
         val remoteBehind: Boolean,
         val snapshot: Pair<String, String>,
+        val replaceToken: String,
     ) : RemoteMerge
 }
 
@@ -71,14 +72,16 @@ sealed interface SyncResult {
  *
  * 只有新 Broker 报过 rev（有 409 乐观锁兜底）时保存后才直接推；版本未知或老 Broker 一律先拉后推，
  * 手机保存不会盲盖桌面/CLI 刚传的库。409 就重拉重合并，最多再试两轮。
- * 上传前在 repo 锁内确认仍已解锁，锁库后不再外传任何密文。网络失败只报错，本地库不动。
+ * 上传前在 repo 锁内原子取出密文与换库令牌，与本轮开头比对，换库了就重新核对而不是拿新库配旧 rev。
+ * 锁库后不再外传任何密文。网络失败只报错，本地库不动。
  */
-class VaultSyncer(private val repo: VaultRepository) {
+class VaultSyncer(
+    private val repo: VaultRepository,
+    private val markers: VaultReplaceMarkers = MemoryVaultReplaceMarkers(),
+) {
     private var boundTo = ""
     private var rev: RemoteRev = RemoteRev.Unknown
-    private var seenReplaceEpoch = repo.vaultReplaceEpoch()
-    /** 进程里换过库（新建/导入），还没和网关核对或确认覆盖。 */
-    private var localVaultReplaced = false
+    private var seenReplaceToken = repo.vaultReplaceToken()
     /** 已知网关上那份与之等价的 (blob, wrap)；本地没再变就不必再传。 */
     private var lastPushed: Pair<String, String>? = null
     /** 最近从网关拉到的 password.wrap：本机没设密码时原样带回，不把别端设的密码包清掉。 */
@@ -91,16 +94,24 @@ class VaultSyncer(private val repo: VaultRepository) {
     /** 本地落盘后：有 rev 才带 expected_rev 直接推，否则先拉。 */
     @Synchronized
     fun push(remoteKey: String, remote: VaultRemote): SyncResult = guarded(remoteKey) {
-        if (rev !is RemoteRev.Known) sync(remote, CONFLICT_ROUNDS, null) else upload(remote, CONFLICT_ROUNDS, null)
+        val roundToken = adoptReplacementIfChanged()
+        if (rev !is RemoteRev.Known) sync(remote, CONFLICT_ROUNDS, null)
+        else upload(remote, CONFLICT_ROUNDS, null, roundToken)
     }
 
     /**
-     * 用户明确确认「用本机库覆盖网关」后才调用：不再合并，先拉当前版本，再带 expected_rev
-     * 把本机整份密文推上去；并发写入回 409 就重新拉版本再试，不盲盖。
+     * 用户明确确认「用本机库覆盖网关」后才调用：确认绑定当时的网关、换库令牌和待确认标记，
+     * 对不上就作废。不再合并，先拉当前版本，再带 expected_rev 把本机整份密文推上去；
+     * 并发写入回 409 就重新拉版本再试，不盲盖。
      */
     @Synchronized
-    fun overwriteRemote(remoteKey: String, remote: VaultRemote): SyncResult = guarded(remoteKey) {
-        overwrite(remote, CONFLICT_ROUNDS)
+    fun overwriteRemote(
+        remoteKey: String,
+        remote: VaultRemote,
+        expectedReplaceToken: String,
+        expectedMarkerToken: String,
+    ): SyncResult = guarded(remoteKey) {
+        overwrite(remote, CONFLICT_ROUNDS, expectedReplaceToken, expectedMarkerToken)
     }
 
     private fun guarded(remoteKey: String, block: () -> SyncResult): SyncResult {
@@ -110,14 +121,7 @@ class VaultSyncer(private val repo: VaultRepository) {
             lastPushed = null
             remoteWrap = ""
         }
-        val epoch = repo.vaultReplaceEpoch()
-        if (epoch != seenReplaceEpoch) {
-            seenReplaceEpoch = epoch
-            localVaultReplaced = true
-            rev = RemoteRev.Unknown
-            lastPushed = null
-            remoteWrap = ""
-        }
+        adoptReplacementIfChanged()
         return try {
             block()
         } catch (e: BrokerHttpException) {
@@ -127,49 +131,91 @@ class VaultSyncer(private val repo: VaultRepository) {
         }
     }
 
+    /** 发现 repo 换过库：清掉旧版本号/缓存，并给当前网关记一条待确认标记。返回当前令牌。 */
+    private fun adoptReplacementIfChanged(): String {
+        val token = repo.vaultReplaceToken()
+        if (token != seenReplaceToken) {
+            seenReplaceToken = token
+            rev = RemoteRev.Unknown
+            lastPushed = null
+            remoteWrap = ""
+            if (boundTo.isNotEmpty()) markers.markPending(boundTo, token)
+        }
+        return token
+    }
+
     /** carried = 前几轮 409 重试里已合入的条目数，累加后一并报告。 */
     private fun sync(remote: VaultRemote, rounds: Int, carried: MergeStats?): SyncResult {
         if (!repo.isUnlocked()) return SyncResult.Locked
+        val roundToken = adoptReplacementIfChanged()
         return when (val pulled = remote.fetch((rev as? RemoteRev.Known)?.value)) {
-            VaultPull.NotModified -> upload(remote, rounds, carried)
+            VaultPull.NotModified -> {
+                if (repo.vaultReplaceToken() != roundToken) restartSync(remote, rounds, carried)
+                else upload(remote, rounds, carried, roundToken)
+            }
             VaultPull.Missing -> {
-                remoteWrap = ""
-                upload(remote, rounds, carried)
+                if (repo.vaultReplaceToken() != roundToken) restartSync(remote, rounds, carried)
+                else {
+                    remoteWrap = ""
+                    upload(remote, rounds, carried, roundToken)
+                }
             }
             is VaultPull.Fetched -> when (val merged = repo.mergeRemote(pulled.blob)) {
                 RemoteMerge.Locked -> SyncResult.Locked
-                RemoteMerge.Rejected -> {
-                    rev = RemoteRev.Unknown
-                    // 刚换过库时网关上多半还是旧库，解不开不是「别处换了钥匙」，而是等用户
-                    // 决定要不要覆盖；没换过库才沿用原来的拒收 + 远端上锁判定。
-                    if (localVaultReplaced) SyncResult.OverwriteRequired else SyncResult.Rejected
+                is RemoteMerge.Rejected -> {
+                    if (merged.replaceToken != roundToken) {
+                        restartSync(remote, rounds, carried)
+                    } else {
+                        rev = RemoteRev.Unknown
+                        // 刚换过库时网关上多半还是旧库，解不开不是「别处换了钥匙」，而是等用户
+                        // 决定要不要覆盖；没换过库才沿用原来的拒收 + 远端上锁判定。
+                        if (markers.pendingToken(boundTo) != null) SyncResult.OverwriteRequired else SyncResult.Rejected
+                    }
                 }
                 is RemoteMerge.Merged -> {
-                    localVaultReplaced = false
-                    rev = pulled.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
-                    remoteWrap = pulled.wrap
-                    val total = (carried ?: MergeStats()) + merged.stats
-                    val local = outgoing(merged.snapshot)
-                    if (!merged.remoteBehind && local.second == pulled.wrap) {
-                        lastPushed = local
-                        SyncResult.Synced(total)
+                    if (merged.replaceToken != roundToken) {
+                        restartSync(remote, rounds, carried)
                     } else {
-                        upload(remote, rounds, total)
+                        markers.clearPending(boundTo)
+                        rev = pulled.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
+                        remoteWrap = pulled.wrap
+                        val total = (carried ?: MergeStats()) + merged.stats
+                        val local = outgoing(merged.snapshot)
+                        if (!merged.remoteBehind && local.second == pulled.wrap) {
+                            lastPushed = local
+                            SyncResult.Synced(total)
+                        } else {
+                            upload(remote, rounds, total, roundToken)
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun upload(remote: VaultRemote, rounds: Int, carried: MergeStats?): SyncResult {
-        val payload = outgoing(repo.exportPayloadIfUnlocked() ?: return SyncResult.Locked)
+    /** 网络途中换库/合并时换库：丢掉旧 rev，带着新令牌重来，次数耗尽报 Busy。 */
+    private fun restartSync(remote: VaultRemote, rounds: Int, carried: MergeStats?): SyncResult {
+        if (rounds <= 1) return SyncResult.Busy
+        rev = RemoteRev.Unknown
+        lastPushed = null
+        remoteWrap = ""
+        return sync(remote, rounds - 1, carried)
+    }
+
+    private fun upload(remote: VaultRemote, rounds: Int, carried: MergeStats?, roundToken: String): SyncResult {
+        if (!repo.isUnlocked()) return SyncResult.Locked
+        val exported = repo.exportIfUnlocked() ?: return SyncResult.Locked
+        if (exported.replaceToken != roundToken) return restartSync(remote, rounds, carried)
+        val payload = outgoing(exported.blob to exported.wrap)
         if (payload == lastPushed) return done(carried)
         return when (val sent = remote.upload(payload.first, payload.second, (rev as? RemoteRev.Known)?.value)) {
             is VaultPush.Stored -> {
                 rev = sent.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
-                lastPushed = payload
-                remoteWrap = payload.second
-                localVaultReplaced = false
+                if (repo.vaultReplaceToken() == roundToken) {
+                    lastPushed = payload
+                    remoteWrap = payload.second
+                    markers.clearPending(boundTo)
+                }
                 done(carried)
             }
             is VaultPush.Conflict -> {
@@ -179,24 +225,50 @@ class VaultSyncer(private val repo: VaultRepository) {
         }
     }
 
-    private fun overwrite(remote: VaultRemote, rounds: Int): SyncResult {
+    private fun overwrite(
+        remote: VaultRemote,
+        rounds: Int,
+        expectedReplaceToken: String,
+        expectedMarkerToken: String,
+    ): SyncResult {
         if (!repo.isUnlocked()) return SyncResult.Locked
+        val currentToken = adoptReplacementIfChanged()
+        if (currentToken != expectedReplaceToken || markers.pendingToken(boundTo) != expectedMarkerToken) {
+            rev = RemoteRev.Unknown
+            return SyncResult.OverwriteRequired
+        }
         when (val pulled = remote.fetch(null)) {
             VaultPull.Missing, VaultPull.NotModified -> rev = RemoteRev.Unknown
             is VaultPull.Fetched -> rev = pulled.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
         }
-        val payload = outgoing(repo.exportPayloadIfUnlocked() ?: return SyncResult.Locked)
+        val exported = repo.exportIfUnlocked() ?: return SyncResult.Locked
+        if (exported.replaceToken != expectedReplaceToken) {
+            // 用户确认的是当时那份库，中途又换了库：作废这次确认，重新询问。
+            adoptReplacementIfChanged()
+            rev = RemoteRev.Unknown
+            lastPushed = null
+            remoteWrap = ""
+            return SyncResult.OverwriteRequired
+        }
+        val payload = outgoing(exported.blob to exported.wrap)
         return when (val sent = remote.upload(payload.first, payload.second, (rev as? RemoteRev.Known)?.value)) {
             is VaultPush.Stored -> {
                 rev = sent.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
-                lastPushed = payload
-                remoteWrap = payload.second
-                localVaultReplaced = false
-                SyncResult.Synced(MergeStats())
+                if (repo.vaultReplaceToken() == expectedReplaceToken) {
+                    lastPushed = payload
+                    remoteWrap = payload.second
+                    markers.clearPending(boundTo)
+                    SyncResult.Synced(MergeStats())
+                } else {
+                    adoptReplacementIfChanged()
+                    rev = RemoteRev.Unknown
+                    SyncResult.OverwriteRequired
+                }
             }
             is VaultPush.Conflict -> {
                 rev = RemoteRev.Unknown
-                if (rounds <= 1) SyncResult.Busy else overwrite(remote, rounds - 1)
+                if (rounds <= 1) SyncResult.Busy
+                else overwrite(remote, rounds - 1, expectedReplaceToken, expectedMarkerToken)
             }
         }
     }

@@ -125,6 +125,7 @@ fun AppScreen(
     onCancelVaultImport: () -> Unit,
     onConfirmVaultOverwrite: () -> Unit,
     onCancelVaultOverwrite: () -> Unit,
+    onRequestVaultOverwrite: () -> Unit,
     onToggleImport: (Int) -> Unit,
     onToggleAllImport: (List<Int>) -> Unit,
     onConfirmImport: () -> Unit,
@@ -231,7 +232,10 @@ fun AppScreen(
                     onClearError = onClearFormError,
                 )
                 Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
-                Screen.Vault -> VaultPane(state, vaultScroll, onOpenItem, onSyncVault, onLock) { onStartEdit(null) }
+                Screen.Vault -> VaultPane(
+                    state, vaultScroll, onOpenItem, onSyncVault, onLock,
+                    onOverwriteVault = onRequestVaultOverwrite,
+                ) { onStartEdit(null) }
                 Screen.Item -> {
                     if (openItem != null) {
                         ItemPane(
@@ -242,7 +246,10 @@ fun AppScreen(
                             onCopy = onCopy,
                         )
                     } else {
-                        VaultPane(state, vaultScroll, onOpenItem, onSyncVault, onLock) { onStartEdit(null) }
+                        VaultPane(
+                            state, vaultScroll, onOpenItem, onSyncVault, onLock,
+                            onOverwriteVault = onRequestVaultOverwrite,
+                        ) { onStartEdit(null) }
                     }
                 }
                 Screen.Edit -> EditPane(

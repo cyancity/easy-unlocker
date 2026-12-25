@@ -47,6 +47,7 @@ fun VaultPane(
     onOpen: (String) -> Unit,
     onSync: () -> Unit,
     onLock: () -> Unit,
+    onOverwriteVault: () -> Unit,
     onAdd: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
@@ -65,7 +66,7 @@ fun VaultPane(
                 AddBtn(onAdd)
             }
         }
-        if (state.paired) SyncRow(state.vaultSync, onSync)
+        if (state.paired) SyncRow(state.vaultSync, state.vaultOverwriteAvailable, onSync, onOverwriteVault)
         if (state.items.isNotEmpty()) {
             Box(Modifier.padding(horizontal = Dimens.page)) {
                 Field(query, { query = it }, "搜索", mono = false, placeholder = "条目名或别名")
@@ -103,12 +104,23 @@ fun VaultPane(
 }
 
 @Composable
-private fun SyncRow(status: String, onSync: () -> Unit) {
+private fun SyncRow(status: String, showOverwrite: Boolean, onSync: () -> Unit, onOverwrite: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = Dimens.page, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(status.ifBlank { "网关密文库尚未同步" }, color = Tokens.muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+        if (showOverwrite) {
+            Text(
+                "覆盖网关",
+                color = Tokens.dangerText,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(role = Role.Button, onClick = onOverwrite)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        }
         Text(
             "同步",
             color = Tokens.fg,

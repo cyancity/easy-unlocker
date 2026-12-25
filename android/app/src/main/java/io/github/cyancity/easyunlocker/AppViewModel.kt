@@ -44,6 +44,7 @@ import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
 import io.github.cyancity.easyunlocker.data.VaultRepository
 import io.github.cyancity.easyunlocker.data.VaultRemote
+import io.github.cyancity.easyunlocker.data.VaultReplaceMarkers
 import io.github.cyancity.easyunlocker.data.VaultSyncer
 import io.github.cyancity.easyunlocker.data.deviceDate
 import io.github.cyancity.easyunlocker.data.normalizeGatewayUrl
@@ -87,6 +88,9 @@ private const val UNBOUND_REASON = "这台手机在网关上的授权已失效�
 internal fun otherGatewayUnboundReason(names: List<String>): String =
     if (names.isEmpty()) UNBOUND_REASON else "这台手机在网关「${names.joinToString("、")}」上的授权已失效，已上锁"
 
+/** 同步器按「网关 id + 地址」区分网关；换库待确认标记也按这个 key 一网关一条。 */
+internal fun pairingRemoteKey(pairing: Pairing): String = pairing.id + "|" + pairing.url
+
 /**
  * 改自动上锁的那道闸：改严（或选同一档）随时可以；改宽松、包括改回「直到关闭 App」，
  * 必须刚按过指纹（[via] 由界面在指纹通过后传进来）。返回 null = 放行，否则是被拒的提示文案。
@@ -113,6 +117,7 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     joinLinkUrl = "",
     vaultImportPrompt = false,
     vaultOverwritePrompt = false,
+    vaultOverwriteAvailable = false,
     leases = emptyList(),
     diskWriteEvents = emptyList(),
     legacyRecoverySheetOpen = false,
@@ -177,6 +182,8 @@ data class UiState(
     val vaultImportPrompt: Boolean = false,
     /** 导入/新建的另一份库和网关上的对不上，等用户确认是否覆盖网关。 */
     val vaultOverwritePrompt: Boolean = false,
+    /** 同步状态处的手动「覆盖网关」入口：当前网关有待确认的换库标记时显示。 */
+    val vaultOverwriteAvailable: Boolean = false,
     val autoCloseSeconds: Int = 3,
     val autoLock: AutoLockTimeout = AutoLockTimeout.DEFAULT,
     val history: List<HistoryEntry> = emptyList(),
@@ -223,7 +230,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = Prefs(app)
     private val historyStore = HistoryStore(app)
     private val pairingStore = PairingStore(app)
-    private val syncer = VaultSyncer(repo)
+    private val replaceMarkers: VaultReplaceMarkers = PrefsVaultReplaceMarkers(app)
+    private val syncer = VaultSyncer(repo, replaceMarkers)
     private val main = Handler(Looper.getMainLooper())
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
@@ -239,6 +247,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 待导入条目（含明文密码）。只活在内存里，绝不进 UiState / 日志 / 文件。 */
     private var pendingImport: List<ImportCandidate> = emptyList()
+
+    /** 弹层记下的确认对象：网关、当时换库令牌、当时待确认标记；点确认时对不上就作废。 */
+    private data class VaultOverwriteRequest(
+        val remoteKey: String,
+        val replaceToken: String,
+        val markerToken: String,
+    )
+    private var pendingOverwriteRequest: VaultOverwriteRequest? = null
     private var sealRequestSeq = 0
     private val lockGen = AtomicInteger(0)
 
@@ -323,6 +339,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (stored.isNotEmpty()) {
             val active = prefs.activePairingId
             if (stored.none { it.id == active }) prefs.activePairingId = stored.first().id
+            pruneReplaceMarkers(stored)
             return stored
         }
         // 一次性迁移：单网关时代留下的三个字段
@@ -339,7 +356,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         pairingStore.save(listOf(migrated))
         prefs.activePairingId = migrated.id
         prefs.clearLegacyPairing()
+        pruneReplaceMarkers(listOf(migrated))
         return listOf(migrated)
+    }
+
+    /** 清掉已删除或改过地址的网关留下的换库待确认标记；有效网关的标记原样保留。 */
+    private fun pruneReplaceMarkers(pairings: List<Pairing>) {
+        val valid = pairings.map(::pairingRemoteKey).toSet()
+        replaceMarkers.pendingKeys().filterNot { it in valid }.forEach(replaceMarkers::clearPending)
+    }
+
+    /** 换库后所有已配网关都记一条待确认标记；同一换库令牌重复记不会重置「已自动弹过」。 */
+    private fun markAllGatewaysPending() {
+        val token = repo.vaultReplaceToken()
+        _state.value.pairings.forEach { replaceMarkers.markPending(pairingRemoteKey(it), token) }
     }
 
     private fun bg(block: () -> Unit) {
@@ -365,11 +395,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             !repo.exists() -> Screen.Setup
             else -> Screen.Unlock
         }
+        val pairings = loadPairings()
+        val activeId = prefs.activePairingId
+        val activeKey = pairings.firstOrNull { it.id == activeId }?.let(::pairingRemoteKey)
         return UiState(
             screen = screen,
             recoveryPreview = if (screen == Screen.Setup) VaultCrypto.newRecoveryCode() else "",
-            pairings = loadPairings(),
-            activePairingId = prefs.activePairingId,
+            pairings = pairings,
+            activePairingId = activeId,
+            vaultOverwriteAvailable = activeKey != null && replaceMarkers.pendingToken(activeKey) != null,
             canFingerprint = repo.canFingerprint(),
             hasPassword = repo.hasPassword(),
             legacyRecoveryFiles = legacy.displayPaths,
@@ -516,6 +550,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         lockGen.incrementAndGet()
         repo.lock()
         clearImport()
+        pendingOverwriteRequest = null
         pendingVaultBytes?.fill(0)
         pendingVaultBytes = null
         _state.value = scrubForLock(_state.value).copy(
@@ -550,6 +585,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 repo.lock()
                 return@bg
             }
+            markAllGatewaysPending()
             val decision = VaultAuthFlow.decideAfterCreate(
                 sealOutcome = sealOutcome,
                 authSucceeded = authSucceeded,
@@ -1004,13 +1040,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 repo.lock()
                 return@bg
             }
+            markAllGatewaysPending()
             val decision = VaultAuthFlow.decideAfterImport(
                 canFingerprint = repo.canFingerprint(),
                 hasPassword = repo.hasPassword(),
             )
             main.post {
                 pendingVaultBytes = null
-                _state.value = _state.value.copy(vaultImportPrompt = false)
+                pendingOverwriteRequest = null
+                val activeKey = _state.value.activePairing?.let(::pairingRemoteKey)
+                _state.value = _state.value.copy(
+                    vaultImportPrompt = false,
+                    vaultOverwritePrompt = false,
+                    vaultOverwriteAvailable = activeKey != null && replaceMarkers.pendingToken(activeKey) != null,
+                )
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
                 applyPostAuth(decision, preferred = Screen.Vault, toastOverride = "备份已导入，请启用指纹并设置解锁密码")
             }
@@ -1169,6 +1212,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val next = if (existing == null) _state.value.pairings + entry
                 else _state.value.pairings.map { if (it.id == existing.id) entry else it }
                 pairingStore.save(next)
+                pruneReplaceMarkers(next)
                 prefs.activePairingId = entry.id
                 if (pushToken.isNotBlank()) {
                     runCatching { BrokerClient(cleanUrl, deviceToken).registerPushToken(pushToken) }
@@ -1176,9 +1220,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 next to (existing == null)
             }.onSuccess { (next, added) ->
                 main.post {
+                    pendingOverwriteRequest = null
+                    val activeEntry = next.firstOrNull { it.id == prefs.activePairingId }
                     land(gen, _state.value.copy(
                         pairings = next,
                         activePairingId = prefs.activePairingId,
+                        vaultOverwritePrompt = false,
+                        vaultOverwriteAvailable = activeEntry != null &&
+                            replaceMarkers.pendingToken(pairingRemoteKey(activeEntry)) != null,
                         pending = emptyList(),
                         selectedPending = null,
                         joinRequests = emptyList(),
@@ -1221,8 +1270,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val target = _state.value.pairings.firstOrNull { it.id == id } ?: return
         if (id == _state.value.activePairingId) return
         prefs.activePairingId = id
+        pendingOverwriteRequest = null
         _state.value = _state.value.copy(
             activePairingId = id,
+            vaultOverwritePrompt = false,
+            vaultOverwriteAvailable = replaceMarkers.pendingToken(pairingRemoteKey(target)) != null,
             pending = emptyList(),
             selectedPending = null,
             joinRequests = emptyList(),
@@ -1280,14 +1332,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removePairing(id: String) {
+        val removed = _state.value.pairings.firstOrNull { it.id == id }
+        if (removed != null) replaceMarkers.clearPending(pairingRemoteKey(removed))
         val next = _state.value.pairings.filterNot { it.id == id }
         pairingStore.save(next)
+        pruneReplaceMarkers(next)
         val wasActive = id == _state.value.activePairingId
         val nextActive = if (wasActive) (next.firstOrNull()?.id ?: "") else _state.value.activePairingId
         prefs.activePairingId = nextActive
+        val activeNext = next.firstOrNull { it.id == nextActive }
+        if (wasActive) pendingOverwriteRequest = null
         _state.value = _state.value.copy(
             pairings = next,
             activePairingId = nextActive,
+            vaultOverwritePrompt = if (wasActive) false else _state.value.vaultOverwritePrompt,
+            vaultOverwriteAvailable = activeNext != null &&
+                replaceMarkers.pendingToken(pairingRemoteKey(activeNext)) != null,
             pending = if (wasActive) emptyList() else _state.value.pending,
             selectedPending = if (wasActive) null else _state.value.selectedPending,
             joinRequests = if (wasActive) emptyList() else _state.value.joinRequests,
@@ -1451,14 +1511,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 手动刷新 / 开库 / 回前台：从网关拉库按条目合并，网络失败保留本地库。 */
     fun syncVault() = runVaultSync(VaultSyncer::pull)
 
+    /** 手动入口：从同步状态处打开覆盖确认弹层，记下当前网关与换库令牌。 */
+    fun requestVaultOverwrite() {
+        val pairing = _state.value.activePairing ?: return
+        val remoteKey = pairingRemoteKey(pairing)
+        val markerToken = replaceMarkers.pendingToken(remoteKey) ?: return
+        pendingOverwriteRequest = VaultOverwriteRequest(remoteKey, repo.vaultReplaceToken(), markerToken)
+        _state.value = _state.value.copy(vaultOverwritePrompt = true, vaultOverwriteAvailable = true)
+    }
+
     /** 用户确认「用本机库覆盖网关」：只有这一步会跳过合并整份上传。 */
     fun confirmVaultOverwrite() {
+        val request = pendingOverwriteRequest
+        pendingOverwriteRequest = null
         _state.value = _state.value.copy(vaultOverwritePrompt = false)
-        runVaultSync(VaultSyncer::overwriteRemote)
+        val pairing = _state.value.activePairing
+        val valid = request != null && pairing != null &&
+            pairingRemoteKey(pairing) == request.remoteKey &&
+            repo.vaultReplaceToken() == request.replaceToken &&
+            replaceMarkers.pendingToken(request.remoteKey) == request.markerToken
+        if (!valid) {
+            _state.value = _state.value.copy(
+                toast = "网关或本机库已变化，请重新确认是否覆盖",
+                vaultOverwriteAvailable = pairing != null &&
+                    replaceMarkers.pendingToken(pairingRemoteKey(pairing)) != null,
+            )
+            return
+        }
+        val confirmed = request!!
+        runVaultSync { remoteKey, remote ->
+            if (remoteKey != confirmed.remoteKey) SyncResult.OverwriteRequired
+            else overwriteRemote(remoteKey, remote, confirmed.replaceToken, confirmed.markerToken)
+        }
     }
 
     fun cancelVaultOverwrite() {
-        _state.value = _state.value.copy(vaultOverwritePrompt = false)
+        pendingOverwriteRequest = null
+        val pairing = _state.value.activePairing
+        _state.value = _state.value.copy(
+            vaultOverwritePrompt = false,
+            vaultOverwriteAvailable = pairing != null &&
+                replaceMarkers.pendingToken(pairingRemoteKey(pairing)) != null,
+        )
     }
 
     /** 不走 bg{}——同步失败不该弹全局错误、更不该锁库。 */
@@ -1466,24 +1560,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val pairing = _state.value.activePairing ?: return
         if (pairing.deviceToken.isBlank() || !repo.exists()) return
         val gen = lockGen.get()
+        val remoteKey = pairingRemoteKey(pairing)
         Thread {
-            val result = syncer.op(pairing.id + "|" + pairing.url, BrokerClient(pairing.url, pairing.deviceToken))
+            val result = syncer.op(remoteKey, BrokerClient(pairing.url, pairing.deviceToken))
             main.post {
                 if (VaultSession.remoteLatch.onSync(pairing.id, result)) {
                     remoteLock(if (result == SyncResult.Unauthorized) UNBOUND_REASON else "网关上的库换了密钥，已上锁")
                 }
                 // 同步期间锁过库：结果（含状态文案）一律丢弃，不把锁前的信息带到锁后界面。
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                val stillActive = _state.value.activePairingId == pairing.id
+                val markerToken = replaceMarkers.pendingToken(remoteKey)
                 if (result == SyncResult.OverwriteRequired) {
-                    _state.value = _state.value.copy(
-                        vaultSync = result.label(),
-                        vaultOverwritePrompt = true,
-                        items = repo.items(),
-                    )
+                    if (!stillActive) return@post
+                    val autoPrompt = markerToken != null && !replaceMarkers.wasAutoPrompted(remoteKey, markerToken)
+                    if (autoPrompt && markerToken != null) {
+                        replaceMarkers.markAutoPrompted(remoteKey, markerToken)
+                        pendingOverwriteRequest = VaultOverwriteRequest(remoteKey, repo.vaultReplaceToken(), markerToken)
+                        _state.value = _state.value.copy(
+                            vaultSync = result.label(),
+                            vaultOverwritePrompt = true,
+                            vaultOverwriteAvailable = true,
+                            items = repo.items(),
+                        )
+                    } else {
+                        pendingOverwriteRequest = null
+                        _state.value = _state.value.copy(
+                            vaultSync = result.label(),
+                            vaultOverwritePrompt = false,
+                            vaultOverwriteAvailable = markerToken != null,
+                            items = repo.items(),
+                        )
+                    }
                     return@post
                 }
+                if (markerToken == null) pendingOverwriteRequest = null
                 if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank()) return@post
-                _state.value = _state.value.copy(vaultSync = result.label(), items = repo.items())
+                _state.value = _state.value.copy(
+                    vaultSync = result.label(),
+                    vaultOverwritePrompt = if (markerToken == null) false else _state.value.vaultOverwritePrompt,
+                    vaultOverwriteAvailable = stillActive && markerToken != null,
+                    items = repo.items(),
+                )
             }
         }.start()
     }
