@@ -5,10 +5,14 @@ import android.os.Looper
 import io.github.cyancity.easyunlocker.crypto.PasswordWrap
 import io.github.cyancity.easyunlocker.crypto.VaultCrypto
 import io.github.cyancity.easyunlocker.crypto.VaultKeyWrap
+import io.github.cyancity.easyunlocker.data.ApprovalPolicy
 import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.Delivery
+import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
+import io.github.cyancity.easyunlocker.data.LegacyRecoveryVaultAuthKind
 import io.github.cyancity.easyunlocker.data.PasswordOsAuthKind
 import io.github.cyancity.easyunlocker.data.PendingRequest
+import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultRepository
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -36,8 +40,8 @@ import javax.crypto.spec.SecretKeySpec
 /**
  * 覆盖 #98 安全审查的 6 项核心回归与竞态边界：
  * 1. 没验旧密码：换密码被拒，密码包不变、无推送，随后放宽自动上锁与 approveRequestWithPassword 均失败；
- * 2. 旧密码正确、强指纹通过、恢复码通过，均能换密码（挑战一次性消费，锁库即作废）；
- * 3. 清除密码同样必须验身，且系统锁屏不能用于清除密码；
+ * 2. 旧密码正确、强指纹通过均能换密码（挑战一次性消费，锁库即作废）；恢复码不能换/清已有密码；
+ * 3. 清除密码同样必须验身（旧密码/强指纹），且系统锁屏不能用于清除密码；
  * 4. 首次设置（无密码）：无认证被拒，系统锁屏或恢复码通过后能设；正常建库/恢复码 onboarding 不被挡住；
  * 5. 放宽自动上锁与密码变更在验证途中取消、锁库、换档位，均不生效；
  * 6. 旧版本（v=1）生成的 password.wrap，新版本可正常解锁、验证与换密。
@@ -255,14 +259,9 @@ class PasswordChangeSecurityTest {
             assertEquals(0, pushes.get())
             assertTrue(vm.state.value.passwordSheetError.contains("旧密码"))
 
-            vm.clearPasswordWithRecoveryCode(recoveryCode)
-            shadowOf(Looper.getMainLooper()).idle()
-            assertTrue(repo.hasPassword())
-            assertEquals(wrapBefore, repo.passwordWrapJson())
-            assertEquals(0, pushes.get())
             vm.closePasswordSheet()
 
-            // 底层同样拒绝：已有密码时恢复码既不能改也不能清。
+            // 底层同样拒绝：已有密码时恢复码不能改密码。
             assertThrows(IllegalStateException::class.java) {
                 repo.changePasswordWithRecoveryCode(recoveryCode, newPassword)
             }
@@ -270,7 +269,7 @@ class PasswordChangeSecurityTest {
         }
     }
 
-    /** 3. 清除密码同样必须验身（旧密码 / 强指纹 / 恢复码），验错不删不推，系统锁屏不能用于清除。 */
+    /** 3. 清除密码同样必须验身（旧密码 / 强指纹），验错不删不推，恢复码与系统锁屏不能用于清除。 */
     @Test
     fun clearPasswordRequiresVerificationAcrossAllPaths() {
         val pushes = AtomicInteger(0)
@@ -287,18 +286,13 @@ class PasswordChangeSecurityTest {
         assertEquals(wrapBefore, repo.passwordWrapJson())
         assertEquals(0, pushes.get())
 
-        // 恢复码不能清已有密码：有指纹/无指纹都一样被拒、不删、不推
+        // 界面层已移除恢复码清除分支：底层同样拒绝已有密码时用恢复码换密码。
         val bioVm = newVm(hasBiometric = true, pushCounter = pushes)
-        bioVm.openPasswordSheet()
-        bioVm.clearPasswordWithRecoveryCode(VaultCrypto.newRecoveryCode())
-        shadowOf(Looper.getMainLooper()).idle()
+        assertThrows(IllegalStateException::class.java) {
+            repo.changePasswordWithRecoveryCode(recoveryCode, newPassword)
+        }
         assertTrue(repo.hasPassword())
-        assertTrue(bioVm.state.value.passwordSheetError.isNotBlank())
-        assertEquals(0, pushes.get())
-        bioVm.closePasswordSheet()
-        vm.clearPasswordWithRecoveryCode(recoveryCode)
-        shadowOf(Looper.getMainLooper()).idle()
-        assertTrue(repo.hasPassword())
+        assertEquals(wrapBefore, repo.passwordWrapJson())
         assertEquals(0, pushes.get())
 
         // 无指纹时尝试强指纹清密码：被拒
@@ -519,6 +513,330 @@ class PasswordChangeSecurityTest {
             repo.changePasswordWithOsAuth(challenge, newPassword)
         }
         assertEquals(wrapBefore, repo.passwordWrapJson())
+    }
+
+    /** 4b. 自动上锁密码验证途中点取消后，立刻重选同一档位：旧请求不生效，新请求正常走并生效。 */
+    @Test
+    fun autoLockCancelThenRetrySameTargetOldRequestIgnoredNewRequestApplies() {
+        val enteredFirst = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val vm = newVm(hasBiometric = false)
+        val firstGate = CountDownLatch(1)
+        vm.autoLockVerifyGateForTest = {
+            if (firstGate.getCount() > 0) {
+                firstGate.countDown()
+                enteredFirst.countDown()
+                releaseFirst.await(10, TimeUnit.SECONDS)
+            }
+        }
+
+        // 第一次对 15 分钟发起验证，途中取消，立刻重选同一档位 15 分钟并重新发起验证
+        vm.askAutoLockPassword(AutoLockTimeout.FIFTEEN_MINUTES)
+        vm.confirmAutoLockPassword(oldPassword)
+        assertTrue(enteredFirst.await(5, TimeUnit.SECONDS))
+        vm.cancelAutoLockPassword()
+        assertNull(vm.state.value.autoLockPasswordTarget)
+        vm.askAutoLockPassword(AutoLockTimeout.FIFTEEN_MINUTES)
+        assertEquals(AutoLockTimeout.FIFTEEN_MINUTES, vm.state.value.autoLockPasswordTarget)
+
+        // 放行旧请求：序号已变，旧校验绝不能落地，新弹层也保持开着
+        releaseFirst.countDown()
+        Thread.sleep(200)
+        shadowOf(Looper.getMainLooper()).idle()
+        Thread.sleep(200)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("取消重选后旧请求不得生效", AutoLockTimeout.FIVE_MINUTES, vm.state.value.autoLock)
+        assertEquals(AutoLockTimeout.FIVE_MINUTES, Prefs(app).autoLock)
+        assertEquals("新弹层不受旧请求影响", AutoLockTimeout.FIFTEEN_MINUTES, vm.state.value.autoLockPasswordTarget)
+
+        // 新请求正常走并生效
+        vm.confirmAutoLockPassword(oldPassword)
+        awaitUntil("重选同档位的新请求生效") { vm.state.value.autoLock == AutoLockTimeout.FIFTEEN_MINUTES }
+        assertEquals(AutoLockTimeout.FIFTEEN_MINUTES, Prefs(app).autoLock)
+        assertNull(vm.state.value.autoLockPasswordTarget)
+    }
+
+    /** 4c. approveRequestWithPassword 校验途中锁库（哪怕随后立刻重解锁）：验证结果不能拿去批准。 */
+    @Test
+    fun approveRequestWithPasswordLockDuringVerificationDoesNotApprove() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val vm = newVm(hasBiometric = false)
+        vm.approvePasswordGateForTest = {
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        val req = PendingRequest(
+            request_id = "req-race-1",
+            item = "API_KEY",
+            mode = "write",
+            delivery = Delivery.EPHEMERAL,
+            lease_ttl = 0,
+        )
+        val stateField = AppViewModel::class.java.getDeclaredField("_state").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val stateFlow = stateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<UiState>
+        stateFlow.value = stateFlow.value.copy(pending = listOf(req), selectedPending = req, toast = "")
+
+        vm.approveRequestWithPassword("req-race-1", oldPassword)
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        // 验证途中锁库，再马上重解锁
+        vm.lockNow()
+        VaultSession.repo(app).unlockWithPassword(oldPassword)
+
+        release.countDown()
+        Thread.sleep(200)
+        shadowOf(Looper.getMainLooper()).idle()
+        Thread.sleep(200)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        // 请求仍在待批准列表里、没走到 Approved；也没用密码批准
+        assertEquals(1, vm.state.value.pending.size)
+        assertNotEquals(Screen.Approved, vm.state.value.screen)
+        assertTrue(vm.state.value.history.none { it.requestId == "req-race-1" && it.decision == "approved" })
+    }
+
+    /** 4d. 换密码锁外算新包途中取消（shouldCommit 变 false）：password.wrap 不改、旧密码仍能解锁。 */
+    @Test
+    fun passwordChangeCancelledWhileComputingNewWrapLeavesWrapUntouched() {
+        val repo = VaultSession.repo(app)
+        val wrapFile = File(app.filesDir, "password.wrap")
+        val bytesBefore = wrapFile.readBytes()
+        repo.wrapComputeGateForTest = { /* 模拟算新包途中用户点了取消 */ }
+        val committed = repo.changePasswordWithOldPassword(oldPassword, newPassword) { false }
+        assertFalse(committed)
+        assertTrue("password.wrap 一个字节都不能变", bytesBefore.contentEquals(wrapFile.readBytes()))
+        assertTrue(repo.verifyPassword(oldPassword))
+        assertFalse(repo.verifyPassword(newPassword))
+        // 任何路径都不留临时文件
+        assertTrue(app.filesDir.listFiles().orEmpty().none { it.name.startsWith("password.wrap.") && it.name.endsWith(".tmp") })
+    }
+
+    /** 4e. 换密码锁外算新包途中取消后重选重提：旧计算结果不能把新密码盖回去。 */
+    @Test
+    fun passwordChangeCancelledThenRetriedDoesNotWriteStalePreparedWrap() {
+        val repo = VaultSession.repo(app)
+        val wrapFile = File(app.filesDir, "password.wrap")
+        val bytesBefore = wrapFile.readBytes()
+        val thirdPassword = "third-vault-pass-3"
+        // 先模拟一次被取消的换密（锁外已算好新包，但回锁内 shouldCommit 为 false）
+        repo.wrapComputeGateForTest = {}
+        assertFalse(repo.changePasswordWithOldPassword(oldPassword, attackerPassword) { false })
+        assertTrue("取消后旧包原样", bytesBefore.contentEquals(wrapFile.readBytes()))
+        // 再走一次正常换密，结果必须是这次的新密码，而不是上回被丢弃的内容
+        repo.wrapComputeGateForTest = null
+        assertTrue(repo.changePasswordWithOldPassword(oldPassword, thirdPassword))
+        assertTrue(repo.verifyPassword(thirdPassword))
+        assertFalse(repo.verifyPassword(attackerPassword))
+        assertFalse(repo.verifyPassword(oldPassword))
+    }
+
+    /** 4f. 换密码锁外算新包途中锁库（哪怕随后重新解锁）：旧包不动、旧密码仍有效、新密码不生效。 */
+    @Test
+    fun passwordChangeLockedWhileComputingNewWrapDoesNotApplyEvenAfterReunlock() {
+        val repo = VaultSession.repo(app)
+        val wrapFile = File(app.filesDir, "password.wrap")
+        val bytesBefore = wrapFile.readBytes()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        repo.wrapComputeGateForTest = {
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        var thrown: Throwable? = null
+        val worker = Thread {
+            try {
+                repo.changePasswordWithOldPassword(oldPassword, newPassword)
+            } catch (t: Throwable) {
+                thrown = t
+            }
+        }
+        worker.start()
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+        // 算新包途中锁库，再立刻用旧密码重新解锁
+        synchronized(repo) {
+            repo.lock()
+            repo.unlockWithPassword(oldPassword)
+        }
+        release.countDown()
+        worker.join(10_000)
+        assertNotNull("锁库后旧换密请求必须失败", thrown)
+        assertTrue("password.wrap 一个字节都不能变", bytesBefore.contentEquals(wrapFile.readBytes()))
+        assertTrue(repo.verifyPassword(oldPassword))
+        assertFalse(repo.verifyPassword(newPassword))
+    }
+
+    /** 4g. 原子写失败（临时文件建不出来 / 同目录只读）：旧 password.wrap 仍完整，旧密码仍能解锁。 */
+    @Test
+    fun passwordWrapWriteFailureKeepsOldWrapIntact() {
+        val repo = VaultSession.repo(app)
+        val wrapFile = File(app.filesDir, "password.wrap")
+        val bytesBefore = wrapFile.readBytes()
+
+        // (1) 注入：写同目录临时文件时失败（模拟空间不足 / 权限失败）
+        val wrapObj = repo.let { r ->
+            val f = VaultRepository::class.java.getDeclaredField("passwordWrap").apply { isAccessible = true }
+            f.get(r) as PasswordWrap
+        }
+        val originalFactory = wrapObj.createStagingFile
+        try {
+            wrapObj.createStagingFile = { throw java.io.IOException("模拟临时文件创建失败") }
+            assertThrows(java.io.IOException::class.java) {
+                repo.changePasswordWithOldPassword(oldPassword, newPassword)
+            }
+            assertTrue("写临时文件失败后旧包必须完整", bytesBefore.contentEquals(wrapFile.readBytes()))
+            assertTrue(repo.verifyPassword(oldPassword))
+            assertFalse(repo.verifyPassword(newPassword))
+            // 替换前失败（已写入临时文件但改名前中断）：临时文件清理，旧包原样
+            wrapObj.createStagingFile = originalFactory
+            wrapObj.beforeReplaceForTest = { throw java.io.IOException("模拟改名替换前失败") }
+            assertThrows(java.io.IOException::class.java) {
+                repo.changePasswordWithOldPassword(oldPassword, newPassword)
+            }
+            assertTrue(bytesBefore.contentEquals(wrapFile.readBytes()))
+            assertTrue(app.filesDir.listFiles().orEmpty().none { it.name.startsWith("password.wrap.") && it.name.endsWith(".tmp") })
+        } finally {
+            wrapObj.createStagingFile = originalFactory
+            wrapObj.beforeReplaceForTest = null
+        }
+
+        // (2) 实打实的只读目录（非 root 下生效）：仓库目录不可写时不能毁掉旧包
+        if (!System.getProperty("user.name").equals("root", ignoreCase = true)) {
+            // 先在一个可写库目录里建库、设密并解锁，然后把密码包文件放进只读的库目录来换密。
+            val roDir = File(app.cacheDir, "ro-wrap-${System.nanoTime()}").apply { mkdirs() }
+            val roWrapFile = File(roDir, "password.wrap")
+            val roWrap = PasswordWrap(roWrapFile)
+            val roRepo = VaultRepository(roDir, null, FakeKeyWrap(), roWrap)
+            val code = VaultCrypto.newRecoveryCode()
+            roRepo.create(code, sealBiometric = false)
+            assertTrue(roRepo.setInitialPasswordInOnboarding(oldPassword))
+            val roBefore = roWrapFile.readBytes()
+            val roKeyProbe = File(roDir, "probe").apply { writeText("x") }
+            roKeyProbe.delete()
+            if (roDir.setWritable(false) && !roDir.canWrite()) {
+                try {
+                    assertThrows(java.io.IOException::class.java) {
+                        roRepo.changePasswordWithOldPassword(oldPassword, newPassword)
+                    }
+                    assertTrue("只读目录写失败后旧包必须完整", roBefore.contentEquals(roWrapFile.readBytes()))
+                    assertTrue(roRepo.verifyPassword(oldPassword))
+                    assertFalse(roRepo.verifyPassword(newPassword))
+                    // 旧密码仍能解锁：锁库后重开
+                    roRepo.lock()
+                    roRepo.unlockWithPassword(oldPassword)
+                    assertTrue(roRepo.isUnlocked())
+                } finally {
+                    roDir.setWritable(true)
+                }
+            }
+        }
+    }
+
+    /**
+     * 4h. 已解锁后查看旧明文恢复码也必须验身：没凭证/旧的 authVia 字符串都拿不到，
+     * 旧密码或强指纹验过后一次性凭证才放行；已解锁没密码走系统锁屏；没可用系统认证才维持现状。
+     */
+    @Test
+    fun unlockedLegacyRecoveryRequiresVerificationAndNeverTrustsAuthViaString() {
+        val pushes = AtomicInteger(0)
+        val vm = newVm(hasBiometric = true, hasDeviceCredential = true, pushCounter = pushes)
+        val repo = VaultSession.repo(app)
+        val code = VaultCrypto.newRecoveryCode()
+        val legacyFile = File(app.filesDir, RecoveryStorage.LEGACY_INTERNAL_FILENAME).apply { writeText("$code\n") }
+
+        // 已解锁且有密码：直接放行入口不再有效（老的 ALLOW_DIRECT / AUTH_NONE 路径被堵）
+        assertEquals(LegacyRecoveryAccess.REQUIRE_OLD_PASSWORD_OR_BIOMETRIC, vm.legacyRecoveryAccess())
+        vm.openLegacyRecoveryWithoutAuth()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(vm.state.value.legacyRecoverySheetOpen)
+        assertTrue(vm.state.value.legacyRecoveryCodeRevealed.isEmpty())
+        assertTrue(legacyFile.exists())
+
+        // 旧密码验错：弹层内报错，拿不到恢复码
+        vm.promptLegacyRecoveryAuth()
+        vm.submitLegacyRecoveryOldPassword("wrong-pass")
+        awaitUntil("旧密码验错提示") { vm.state.value.legacyRecoveryAuthError.isNotBlank() && !vm.state.value.legacyRecoveryAuthBusy }
+        assertFalse(vm.state.value.legacyRecoverySheetOpen)
+        assertTrue(vm.state.value.legacyRecoveryCodeRevealed.isEmpty())
+
+        // 旧密码验对：一次性凭证换出旧恢复码
+        vm.submitLegacyRecoveryOldPassword(oldPassword)
+        awaitUntil("旧密码验过后打开旧恢复码弹层") { vm.state.value.legacyRecoverySheetOpen }
+        assertEquals(code, vm.state.value.legacyRecoveryCodeRevealed)
+        vm.closeLegacyRecoveryMigration()
+
+        // 强指纹路径：系统认证未通过不放行；通过才放行
+        vm.promptLegacyRecoveryAuth()
+        val bioId = vm.beginLegacyRecoveryBiometric()
+        assertNotNull(bioId)
+        vm.confirmLegacyRecoverySystemAuth(bioId!!, systemAuthPassed = false)
+        awaitUntil("强指纹未通过提示") { vm.state.value.legacyRecoveryAuthError.isNotBlank() }
+        assertFalse(vm.state.value.legacyRecoverySheetOpen)
+        vm.closeLegacyRecoveryAuthPrompt()
+
+        vm.promptLegacyRecoveryAuth()
+        val bioId2 = vm.beginLegacyRecoveryBiometric()
+        assertNotNull(bioId2)
+        vm.confirmLegacyRecoverySystemAuth(bioId2!!, systemAuthPassed = true)
+        awaitUntil("强指纹通过后打开旧恢复码弹层") { vm.state.value.legacyRecoverySheetOpen }
+        assertEquals(code, vm.state.value.legacyRecoveryCodeRevealed)
+        vm.closeLegacyRecoveryMigration()
+
+        // 锁库后再用旧指纹凭证：作废
+        vm.promptLegacyRecoveryAuth()
+        val staleId = vm.beginLegacyRecoveryBiometric()
+        assertNotNull(staleId)
+        vm.lockNow()
+        repo.unlockWithPassword(oldPassword)
+        vm.confirmLegacyRecoverySystemAuth(staleId!!, systemAuthPassed = true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse("锁库后的旧认证凭证不得放行", vm.state.value.legacyRecoverySheetOpen)
+
+        // 已解锁且没密码：走系统锁屏凭证；没系统认证时维持现状并带无锁屏说明
+        repo.clearPasswordWithOldPassword(oldPassword)
+        assertTrue(repo.isUnlocked())
+        assertEquals(LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL, vm.legacyRecoveryAccess())
+        val devId = vm.startLegacyRecoverySystemAuth(LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL)
+        assertNotNull(devId)
+        vm.confirmLegacyRecoverySystemAuth(devId!!, systemAuthPassed = true)
+        awaitUntil("系统锁屏通过后打开旧恢复码弹层") { vm.state.value.legacyRecoverySheetOpen }
+        assertEquals(code, vm.state.value.legacyRecoveryCodeRevealed)
+        assertFalse(vm.state.value.legacyRecoveryNoLockscreenNote)
+        vm.closeLegacyRecoveryMigration()
+
+        val noLockVm = newVm(hasBiometric = false, hasDeviceCredential = false, pushCounter = pushes)
+        assertEquals(LegacyRecoveryAccess.ALLOW_DIRECT, noLockVm.legacyRecoveryAccess())
+        noLockVm.openLegacyRecoveryWithoutAuth()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(noLockVm.state.value.legacyRecoverySheetOpen)
+        assertEquals(code, noLockVm.state.value.legacyRecoveryCodeRevealed)
+        assertTrue(noLockVm.state.value.legacyRecoveryNoLockscreenNote)
+        noLockVm.closeLegacyRecoveryMigration()
+
+        // 锁着时的老路径不回退：有密码要先解锁；没密码没指纹走本机认证
+        vm.lockNow()
+        assertEquals(LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH, noLockVm.legacyRecoveryAccess())
+        // 用恢复码解锁后经引导补设一个密码，再锁库：有密码时要求先解锁
+        repo.unlock(recoveryCode)
+        repo.setInitialPasswordInOnboarding(newPassword)
+        repo.lock()
+        assertEquals(LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK, noLockVm.legacyRecoveryAccess())
+        repo.unlockWithPassword(newPassword)
+        repo.clearPasswordWithOldPassword(newPassword)
+        repo.lock()
+        assertEquals(LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH, noLockVm.legacyRecoveryAccess())
+        val localId = noLockVm.startLegacyRecoverySystemAuth(LegacyRecoveryVaultAuthKind.LOCAL_AUTH)
+        assertNotNull(localId)
+        noLockVm.confirmLegacyRecoverySystemAuth(localId!!, systemAuthPassed = true)
+        awaitUntil("锁着的老路径本机认证通过后打开旧恢复码") { noLockVm.state.value.legacyRecoverySheetOpen }
+        assertEquals(code, noLockVm.state.value.legacyRecoveryCodeRevealed)
+        assertFalse(noLockVm.state.value.legacyRecoveryNoLockscreenNote)
+        noLockVm.closeLegacyRecoveryMigration()
+        noLockVm.openLegacyRecoveryWithoutAuth()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("没锁屏设备维持现状放行并带说明", noLockVm.state.value.legacyRecoverySheetOpen)
+        assertTrue(noLockVm.state.value.legacyRecoveryNoLockscreenNote)
+        legacyFile.delete()
     }
 
     /** 6. 旧版本生成的 v=1 password.wrap 格式，新版本能正常解锁、校验与更换。 */

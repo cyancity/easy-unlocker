@@ -135,12 +135,12 @@ class RecoveryStorageTest {
         }
         assertFalse(repo.isUnlocked())
 
-        // Phase 1: startup inspect detects legacy files without destroying them.
+        // Phase 1: startup inspect detects legacy files without destroying them; plaintext is not handed out until verified.
         val status = repo.inspectLegacyRecoveryFiles()
         assertTrue(status.hasLegacyFiles)
         assertTrue(extFile.exists())
         assertTrue(intFile.exists())
-        assertEquals(code, repo.readLegacyRecoveryForMigration())
+        assertEquals(code, RecoveryStorage.readLegacyPlaintextRecovery(internalDir, externalDocs))
 
         // Phase 2: user explicitly deletes legacy files after copying/exporting; vault remains intact.
         val cleanup = repo.deleteLegacyRecoveryFiles()
@@ -212,6 +212,83 @@ class RecoveryStorageTest {
     }
 
     @Test
+    fun legacyRecoveryOldPasswordChallengeIsOneTimeAndNeverReusable() {
+        val internalDir = tmp.newFolder("legacy-pw-files")
+        val externalDocs = tmp.newFolder("legacy-pw-docs")
+        val repo = VaultRepository(internalDir, externalDocs, FakeKeyWrap(), PasswordWrap(File(internalDir, "password.wrap")))
+        val code = VaultCrypto.newRecoveryCode()
+        val password = "old-vault-pass-1"
+        repo.create(code, sealBiometric = false)
+        repo.setInitialPasswordInOnboarding(password)
+        val legacy = File(internalDir, RecoveryStorage.LEGACY_INTERNAL_FILENAME).apply { writeText("$code\n") }
+
+        // 已解锁且有密码：必须有一次性凭证；拿旧密码验错也消费掉，不可重放。
+        val challenge = repo.issueLegacyRecoveryChallenge(LegacyRecoveryVaultAuthKind.OLD_PASSWORD)
+        assertFalse("旧密码错误不得放行", repo.verifyLegacyRecoveryWithOldPassword(challenge, "wrong-pass"))
+        assertThrows("消费过的凭证重放必须失败", IllegalStateException::class.java) {
+            repo.verifyLegacyRecoveryWithOldPassword(challenge, password)
+        }
+        assertTrue(legacy.exists())
+
+        // 新凭证 + 正确旧密码：验过才由仓库读出旧恢复码。
+        val good = repo.issueLegacyRecoveryChallenge(LegacyRecoveryVaultAuthKind.OLD_PASSWORD)
+        assertTrue(repo.verifyLegacyRecoveryWithOldPassword(good, password))
+        assertEquals(code, repo.readLegacyRecoveryAfterVerifiedAccess())
+        // 重放同一凭证无效
+        assertThrows(IllegalStateException::class.java) {
+            repo.verifyLegacyRecoveryWithOldPassword(good, password)
+        }
+
+        // 锁库（哪怕随后重新解锁）后旧凭证作废
+        val stale = repo.issueLegacyRecoveryChallenge(LegacyRecoveryVaultAuthKind.OLD_PASSWORD)
+        repo.lock()
+        repo.unlockWithPassword(password)
+        assertThrows("锁库后的旧凭证不得再用", IllegalStateException::class.java) {
+            repo.verifyLegacyRecoveryWithOldPassword(stale, password)
+        }
+    }
+
+    @Test
+    fun legacyRecoverySystemAuthChallengesBindKindStateAndLock() {
+        val internalDir = tmp.newFolder("legacy-sys-files")
+        val externalDocs = tmp.newFolder("legacy-sys-docs")
+        val repo = VaultRepository(internalDir, externalDocs, FakeKeyWrap(), PasswordWrap(File(internalDir, "password.wrap")))
+        val code = VaultCrypto.newRecoveryCode()
+        repo.create(code, sealBiometric = false)
+
+        // 已解锁且没密码：只允许系统锁屏凭证，颁发强指纹/旧密码类型被拒。
+        assertThrows(IllegalStateException::class.java) {
+            repo.issueLegacyRecoveryChallenge(LegacyRecoveryVaultAuthKind.OLD_PASSWORD)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            repo.issueLegacyRecoveryChallenge(LegacyRecoveryVaultAuthKind.STRONG_BIOMETRIC)
+        }
+        // 已解锁且没密码时系统锁屏凭证可颁发
+        val device = repo.issueLegacyRecoveryChallenge(LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL)
+        assertTrue(repo.consumeLegacyRecoveryChallenge(device, LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL, systemAuthPassed = true))
+        // 锁着且没密码没指纹：只允许本机认证（LOCAL_AUTH）；无锁屏维持现状由上层带说明放行。
+        repo.lock()
+        val local = repo.issueLegacyRecoveryChallenge(LegacyRecoveryVaultAuthKind.LOCAL_AUTH)
+        assertTrue(repo.consumeLegacyRecoveryChallenge(local, LegacyRecoveryVaultAuthKind.LOCAL_AUTH, systemAuthPassed = false))
+        assertThrows("凭证一次性", IllegalStateException::class.java) {
+            repo.consumeLegacyRecoveryChallenge(local, LegacyRecoveryVaultAuthKind.LOCAL_AUTH, systemAuthPassed = true)
+        }
+
+        // 锁库后已颁发的系统锁屏凭证作废
+        repo.unlock(code)
+        val device2 = repo.issueLegacyRecoveryChallenge(LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL)
+        repo.lock()
+        assertThrows(IllegalStateException::class.java) {
+            repo.consumeLegacyRecoveryChallenge(device2, LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL)
+        }
+        // 类型不匹配的凭证也过不去
+        val fresh = repo.issueLegacyRecoveryChallenge(LegacyRecoveryVaultAuthKind.LOCAL_AUTH)
+        assertThrows(IllegalStateException::class.java) {
+            repo.consumeLegacyRecoveryChallenge(fresh, LegacyRecoveryVaultAuthKind.STRONG_BIOMETRIC)
+        }
+    }
+
+    @Test
     fun localAuthAuthenticatorsUseWeakForApi28And29AndStrongFromApi30() {
         val strong = 0x000F
         val weak = 0x00FF
@@ -275,18 +352,38 @@ class RecoveryStorageTest {
                 authVia = "unexpected",
             ) is LegacyMigrationDecision.Reject,
         )
+        // 已解锁不再直接放行：有密码要验旧密码或强指纹；没密码要验系统锁屏；没可用系统认证才维持现状。
         assertEquals(
-            LegacyRecoveryAccess.ALLOW_DIRECT,
+            LegacyRecoveryAccess.REQUIRE_OLD_PASSWORD_OR_BIOMETRIC,
             RecoveryStorage.evaluateLegacyAccess(isUnlocked = true, hasPassword = true, canFingerprint = true),
         )
         assertEquals(
-            LegacyMigrationDecision.Allow(noLockscreenNote = false),
+            LegacyRecoveryAccess.REQUIRE_OLD_PASSWORD_OR_BIOMETRIC,
+            RecoveryStorage.evaluateLegacyAccess(isUnlocked = true, hasPassword = true, canFingerprint = false),
+        )
+        assertEquals(
+            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL,
+            RecoveryStorage.evaluateLegacyAccess(isUnlocked = true, hasPassword = false, canFingerprint = false, canDeviceCredential = true),
+        )
+        assertEquals(
+            LegacyRecoveryAccess.ALLOW_DIRECT,
+            RecoveryStorage.evaluateLegacyAccess(isUnlocked = true, hasPassword = false, canFingerprint = false, canDeviceCredential = false),
+        )
+        assertTrue(
             RecoveryStorage.resolveLegacyMigrationDecision(
                 isUnlocked = true,
                 hasPassword = true,
                 canFingerprint = true,
                 authVia = RecoveryStorage.AUTH_NONE,
-            ),
+            ) is LegacyMigrationDecision.Reject,
+        )
+        assertTrue(
+            RecoveryStorage.resolveLegacyMigrationDecision(
+                isUnlocked = true,
+                hasPassword = false,
+                canFingerprint = false,
+                authVia = RecoveryStorage.AUTH_DEVICE_CREDENTIAL,
+            ) is LegacyMigrationDecision.Reject,
         )
     }
 }

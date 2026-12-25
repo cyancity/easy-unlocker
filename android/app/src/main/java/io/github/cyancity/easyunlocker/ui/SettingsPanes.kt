@@ -409,7 +409,8 @@ private enum class PasswordVerifyMode {
 /**
  * 解锁密码的设置/更换/清除。
  *
- * - 已有密码：更换或清除前必须验证当前旧密码、强指纹或恢复码（忘了旧密码可直接切指纹或恢复码，不会卡死）。
+ * - 已有密码：更换或清除前必须验证当前旧密码或强指纹；恢复码不能直接换/清已有密码，
+ *   忘了旧密码：先导出密文备份，再导入它并填恢复码，即可重设（有可用强指纹也可验证后直接清除重设）。
  * - 尚未设密码：首次设置前必须验证强指纹、系统锁屏或恢复码（无指纹无锁屏直接走恢复码）。
  * - 所有密码与恢复码明文只活在本弹层的 remember 里（不进 state、不进 rememberSaveable），提交后立刻清空。
  */
@@ -427,7 +428,6 @@ fun PasswordSheet(
     onClearWithBiometric: () -> Unit,
     onSetFirstWithDeviceCredential: (newPassword: String, confirm: String) -> Unit,
     onChangeWithRecoveryCode: (recoveryCode: String, newPassword: String, confirm: String) -> Unit,
-    onClearWithRecoveryCode: (recoveryCode: String) -> Unit,
     onCancel: () -> Unit,
 ) {
     val defaultMode = remember(hasPassword, canBiometric, canDeviceCredential) {
@@ -468,9 +468,9 @@ fun PasswordSheet(
     )
     val subtitle = when {
         hasPassword && canBiometric ->
-            "换/清密码前需先验证旧密码或强指纹。忘了旧密码可用指纹验证后直接清除重设。"
+            "换/清密码前需先验证旧密码或强指纹；恢复码不能直接换或清除已有密码。忘了旧密码：先导出密文备份，再导入它并填恢复码，即可重设。"
         hasPassword ->
-            "换/清密码前需先输入当前旧密码。没有可用强指纹时不能用恢复码绕过旧密码；忘记旧密码仍可用恢复码解锁保险库。"
+            "换/清密码前需先输入当前旧密码；没有可用强指纹时不能用恢复码绕过旧密码。忘了旧密码：先导出密文备份，再导入它并填恢复码，即可重设。"
         canBiometric ->
             "设置解锁密码前需先通过指纹验证（也可改用恢复码）。密码至少 6 位，新建或重导入库后要重设。"
         canDeviceCredential ->
@@ -593,7 +593,6 @@ fun PasswordSheet(
     val primaryLabel = when {
         busy -> "验证中…"
         hasPassword && mode == PasswordVerifyMode.BIOMETRIC -> "指纹验证并更新密码"
-        hasPassword && mode == PasswordVerifyMode.RECOVERY_CODE -> "恢复码验证并重置密码"
         hasPassword -> "验证并更新密码"
         mode == PasswordVerifyMode.BIOMETRIC -> "指纹验证并设置密码"
         mode == PasswordVerifyMode.DEVICE_CREDENTIAL -> "锁屏验证并设置密码"
@@ -617,25 +616,16 @@ fun PasswordSheet(
     }
     if (hasPassword) {
         Spacer(Modifier.height(10.dp))
-        val clearLabel = when (mode) {
-            PasswordVerifyMode.BIOMETRIC -> "指纹验证并清除密码"
-            PasswordVerifyMode.RECOVERY_CODE -> "恢复码验证并清除密码"
-            else -> "验证旧密码并清除密码"
-        }
-        DeclineButton(clearLabel) {
+        // 已有密码时可选模式只有旧密码与（有强指纹时）强指纹；恢复码与系统锁屏走不到这里。
+        val clearByBiometric = mode == PasswordVerifyMode.BIOMETRIC
+        DeclineButton(if (clearByBiometric) "指纹验证并清除密码" else "验证旧密码并清除密码") {
             if (busy) return@DeclineButton
             val nextOld = oldPw
-            val nextRecovery = recovery
             oldPw = ""
             recovery = ""
             pw = ""
             confirm = ""
-            when (mode) {
-                PasswordVerifyMode.OLD_PASSWORD -> onClearWithOldPassword(nextOld)
-                PasswordVerifyMode.BIOMETRIC -> onClearWithBiometric()
-                PasswordVerifyMode.RECOVERY_CODE -> onClearWithRecoveryCode(nextRecovery)
-                PasswordVerifyMode.DEVICE_CREDENTIAL -> Unit
-            }
+            if (clearByBiometric) onClearWithBiometric() else onClearWithOldPassword(nextOld)
         }
     }
     Spacer(Modifier.height(10.dp))
@@ -688,6 +678,65 @@ fun AutoLockPasswordSheet(
         val next = pw
         pw = ""
         onConfirm(next)
+    }
+    Spacer(Modifier.height(10.dp))
+    QuietButton("取消", onClick = onCancel)
+}
+
+/**
+ * 已解锁且有密码时，查看旧恢复码前的验身小弹层：可验旧密码或（有强指纹时）强指纹。
+ * 旧密码明文只活在弹层自己的 remember 里（不进 state、不进 rememberSaveable），提交后立刻清空；错误提示也写在本弹层内。
+ */
+@Composable
+fun LegacyRecoveryAuthSheet(
+    canBiometric: Boolean,
+    error: String,
+    busy: Boolean,
+    onTyping: () -> Unit,
+    onSubmitOldPassword: (String) -> Unit,
+    onBiometric: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    var oldPw by remember { mutableStateOf("") }
+    Text(
+        "验证身份以查看旧恢复码",
+        color = Tokens.fg, fontSize = 17.sp, fontWeight = W650, lineHeight = 24.sp,
+        modifier = Modifier.padding(horizontal = 6.dp),
+    )
+    Text(
+        if (canBiometric) {
+            "先输入当前解锁密码，或验证强指纹后再查看旧明文恢复码文件。"
+        } else {
+            "先输入当前解锁密码后再查看旧明文恢复码文件。"
+        },
+        color = Tokens.muted, fontSize = 12.sp, lineHeight = 18.sp,
+        modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 14.dp),
+    )
+    Field(
+        oldPw,
+        {
+            if (error.isNotEmpty()) onTyping()
+            oldPw = it
+        },
+        "当前旧密码",
+        secret = true,
+        error = error.isNotEmpty(),
+    )
+    if (error.isNotEmpty()) {
+        Text(
+            error,
+            color = Tokens.warnText, fontSize = 12.sp, lineHeight = 18.sp,
+            modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 10.dp),
+        )
+    }
+    PrimaryButton(if (busy) "验证中…" else "验证旧密码并查看", enabled = !busy && oldPw.isNotEmpty()) {
+        val next = oldPw
+        oldPw = ""
+        onSubmitOldPassword(next)
+    }
+    if (canBiometric) {
+        Spacer(Modifier.height(10.dp))
+        QuietButton("用强指纹验证", onClick = onBiometric)
     }
     Spacer(Modifier.height(10.dp))
     QuietButton("取消", onClick = onCancel)

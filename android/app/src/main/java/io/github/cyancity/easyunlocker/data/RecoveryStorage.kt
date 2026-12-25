@@ -20,8 +20,15 @@ data class RecoveryCleanupResult(
 }
 
 enum class LegacyRecoveryAccess {
+    /** 已解锁、没密码也没可用系统锁屏：没有可用的验身方式，维持直接放行并显示无锁屏说明。 */
     ALLOW_DIRECT,
+    /** 已解锁且已有密码：必须先验旧密码或强指纹（一次性凭证），不再因为“已解锁”就放行。 */
+    REQUIRE_OLD_PASSWORD_OR_BIOMETRIC,
+    /** 已解锁且没密码：必须先过系统锁屏（device credential）认证。 */
+    REQUIRE_DEVICE_CREDENTIAL,
+    /** 锁着且有密码/指纹：先解锁保险库再来。 */
     REQUIRE_VAULT_UNLOCK,
+    /** 锁着且没密码没指纹：走本机认证（无锁屏设备维持带说明的放行）。 */
     REQUIRE_LOCAL_AUTH,
 }
 
@@ -47,7 +54,10 @@ object RecoveryStorage {
         isUnlocked: Boolean,
         hasPassword: Boolean,
         canFingerprint: Boolean,
+        canDeviceCredential: Boolean = true,
     ): LegacyRecoveryAccess = when {
+        isUnlocked && hasPassword -> LegacyRecoveryAccess.REQUIRE_OLD_PASSWORD_OR_BIOMETRIC
+        isUnlocked && canDeviceCredential -> LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL
         isUnlocked -> LegacyRecoveryAccess.ALLOW_DIRECT
         hasPassword || canFingerprint -> LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK
         else -> LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH
@@ -68,6 +78,10 @@ object RecoveryStorage {
         biometricStrong or deviceCredential
     }
 
+    /**
+     * 仅处理“锁着且没密码没指纹”这一条老路径的字符串结果；已解锁时绝不因为 isUnlocked 放行，
+     * 也不信外部 via 字符串——已解锁的查看必须走仓库颁发的一次性验身凭证。
+     */
     fun resolveLegacyMigrationDecision(
         isUnlocked: Boolean,
         hasPassword: Boolean,
@@ -75,7 +89,10 @@ object RecoveryStorage {
         authVia: String,
     ): LegacyMigrationDecision {
         if (isUnlocked) {
-            return LegacyMigrationDecision.Allow(noLockscreenNote = false)
+            return LegacyMigrationDecision.Reject(
+                if (hasPassword) "查看旧恢复码需要先验证旧密码或强指纹"
+                else "查看旧恢复码需要先验证系统锁屏",
+            )
         }
         if (hasPassword || canFingerprint) {
             return LegacyMigrationDecision.Reject("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")

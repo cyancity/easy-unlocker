@@ -54,8 +54,15 @@
 - **放宽自动上锁异步竞态修复**：
   - `confirmAutoLockPassword` 落地前同时校验 `repo.isUnlocked()`、`lockGen`、`autoLockPasswordTarget == target` 以及请求序号 `autoLockPasswordReqSeq`；验证途中取消、锁库或换目标档位一律静默丢弃。
 
+## 复审修复（第二轮）
+- **必改 1：已解锁后查看/清理旧明文恢复码也必须验身**：`RecoveryStorage.evaluateLegacyAccess` 不再因 `isUnlocked` 直接放行——有密码先验旧密码或强指纹，没密码先验系统锁屏（device credential），没有可用系统认证（无锁屏）才维持带 `noLockscreenNote` 的直接放行；锁着时的老路径不变。新增仓库一次性凭证 `LegacyRecoveryChallenge`（绑定 repo 实例、类型、`unlockEpoch`，外部无法伪造，成功/失败/取消即 consumed，锁库作废），仓库亲自按凭证读出旧恢复码；`AppViewModel.openLegacyRecoveryMigration(authVia)`（只信 via 字符串的旧入口）移除，`readLegacyRecoveryForMigration` 改为 `internal readLegacyRecoveryAfterVerifiedAccess`；已解锁有密码时新增 `LegacyRecoveryAuthSheet` 小弹层（旧密码明文只活在弹层里，强指纹走强指纹挑战），错误提示在弹层内。导入/恢复码解锁/onboarding 流程未动。
+- **必改 2：密码包锁外算、回锁内校验 + 原子写**：`PasswordWrap` 拆出 `encrypt`（只算 v1 JSON，派生密钥清零，不碰盘）与 `writeContent`（同目录临时文件 → flush/fsync → 原子改名，失败清理临时文件，旧文件原样保留）；`changePasswordWithOldPassword`、`setInitialPasswordInOnboarding`、`changePasswordWithRecoveryCode`、`changePasswordWithOsAuth` 四处共用：锁内取当前钥匙副本+解锁代次+`password.wrap` 摘要，锁外跑 Argon2id/恢复码派生/新包计算，回锁内再查 `shouldCommit()`、钥匙同一把、代次与包摘要未变才原子写入。`clear` 路径仍只在锁内做 `shouldCommit()` 检查后删文件。
+- **顺手改**：删除已有密码时走不到的 RECOVERY_CODE 换/清分支及回调链（`clearPasswordWithRecoveryCode`、`onClearWithRecoveryCode` 等），保留首次设置的恢复码入口；已有密码的 KDoc/subtitle/报错文案去掉“可用恢复码验证”，加“忘了旧密码：先导出密文备份，再导入它并填恢复码，即可重设。”并由 `PasswordSheetTest` 断言；补 `approveRequestWithPassword` 途中锁库、自动上锁取消后重选同档位等测试。
+
 ## 验证
-- `cd android && ./gradlew :app:testDebugUnitTest`：195 个用例全过，`failures=0`（含新加的弹层层级用例）。
+- `cd android && ANDROID_HOME=/home/yolooo/Android/Sdk ./gradlew :app:testDebugUnitTest :app:assembleDebug --offline --rerun-tasks`：`BUILD SUCCESSFUL`，218 个用例全过，`tests=218 failures=0 errors=0 skipped=0`，`app-debug.apk` 61,999,512 字节。
+- 本轮新增用例：`PasswordChangeSecurityTest` 增加 7 个（`autoLockCancelThenRetrySameTargetOldRequestIgnoredNewRequestApplies`、`approveRequestWithPasswordLockDuringVerificationDoesNotApprove`、`passwordChangeCancelledWhileComputingNewWrapLeavesWrapUntouched`、`passwordChangeCancelledThenRetriedDoesNotWriteStalePreparedWrap`、`passwordChangeLockedWhileComputingNewWrapDoesNotApplyEvenAfterReunlock`、`passwordWrapWriteFailureKeepsOldWrapIntact`（注入临时文件失败/改名前失败 + 非 root 只读目录）、`unlockedLegacyRecoveryRequiresVerificationAndNeverTrustsAuthViaString`）；`RecoveryStorageTest` 增加 2 个（`legacyRecoveryOldPasswordChallengeIsOneTimeAndNeverReusable`、`legacyRecoverySystemAuthChallengesBindKindStateAndLock`），并更新旧行为的断言；`PasswordSheetTest` 断言“忘了旧密码”提示文案。
+- 上一轮记录（已并入上面的总数）：195 个用例全过，`failures=0`（含新加的弹层层级用例）。
 - 新增 `AutoLockPasswordSheetTest`（2 个，Robolectric + Compose UI test）：弹层层级里真能查到「密码不对，请再试一次」那行字，没错时不显示。之前它在 state 之外、走 Toast，已经被端到端验收判过。
 - 新增 `AutoLockLoosenPasswordFallbackTest`（11 个，Robolectric，真 `AppViewModel` + 真 `VaultRepository`）：无指纹时问密码、取消不变、输错时错误字和弹层同时在且不靠 Toast、再输入清掉错误字、错后输对生效、输对后新开 VM 仍读到新档位、改严不弹验证、有指纹时只认指纹（密码/设备锁屏/空手都被拒且不开密码框）、`setAutoLock(更宽, VIA_PASSWORD)` 晃不过闸、密码不进 state 也不落盘、无指纹无密码时的提示。
 - 改前红：新 API 还不存在，编译直接失败（`Unresolved reference: autoLockProofFor / confirmAutoLockPassword / AutoLockProof …`），见 PR 描述。

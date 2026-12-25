@@ -46,6 +46,7 @@ import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.BundleWire
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
+import io.github.cyancity.easyunlocker.data.LegacyRecoveryVaultAuthKind
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.ui.AppScreen
@@ -199,17 +200,33 @@ class MainActivity : FragmentActivity() {
                         saveRecovery.launch("easy-unlocker-recovery.txt")
                     },
                     onOpenLegacyRecovery = {
-                        val st = vm.state.value
-                        val isUnlocked = st.screen != Screen.Unlock && st.screen != Screen.Setup
-                        when (RecoveryStorage.evaluateLegacyAccess(isUnlocked, st.hasPassword, st.canFingerprint)) {
-                            LegacyRecoveryAccess.ALLOW_DIRECT ->
-                                vm.openLegacyRecoveryMigration(RecoveryStorage.AUTH_NONE)
+                        when (vm.legacyRecoveryAccess()) {
+                            // 已解锁且有密码：必须先验旧密码或强指纹，不再因为“已解锁”直接放行。
+                            LegacyRecoveryAccess.REQUIRE_OLD_PASSWORD_OR_BIOMETRIC -> vm.promptLegacyRecoveryAuth()
+                            // 已解锁且没密码：先过系统锁屏（device credential）认证。
+                            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL -> startLegacyRecoverySystemAuth(
+                                LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL,
+                                title = "验证系统锁屏以查看旧恢复码",
+                                requireBiometric = false,
+                                passedVia = { via -> via == ApprovalPolicy.VIA_BIOMETRIC || via == ApprovalPolicy.VIA_DEVICE_CREDENTIAL },
+                            )
+                            // 没有可用系统认证才维持现状：直接放行并显示无锁屏说明。
+                            LegacyRecoveryAccess.ALLOW_DIRECT -> vm.openLegacyRecoveryWithoutAuth()
                             LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK ->
                                 vm.toast("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")
-                            LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH ->
-                                confirmBiometric("验证本人以查看旧恢复码") { authVia ->
-                                    vm.openLegacyRecoveryMigration(authVia)
+                            LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH -> {
+                                if (vm.usableDeviceCredential()) {
+                                    startLegacyRecoverySystemAuth(
+                                        LegacyRecoveryVaultAuthKind.LOCAL_AUTH,
+                                        title = "验证本人以查看旧恢复码",
+                                        requireBiometric = false,
+                                        passedVia = { via -> via == ApprovalPolicy.VIA_BIOMETRIC || via == ApprovalPolicy.VIA_DEVICE_CREDENTIAL },
+                                    )
+                                } else {
+                                    // 锁着、没密码、没指纹、设备也没锁屏：维持现状直接放行并带说明。
+                                    vm.openLegacyRecoveryWithoutAuth()
                                 }
+                            }
                         }
                     },
                     onCloseLegacyRecovery = vm::closeLegacyRecoveryMigration,
@@ -370,7 +387,7 @@ class MainActivity : FragmentActivity() {
                                     subtitle = "验证指纹后生效",
                                     requireBiometric = true,
                                     onMissingBiometric = {
-                                        vm.cancelPendingPasswordOsAuth(challengeId, "这台手机没有可用指纹，请改用旧密码或恢复码验证")
+                                        vm.cancelPendingPasswordOsAuth(challengeId, "这台手机没有可用指纹，请改用旧密码验证")
                                     },
                                     onError = { err ->
                                         vm.cancelPendingPasswordOsAuth(challengeId, err.ifBlank { "指纹验证未完成" })
@@ -394,7 +411,7 @@ class MainActivity : FragmentActivity() {
                                     subtitle = "验证指纹后清除解锁密码",
                                     requireBiometric = true,
                                     onMissingBiometric = {
-                                        vm.cancelPendingPasswordOsAuth(challengeId, "这台手机没有可用指纹，请改用旧密码或恢复码验证")
+                                        vm.cancelPendingPasswordOsAuth(challengeId, "这台手机没有可用指纹，请改用旧密码验证")
                                     },
                                     onError = { err ->
                                         vm.cancelPendingPasswordOsAuth(challengeId, err.ifBlank { "指纹验证未完成" })
@@ -434,7 +451,17 @@ class MainActivity : FragmentActivity() {
                         }
                     },
                     onChangePasswordWithRecovery = vm::changePasswordWithRecoveryCode,
-                    onClearPasswordWithRecovery = vm::clearPasswordWithRecoveryCode,
+                    onLegacyRecoveryOldPassword = vm::submitLegacyRecoveryOldPassword,
+                    onLegacyRecoveryBiometric = {
+                        if (!authenticating) {
+                            val requestId = vm.beginLegacyRecoveryBiometric()
+                            if (requestId != null) {
+                                runLegacyRecoveryBiometric(requestId)
+                            }
+                        }
+                    },
+                    onLegacyRecoveryAuthTyping = vm::clearLegacyRecoveryAuthError,
+                    onCloseLegacyRecoveryAuth = { vm.closeLegacyRecoveryAuthPrompt() },
                     onToastShown = vm::clearToast,
                     onApprovedClose = {
                         if (vm.state.value.screen == Screen.Approved) finish()
@@ -595,6 +622,52 @@ class MainActivity : FragmentActivity() {
                 vm.onBiometricSealUnavailable("当前设备未录入指纹或未开启锁屏，暂无法启用指纹封存")
             },
         )
+    }
+
+    /** 查看旧恢复码的系统认证（强指纹/系统锁屏）：成功后消费一次性凭证，不经 via 字符串判定。 */
+    private fun runLegacyRecoveryBiometric(requestId: Long) {
+        confirmBiometric(
+            title = "验证强指纹以查看旧恢复码",
+            subtitle = "验证后显示旧明文恢复码文件内容",
+            requireBiometric = true,
+            onMissingBiometric = {
+                vm.cancelLegacyRecoveryAuth(requestId, "这台手机没有可用指纹，请改用旧密码验证")
+            },
+            onError = { err ->
+                vm.cancelLegacyRecoveryAuth(requestId, err.ifBlank { "指纹验证未完成" })
+            },
+        ) { via ->
+            vm.confirmLegacyRecoverySystemAuth(requestId, systemAuthPassed = via == ApprovalPolicy.VIA_BIOMETRIC)
+        }
+    }
+
+    private fun startLegacyRecoverySystemAuth(
+        kind: LegacyRecoveryVaultAuthKind,
+        title: String,
+        requireBiometric: Boolean,
+        passedVia: (String) -> Boolean,
+    ) {
+        if (authenticating) return
+        val requestId = vm.startLegacyRecoverySystemAuth(kind) ?: return
+        confirmBiometric(
+            title = title,
+            subtitle = "验证后显示旧明文恢复码文件内容",
+            requireBiometric = requireBiometric,
+            onUnavailable = {
+                if (kind == LegacyRecoveryVaultAuthKind.LOCAL_AUTH) {
+                    // 系统没有可用认证：取消这次挑战，维持现状直接放行并带无锁屏说明。
+                    vm.cancelLegacyRecoveryAuth(requestId)
+                    vm.openLegacyRecoveryWithoutAuth()
+                } else {
+                    vm.cancelLegacyRecoveryAuth(requestId, "当前设备未开启系统锁屏，无法验证")
+                }
+            },
+            onError = { err ->
+                vm.cancelLegacyRecoveryAuth(requestId, err.ifBlank { "系统验证未完成" })
+            },
+        ) { via ->
+            vm.confirmLegacyRecoverySystemAuth(requestId, systemAuthPassed = passedVia(via))
+        }
     }
 
     private fun confirmBiometric(

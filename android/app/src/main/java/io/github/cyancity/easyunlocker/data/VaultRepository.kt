@@ -34,6 +34,31 @@ class PasswordOsAuthChallenge internal constructor(
     internal var consumed: Boolean = false
 }
 
+/** 查看/清理旧明文恢复码前的验身方式；仅由仓库按当前库状态颁发。 */
+enum class LegacyRecoveryVaultAuthKind {
+    /** 已解锁且有密码：验旧密码。 */
+    OLD_PASSWORD,
+    /** 已解锁且有密码：验强指纹（BIOMETRIC_STRONG）。 */
+    STRONG_BIOMETRIC,
+    /** 已解锁且没密码：验系统锁屏凭证。 */
+    DEVICE_CREDENTIAL,
+    /** 锁着且没密码没指纹：本机认证（生物识别或系统锁屏；无锁屏设备走维持现状的提示路径）。 */
+    LOCAL_AUTH,
+}
+
+/**
+ * 由 [VaultRepository.issueLegacyRecoveryChallenge] 颁发的一次性凭证。
+ * 绑定仓库实例、验身类型与 [epoch]（解锁代次）：外部伪造不了，成功/失败/取消即 consumed 不可重放，锁库作废。
+ */
+class LegacyRecoveryChallenge internal constructor(
+    internal val repo: VaultRepository,
+    internal val kind: LegacyRecoveryVaultAuthKind,
+    internal val epoch: Long,
+) {
+    @Volatile
+    internal var consumed: Boolean = false
+}
+
 class VaultRepository internal constructor(
     private val filesDir: File,
     private val externalDocsDir: File?,
@@ -101,7 +126,98 @@ class VaultRepository internal constructor(
     fun inspectLegacyRecoveryFiles(): LegacyRecoveryStatus =
         RecoveryStorage.inspectLegacyPlaintextFiles(filesDir, externalDocsDir)
 
-    fun readLegacyRecoveryForMigration(): String? =
+    /** 单测钩子：锁外计算新密码包（Argon2id）之前被调，用来复现算到一半取消/锁库。 */
+    internal var wrapComputeGateForTest: (() -> Unit)? = null
+
+    /**
+     * 颁发查看旧明文恢复码用的一次性验身凭证。类型必须与当前库状态匹配，伪造不了也跨不过锁库：
+     * - OLD_PASSWORD / STRONG_BIOMETRIC：已解锁且有密码；
+     * - DEVICE_CREDENTIAL：已解锁且没密码；
+     * - LOCAL_AUTH：锁着且没密码没指纹。
+     */
+    @Synchronized
+    fun issueLegacyRecoveryChallenge(kind: LegacyRecoveryVaultAuthKind): LegacyRecoveryChallenge {
+        val unlocked = key != null
+        val hasPassword = passwordWrap.hasWrap()
+        val allowed = when (kind) {
+            LegacyRecoveryVaultAuthKind.OLD_PASSWORD,
+            LegacyRecoveryVaultAuthKind.STRONG_BIOMETRIC -> unlocked && hasPassword
+            LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL -> unlocked && !hasPassword
+            LegacyRecoveryVaultAuthKind.LOCAL_AUTH -> !unlocked && !hasPassword && !wrap.hasWrap()
+        }
+        check(allowed) { "当前状态不能使用这种验证方式" }
+        return LegacyRecoveryChallenge(repo = this, kind = kind, epoch = unlockEpoch)
+    }
+
+    private fun requireLegacyChallengeLocked(challenge: LegacyRecoveryChallenge, kind: LegacyRecoveryVaultAuthKind) {
+        check(challenge.repo === this && !challenge.consumed && challenge.epoch == unlockEpoch) {
+            "身份验证已失效，请重新验证"
+        }
+        check(challenge.kind == kind) { "当前状态不能使用这种验证方式" }
+    }
+
+    /**
+     * 验旧密码消费一次性凭证（用于已解锁时查看旧恢复码）。Argon2id 在锁外跑；
+     * 凭证在本次尝试开始时就标记 consumed，输错也作废不可重放。返回 true 才算验过。
+     */
+    fun verifyLegacyRecoveryWithOldPassword(challenge: LegacyRecoveryChallenge, oldPassword: String): Boolean {
+        val startEpoch = synchronized(this) {
+            key ?: error("库已上锁，请先解锁")
+            requireLegacyChallengeLocked(challenge, LegacyRecoveryVaultAuthKind.OLD_PASSWORD)
+            check(passwordWrap.hasWrap()) { "当前未设置解锁密码" }
+            challenge.consumed = true
+            unlockEpoch
+        }
+        if (oldPassword.isEmpty()) return false
+        val unwrapped = try {
+            passwordWrap.unwrap(oldPassword)
+        } catch (e: Exception) {
+            return false
+        }
+        return try {
+            synchronized(this) {
+                val k = key ?: return false
+                if (unlockEpoch != startEpoch) return false
+                java.security.MessageDigest.isEqual(unwrapped, k)
+            }
+        } finally {
+            unwrapped.fill(0)
+        }
+    }
+
+    /**
+     * 消费系统认证（强指纹 / 系统锁屏 / 锁着时的本机认证）换来的一次性凭证。
+     * 不信任外部 via 字符串：解锁代次、仓库实例与认证类型都在这里核对，且必须与当前库状态一致。
+     * 锁着且没密码没指纹的老路径在系统没有可用认证时会以 [systemAuthPassed] = false 走“维持现状”；
+     * 其余类型必须系统认证真的通过。无论成败凭证都立即作废。
+     */
+    @Synchronized
+    fun consumeLegacyRecoveryChallenge(
+        challenge: LegacyRecoveryChallenge,
+        kind: LegacyRecoveryVaultAuthKind,
+        systemAuthPassed: Boolean = true,
+    ): Boolean {
+        requireLegacyChallengeLocked(challenge, kind)
+        challenge.consumed = true
+        val unlocked = key != null
+        val hasPassword = passwordWrap.hasWrap()
+        val stateOk = when (kind) {
+            LegacyRecoveryVaultAuthKind.OLD_PASSWORD,
+            LegacyRecoveryVaultAuthKind.STRONG_BIOMETRIC -> unlocked && hasPassword
+            LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL -> unlocked && !hasPassword
+            LegacyRecoveryVaultAuthKind.LOCAL_AUTH -> !unlocked && !hasPassword && !wrap.hasWrap()
+        }
+        if (!stateOk) return false
+        return when (kind) {
+            LegacyRecoveryVaultAuthKind.OLD_PASSWORD,
+            LegacyRecoveryVaultAuthKind.STRONG_BIOMETRIC,
+            LegacyRecoveryVaultAuthKind.DEVICE_CREDENTIAL -> systemAuthPassed
+            LegacyRecoveryVaultAuthKind.LOCAL_AUTH -> true
+        }
+    }
+
+    /** 仅在已通过上述一次性凭证验证后由仓库自身读取旧明文恢复码；仓库外请走验证流程。 */
+    internal fun readLegacyRecoveryAfterVerifiedAccess(): String? =
         RecoveryStorage.readLegacyPlaintextRecovery(filesDir, externalDocsDir)
 
     fun deleteLegacyRecoveryFiles(): RecoveryCleanupResult =
@@ -114,6 +230,39 @@ class VaultRepository internal constructor(
         cache = null
         unlockEpoch++
         onboardingPasswordAllowed = false
+    }
+
+    /** 持锁时的当前钥匙副本、解锁代次与 password.wrap 内容摘要：锁外算新包用，算完再回锁内核对。 */
+    private data class PasswordCommitStart(
+        val epoch: Long,
+        val keyCopy: ByteArray,
+        val wrapDigest: String?,
+    )
+
+    @Synchronized
+    private fun beginPasswordCommit(): PasswordCommitStart {
+        val k = key ?: error("库已上锁，请先解锁")
+        return PasswordCommitStart(unlockEpoch, k.copyOf(), passwordWrap.contentDigest())
+    }
+
+    /**
+     * 锁外算好新包后回锁内提交：当前仍解锁、解锁代次未变、当前钥匙仍是同一把、password.wrap 没被并发改过，
+     * 且 [shouldCommit] 仍成立，才把已算好的 v1 JSON 原子写入。任一校验失败都不写盘，旧 password.wrap 原样保留。
+     */
+    private fun commitPreparedWrapLocked(
+        start: PasswordCommitStart,
+        preparedContent: String,
+        shouldCommit: () -> Boolean,
+    ): Boolean {
+        val k = key ?: error("库已上锁，请先解锁")
+        check(unlockEpoch == start.epoch) { "库已上锁，请重新验证" }
+        check(java.security.MessageDigest.isEqual(k, start.keyCopy)) { "库已上锁，请重新验证" }
+        check(passwordWrap.contentDigest() == start.wrapDigest) { "密码包已被其他操作更新，请重试" }
+        if (!shouldCommit()) return false
+        passwordWrap.writeContent(preparedContent)
+        passwordClearedHere = false
+        onboardingPasswordAllowed = false
+        return true
     }
 
     fun isUnlocked(): Boolean = key != null
@@ -175,21 +324,31 @@ class VaultRepository internal constructor(
      * 仅限建库、恢复码导入或恢复码解锁无密码库后的引导流程设置首个解锁密码。
      * 离开引导或中途锁库即失效；已有密码时直接拒绝。
      */
-    @Synchronized
     fun setInitialPasswordInOnboarding(
         password: String,
         shouldCommit: () -> Boolean = { true },
     ): Boolean {
-        val k = key ?: error("库已上锁，请先解锁")
-        check(onboardingPasswordAllowed && !passwordWrap.hasWrap()) {
-            "当前状态不能直接设置解锁密码，请先完成身份验证"
+        val start = synchronized(this) {
+            key ?: error("库已上锁，请先解锁")
+            check(onboardingPasswordAllowed && !passwordWrap.hasWrap()) {
+                "当前状态不能直接设置解锁密码，请先完成身份验证"
+            }
+            validateNewPassword(password)
+            beginPasswordCommit()
         }
-        validateNewPassword(password)
-        if (!shouldCommit()) return false
-        passwordWrap.wrap(k, password)
-        passwordClearedHere = false
-        onboardingPasswordAllowed = false
-        return true
+        try {
+            wrapComputeGateForTest?.invoke()
+            // 锁外只算新包（Argon2id + AES-GCM），不碰磁盘。
+            val prepared = passwordWrap.encrypt(start.keyCopy, password)
+            return synchronized(this) {
+                check(onboardingPasswordAllowed && !passwordWrap.hasWrap()) {
+                    "当前状态不能直接设置解锁密码，请先完成身份验证"
+                }
+                commitPreparedWrapLocked(start, prepared, shouldCommit)
+            }
+        } finally {
+            start.keyCopy.fill(0)
+        }
     }
 
     /**
@@ -200,7 +359,7 @@ class VaultRepository internal constructor(
     fun issuePasswordOsAuthChallenge(kind: PasswordOsAuthKind): PasswordOsAuthChallenge {
         key ?: error("库已上锁，请先解锁")
         if (kind == PasswordOsAuthKind.DEVICE_CREDENTIAL) {
-            check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码、强指纹或恢复码验证" }
+            check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }
         }
         return PasswordOsAuthChallenge(repo = this, kind = kind, epoch = unlockEpoch)
     }
@@ -214,33 +373,36 @@ class VaultRepository internal constructor(
         newPassword: String,
         shouldCommit: () -> Boolean = { true },
     ): Boolean {
-        val startEpoch = synchronized(this) {
+        val start = synchronized(this) {
             key ?: error("库已上锁，请先解锁")
             check(passwordWrap.hasWrap()) { "当前未设置解锁密码" }
-            unlockEpoch
+            beginPasswordCommit()
         }
-        if (oldPassword.isEmpty()) throw IllegalArgumentException(WRONG_OLD_PASSWORD)
-        validateNewPassword(newPassword)
-        val unwrapped = try {
-            passwordWrap.unwrap(oldPassword)
-        } catch (e: Exception) {
-            throw IllegalArgumentException(WRONG_OLD_PASSWORD)
-        }
-        return try {
-            synchronized(this) {
-                val k = key ?: error("库已上锁，请先解锁")
-                check(unlockEpoch == startEpoch) { "库已上锁，请重新验证" }
-                if (!passwordWrap.hasWrap() || !java.security.MessageDigest.isEqual(unwrapped, k)) {
+        try {
+            if (oldPassword.isEmpty()) throw IllegalArgumentException(WRONG_OLD_PASSWORD)
+            validateNewPassword(newPassword)
+            // 验旧密码的 unwrap 在锁外跑。
+            val unwrapped = try {
+                passwordWrap.unwrap(oldPassword)
+            } catch (e: Exception) {
+                throw IllegalArgumentException(WRONG_OLD_PASSWORD)
+            }
+            try {
+                if (!java.security.MessageDigest.isEqual(unwrapped, start.keyCopy)) {
                     throw IllegalArgumentException(WRONG_OLD_PASSWORD)
                 }
-                if (!shouldCommit()) return false
-                passwordWrap.wrap(k, newPassword)
-                passwordClearedHere = false
-                onboardingPasswordAllowed = false
-                true
+            } finally {
+                unwrapped.fill(0)
+            }
+            // 新包（Argon2id + AES-GCM）同样在锁外算好，不持锁跑 KDF、不碰磁盘。
+            wrapComputeGateForTest?.invoke()
+            val prepared = passwordWrap.encrypt(start.keyCopy, newPassword)
+            return synchronized(this) {
+                check(passwordWrap.hasWrap()) { "当前未设置解锁密码" }
+                commitPreparedWrapLocked(start, prepared, shouldCommit)
             }
         } finally {
-            unwrapped.fill(0)
+            start.keyCopy.fill(0)
         }
     }
 
@@ -287,34 +449,35 @@ class VaultRepository internal constructor(
         newPassword: String,
         shouldCommit: () -> Boolean = { true },
     ): Boolean {
-        val startEpoch = synchronized(this) {
+        val start = synchronized(this) {
             key ?: error("库已上锁，请先解锁")
             check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }
-            unlockEpoch
+            beginPasswordCommit()
         }
-        if (recoveryCode.isBlank()) throw IllegalArgumentException(WRONG_RECOVERY_CODE)
-        validateNewPassword(newPassword)
-        val derived = try {
-            unlockFromRecovery(recoveryCode)
-        } catch (e: Exception) {
-            throw IllegalArgumentException(WRONG_RECOVERY_CODE)
-        }
-        return try {
-            synchronized(this) {
-                val k = key ?: error("库已上锁，请先解锁")
-                check(unlockEpoch == startEpoch) { "库已上锁，请重新验证" }
-                check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }
-                if (!java.security.MessageDigest.isEqual(derived, k)) {
+        try {
+            if (recoveryCode.isBlank()) throw IllegalArgumentException(WRONG_RECOVERY_CODE)
+            validateNewPassword(newPassword)
+            // 恢复码派生也在锁外跑。
+            val derived = try {
+                unlockFromRecovery(recoveryCode)
+            } catch (e: Exception) {
+                throw IllegalArgumentException(WRONG_RECOVERY_CODE)
+            }
+            try {
+                if (!java.security.MessageDigest.isEqual(derived, start.keyCopy)) {
                     throw IllegalArgumentException(WRONG_RECOVERY_CODE)
                 }
-                if (!shouldCommit()) return false
-                passwordWrap.wrap(k, newPassword)
-                passwordClearedHere = false
-                onboardingPasswordAllowed = false
-                true
+            } finally {
+                derived.fill(0)
+            }
+            wrapComputeGateForTest?.invoke()
+            val prepared = passwordWrap.encrypt(start.keyCopy, newPassword)
+            return synchronized(this) {
+                check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }
+                commitPreparedWrapLocked(start, prepared, shouldCommit)
             }
         } finally {
-            derived.fill(0)
+            start.keyCopy.fill(0)
         }
     }
 
@@ -323,26 +486,35 @@ class VaultRepository internal constructor(
      * - [PasswordOsAuthKind.STRONG_BIOMETRIC]：可用于首次设置或更换已有密码；
      * - [PasswordOsAuthKind.DEVICE_CREDENTIAL]：仅允许当前无密码时的首次设置。
      */
-    @Synchronized
     fun changePasswordWithOsAuth(
         challenge: PasswordOsAuthChallenge,
         newPassword: String,
         shouldCommit: () -> Boolean = { true },
     ): Boolean {
-        val k = key ?: error("库已上锁，请先解锁")
-        check(challenge.repo === this && !challenge.consumed && challenge.epoch == unlockEpoch) {
-            "身份验证已失效，请重新验证"
+        val start = synchronized(this) {
+            key ?: error("库已上锁，请先解锁")
+            check(challenge.repo === this && !challenge.consumed && challenge.epoch == unlockEpoch) {
+                "身份验证已失效，请重新验证"
+            }
+            if (challenge.kind == PasswordOsAuthKind.DEVICE_CREDENTIAL) {
+                check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }
+            }
+            validateNewPassword(newPassword)
+            challenge.consumed = true
+            beginPasswordCommit()
         }
-        if (challenge.kind == PasswordOsAuthKind.DEVICE_CREDENTIAL) {
-            check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码、强指纹或恢复码验证" }
+        try {
+            wrapComputeGateForTest?.invoke()
+            val prepared = passwordWrap.encrypt(start.keyCopy, newPassword)
+            return synchronized(this) {
+                if (challenge.kind == PasswordOsAuthKind.DEVICE_CREDENTIAL) {
+                    check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }
+                }
+                commitPreparedWrapLocked(start, prepared, shouldCommit)
+            }
+        } finally {
+            start.keyCopy.fill(0)
         }
-        validateNewPassword(newPassword)
-        challenge.consumed = true
-        if (!shouldCommit()) return false
-        passwordWrap.wrap(k, newPassword)
-        passwordClearedHere = false
-        onboardingPasswordAllowed = false
-        return true
     }
 
     /** 消费一次性强指纹认证挑战并清除密码（绝不接受系统锁屏凭证）。 */
@@ -353,7 +525,7 @@ class VaultRepository internal constructor(
     ): Boolean {
         check(key != null) { "库已上锁，请先解锁" }
         check(challenge.kind == PasswordOsAuthKind.STRONG_BIOMETRIC) {
-            "清除解锁密码需要旧密码、强指纹或恢复码验证"
+            "清除解锁密码需要旧密码或强指纹验证"
         }
         check(challenge.repo === this && !challenge.consumed && challenge.epoch == unlockEpoch) {
             "身份验证已失效，请重新验证"

@@ -9,11 +9,15 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * 验证 PasswordSheet 清晰展示验证入口、忘了旧密码的恢复码/指纹出口，以及弹层内常驻错误提示。
+ * 验证 PasswordSheet 清晰展示验证入口、忘了旧密码的「导出密文备份→导入并填恢复码」说明，以及弹层内常驻错误提示。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class PasswordSheetTest {
+    private companion object {
+        const val FORGOT_PASSWORD_HINT = "忘了旧密码：先导出密文备份，再导入它并填恢复码，即可重设。"
+    }
+
     @get:Rule
     val compose = createComposeRule()
 
@@ -34,7 +38,6 @@ class PasswordSheetTest {
                     onClearWithBiometric = {},
                     onSetFirstWithDeviceCredential = { _, _ -> },
                     onChangeWithRecoveryCode = { _, _, _ -> },
-                    onClearWithRecoveryCode = {},
                     onCancel = {},
                 )
             }
@@ -45,6 +48,8 @@ class PasswordSheetTest {
         compose.onNodeWithText("恢复码").assertDoesNotExist()
         compose.onNodeWithText("指纹").assertDoesNotExist()
         compose.onNodeWithText("旧密码不对，请再试一次").assertExists()
+        // 已有密码时恢复码不能直接换/清；忘了旧密码走「导出密文备份→导入并填恢复码」重设。
+        compose.onNodeWithText(FORGOT_PASSWORD_HINT, substring = true).assertExists()
     }
 
     @Test
@@ -64,7 +69,6 @@ class PasswordSheetTest {
                     onClearWithBiometric = {},
                     onSetFirstWithDeviceCredential = { _, _ -> },
                     onChangeWithRecoveryCode = { _, _, _ -> },
-                    onClearWithRecoveryCode = {},
                     onCancel = {},
                 )
             }
@@ -73,6 +77,7 @@ class PasswordSheetTest {
         compose.onNodeWithText("指纹").assertExists()
         // 已有密码时恢复码不能绕过旧密码。
         compose.onNodeWithText("恢复码").assertDoesNotExist()
+        compose.onNodeWithText(FORGOT_PASSWORD_HINT, substring = true).assertExists()
     }
 
     @Test
@@ -92,7 +97,6 @@ class PasswordSheetTest {
                     onClearWithBiometric = {},
                     onSetFirstWithDeviceCredential = { _, _ -> },
                     onChangeWithRecoveryCode = { _, _, _ -> },
-                    onClearWithRecoveryCode = {},
                     onCancel = {},
                 )
             }

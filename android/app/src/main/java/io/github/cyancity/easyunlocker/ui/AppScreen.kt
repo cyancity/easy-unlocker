@@ -144,7 +144,10 @@ fun AppScreen(
     onClearPasswordWithBiometric: () -> Unit,
     onSetFirstPasswordWithDeviceCredential: (String, String) -> Unit,
     onChangePasswordWithRecovery: (String, String, String) -> Unit,
-    onClearPasswordWithRecovery: (String) -> Unit,
+    onLegacyRecoveryOldPassword: (String) -> Unit,
+    onLegacyRecoveryBiometric: () -> Unit,
+    onLegacyRecoveryAuthTyping: () -> Unit,
+    onCloseLegacyRecoveryAuth: () -> Unit,
     onToastShown: () -> Unit,
     onApprovedClose: () -> Unit,
 ) {
@@ -160,9 +163,10 @@ fun AppScreen(
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
 
-    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoverySheetOpen || state.itemLeasePrompt != null || state.autoLockPasswordTarget != null || state.passwordSheetOpen) {
+    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoveryAuthPromptOpen || state.legacyRecoverySheetOpen || state.itemLeasePrompt != null || state.autoLockPasswordTarget != null || state.passwordSheetOpen) {
         when {
             state.itemLeasePrompt != null -> onDismissItemLeasePrompt()
+            state.legacyRecoveryAuthPromptOpen -> onCloseLegacyRecoveryAuth()
             state.legacyRecoverySheetOpen -> onCloseLegacyRecovery()
             state.autoLockPasswordTarget != null -> onCancelAutoLockPassword()
             state.passwordSheetOpen -> onClosePasswordSheet()
@@ -534,6 +538,21 @@ fun AppScreen(
                 }
             }
         }
+        if (sheetsAllowed && state.legacyRecoveryAuthPromptOpen) {
+            Box(Modifier.fillMaxSize()) {
+                SheetScrim(onDismiss = onCloseLegacyRecoveryAuth) {
+                    LegacyRecoveryAuthSheet(
+                        canBiometric = state.legacyRecoveryCanBiometric,
+                        error = state.legacyRecoveryAuthError,
+                        busy = state.legacyRecoveryAuthBusy,
+                        onTyping = onLegacyRecoveryAuthTyping,
+                        onSubmitOldPassword = onLegacyRecoveryOldPassword,
+                        onBiometric = onLegacyRecoveryBiometric,
+                        onCancel = onCloseLegacyRecoveryAuth,
+                    )
+                }
+            }
+        }
         if (sheetsAllowed && state.passwordSheetOpen) {
             Box(Modifier.fillMaxSize()) {
                 SheetScrim(onDismiss = onClosePasswordSheet) {
@@ -550,7 +569,6 @@ fun AppScreen(
                         onClearWithBiometric = onClearPasswordWithBiometric,
                         onSetFirstWithDeviceCredential = onSetFirstPasswordWithDeviceCredential,
                         onChangeWithRecoveryCode = onChangePasswordWithRecovery,
-                        onClearWithRecoveryCode = onClearPasswordWithRecovery,
                         onCancel = onClosePasswordSheet,
                     )
                 }
