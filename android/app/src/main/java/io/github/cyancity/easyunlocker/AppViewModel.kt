@@ -49,6 +49,7 @@ import io.github.cyancity.easyunlocker.data.ReservedItem
 import io.github.cyancity.easyunlocker.data.SyncResult
 import io.github.cyancity.easyunlocker.data.UnlockMethod
 import io.github.cyancity.easyunlocker.data.VaultAuthFlow
+import io.github.cyancity.easyunlocker.data.VaultCommittedException
 import io.github.cyancity.easyunlocker.data.VaultField
 import io.github.cyancity.easyunlocker.data.VaultItem
 import io.github.cyancity.easyunlocker.data.VaultRepository
@@ -360,6 +361,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         repo.onSaved = onVaultSaved
         VaultSession.attach(onVaultLocked)
         VaultSession.autoLock.timeout = _state.value.autoLock
+        // 上次进程导入/新建已经改名提交但没来得及记网关待确认：补记，避免静默跳过覆盖确认。
+        if (repo.consumeRecoveredImportCommitted()) {
+            markAllGatewaysPending()
+            val activeKey = _state.value.activePairing?.let(::pairingRemoteKey)
+            _state.value = _state.value.copy(
+                vaultOverwriteAvailable = activeKey != null && replaceMarkers.pendingToken(activeKey) != null,
+            )
+        }
     }
 
     /**
@@ -1044,7 +1053,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val code = _state.value.recoveryPreview
         val gen = lockGen.get()
         bg {
-            val sealOutcome = repo.create(code, sealBiometric = authSucceeded)
+            val sealOutcome = try {
+                repo.create(code, sealBiometric = authSucceeded)
+            } catch (e: VaultCommittedException) {
+                markAllGatewaysPending()
+                main.post {
+                    applyLocked()
+                    val activeKey = _state.value.activePairing?.let(::pairingRemoteKey)
+                    _state.value = _state.value.copy(
+                        message = e.message ?: "",
+                        toast = e.message ?: "",
+                        loading = false,
+                        vaultOverwriteAvailable = activeKey != null && replaceMarkers.pendingToken(activeKey) != null,
+                    )
+                }
+                return@bg
+            }
             markAllGatewaysPending()
             if (lockGen.get() != gen) {
                 repo.lock()
@@ -1912,7 +1936,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val gen = lockGen.get()
         val previousOverwriteRequest = pendingOverwriteRequest
         bg {
-            repo.importBytes(raw, code)
+            try {
+                repo.importBytes(raw, code)
+            } catch (e: VaultCommittedException) {
+                // 新库已经落盘但提交后收尾失败：切回解锁页，固定提示用新库恢复码重新解锁，不能说“导入失败”。
+                markAllGatewaysPending()
+                main.post {
+                    applyLocked()
+                    val activeKey = _state.value.activePairing?.let(::pairingRemoteKey)
+                    _state.value = _state.value.copy(
+                        message = e.message ?: "已导入，请用新库的恢复码重新解锁",
+                        toast = e.message ?: "已导入，请用新库的恢复码重新解锁",
+                        loading = false,
+                        vaultOverwriteAvailable = activeKey != null && replaceMarkers.pendingToken(activeKey) != null,
+                    )
+                }
+                return@bg
+            }
             markAllGatewaysPending()
             if (lockGen.get() != gen) {
                 repo.lock()
