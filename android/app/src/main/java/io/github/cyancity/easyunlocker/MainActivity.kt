@@ -325,6 +325,8 @@ class MainActivity : FragmentActivity() {
                     },
                     onConfirmVaultImport = vm::confirmVaultImport,
                     onCancelVaultImport = vm::cancelVaultImport,
+                    onConfirmVaultOverwrite = vm::confirmVaultOverwrite,
+                    onCancelVaultOverwrite = vm::cancelVaultOverwrite,
                     onToggleImport = vm::toggleImport,
                     onToggleAllImport = vm::toggleAllImport,
                     onConfirmImport = vm::confirmImport,

@@ -36,6 +36,15 @@ class VaultRepository internal constructor(
     @Volatile
     private var passwordClearedHere = false
 
+    /**
+     * 新建或导入换库时递增。VaultSyncer 看到这个号变了就丢掉旧版本号和「上次推过」缓存，
+     * 下次同步先拉取核对，避免拿旧 rev 把网关上另一份库直接盖掉。解锁同一个库不变。
+     */
+    @Volatile
+    private var vaultReplaceEpoch = 0L
+
+    fun vaultReplaceEpoch(): Long = vaultReplaceEpoch
+
     fun exists(): Boolean = file.exists()
     fun canFingerprint(): Boolean = wrap.hasWrap()
 
@@ -94,6 +103,7 @@ class VaultRepository internal constructor(
             recovery.fill(0)
         }
         val fresh = VaultPlaintext(vaultId = UUID.randomUUID().toString())
+        vaultReplaceEpoch++
         try {
             persist(derived, salt, 3, 64 * 1024, fresh)
         } catch (e: Throwable) {
@@ -435,6 +445,7 @@ class VaultRepository internal constructor(
         wrap.clear()
         key?.fill(0)
         key = derived
+        vaultReplaceEpoch++
         if (decoded.vaultId.isBlank()) {
             val withId = decoded.copy(vaultId = UUID.randomUUID().toString())
             save(withId)

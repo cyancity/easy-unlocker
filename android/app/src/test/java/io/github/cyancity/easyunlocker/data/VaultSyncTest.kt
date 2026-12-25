@@ -75,11 +75,20 @@ class VaultSyncTest {
     private fun phone(): VaultRepository = repo("phone").also { it.create(code, sealBiometric = false) }
 
     /** 同一把库钥匙的第二台写入方，代表桌面或 CLI。 */
-    private fun desk(from: String): VaultRepository = repo("desk").also { it.importBytes(from.toByteArray(), code) }
+    private fun desk(from: String, recovery: String = code): VaultRepository =
+        repo("desk").also { it.importBytes(from.toByteArray(), recovery) }
 
     private fun blobOf(repo: VaultRepository) = String(repo.exportBytes(), Charsets.UTF_8)
 
-    private fun namesIn(blob: String): Map<String, String> = desk(blob).items().associate { it.name to it.secret }
+    private fun namesIn(blob: String, recovery: String = code): Map<String, String> =
+        desk(blob, recovery).items().associate { it.name to it.secret }
+
+    /** 另一把恢复码的独立库，模拟用户从别处导入的备份。 */
+    private fun otherVault(recovery: String, name: String, secret: String): VaultRepository =
+        repo("other").also {
+            it.create(recovery, sealBiometric = false)
+            it.add(name, secret)
+        }
 
     @Test
     fun pullMergesDesktopEditsAndPushesPhoneOnlyItemsBack() {
@@ -463,6 +472,110 @@ class VaultSyncTest {
 
         assertTrue(merged is RemoteMerge.Merged)
         assertTrue(desk.items().isEmpty())
+    }
+
+    @Test
+    fun importAnotherVaultDoesNotOverwriteGatewayOnNextPush() {
+        val phone = phone()
+        phone.add("github", "gh-old")
+        val broker = FakeBroker(blobOf(phone))
+        val syncer = VaultSyncer(phone)
+        syncer.pull("gw", broker)
+        val gatewayBefore = broker.blob!!
+        val otherCode = VaultCrypto.newRecoveryCode()
+        val other = otherVault(otherCode, "openai", "sk-new")
+        phone.importBytes(other.exportBytes(), otherCode)
+        clock = 2_000
+        phone.add("mine", "local-new")
+
+        val result = syncer.push("gw", broker)
+
+        assertEquals(SyncResult.OverwriteRequired, result)
+        assertTrue(result.label().contains("确认"))
+        assertEquals(gatewayBefore, broker.blob)
+        assertEquals(1L, broker.rev)
+        assertTrue(broker.expectedRevs.isEmpty())
+        assertEquals(listOf<Long?>(null, null), broker.sinceRevs)
+        assertEquals(setOf("openai", "mine"), phone.items().map { it.name }.toSet())
+    }
+
+    @Test
+    fun confirmingOverwriteUploadsImportedVaultAndReplacesGateway() {
+        val phone = phone()
+        phone.add("github", "gh-old")
+        val broker = FakeBroker(blobOf(phone))
+        val syncer = VaultSyncer(phone)
+        syncer.pull("gw", broker)
+        val otherCode = VaultCrypto.newRecoveryCode()
+        val other = otherVault(otherCode, "openai", "sk-new")
+        phone.importBytes(other.exportBytes(), otherCode)
+        clock = 2_000
+        phone.add("mine", "local-new")
+        assertEquals(SyncResult.OverwriteRequired, syncer.push("gw", broker))
+        assertTrue(broker.expectedRevs.isEmpty())
+
+        val result = syncer.overwriteRemote("gw", broker)
+
+        assertEquals(SyncResult.Synced(MergeStats()), result)
+        assertEquals(mapOf("openai" to "sk-new", "mine" to "local-new"), namesIn(broker.blob!!, otherCode))
+        assertEquals(listOf<Long?>(1L), broker.expectedRevs)
+        assertEquals(2L, broker.rev)
+    }
+
+    @Test
+    fun importingOlderBackupOfSameVaultMergesRemoteEditsInsteadOfOverwriting() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone))
+        val syncer = VaultSyncer(phone)
+        syncer.pull("gw", broker)
+        val olderBackup = phone.exportBytes()
+        val desk = desk(broker.blob!!)
+        clock = 2_000
+        desk.add("openai", "sk")
+        broker.overwrite(blobOf(desk))
+        phone.importBytes(olderBackup, code)
+        clock = 3_000
+        phone.add("mine", "local")
+
+        val result = syncer.push("gw", broker)
+
+        assertEquals(SyncResult.Synced(MergeStats(added = 1)), result)
+        assertEquals(setOf("github", "openai", "mine"), namesIn(broker.blob!!).keys)
+        assertEquals(setOf("github", "openai", "mine"), phone.items().map { it.name }.toSet())
+    }
+
+    @Test
+    fun importUploadsToEmptyGatewayWithoutAskingForConfirmation() {
+        val phone = phone()
+        val syncer = VaultSyncer(phone)
+        val otherCode = VaultCrypto.newRecoveryCode()
+        val other = otherVault(otherCode, "openai", "sk-new")
+        phone.importBytes(other.exportBytes(), otherCode)
+        val broker = FakeBroker()
+
+        val result = syncer.push("gw", broker)
+
+        assertEquals(SyncResult.UpToDate, result)
+        assertEquals(setOf("openai"), namesIn(broker.blob!!, otherCode).keys)
+    }
+
+    @Test
+    fun remoteRekeyWithoutLocalImportStillRejected() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone))
+        val syncer = VaultSyncer(phone)
+        syncer.pull("gw", broker)
+        val otherCode = VaultCrypto.newRecoveryCode()
+        val other = otherVault(otherCode, "openai", "sk-new")
+        broker.overwrite(blobOf(other))
+
+        val result = syncer.pull("gw", broker)
+
+        assertEquals(SyncResult.Rejected, result)
+        assertTrue(broker.expectedRevs.isEmpty())
+        assertEquals(setOf("github"), phone.items().map { it.name }.toSet())
     }
 
     @Test

@@ -41,6 +41,8 @@ sealed interface SyncResult {
     data object UpToDate : SyncResult
     data object Locked : SyncResult
     data object Rejected : SyncResult
+    /** 刚导入/新建了另一份库，网关上的库和本机对不上（解不开或不是同一个库），等用户确认才覆盖。 */
+    data object OverwriteRequired : SyncResult
     data object Busy : SyncResult
     /** 网关回 401：这台手机在网关上已被撤销 / 过期。 */
     data object Unauthorized : SyncResult
@@ -57,6 +59,7 @@ sealed interface SyncResult {
         UpToDate -> "已是最新"
         Locked -> "已上锁，解锁后再同步"
         Rejected -> "网关上的库解不开，已保留本地库并暂停上传"
+        OverwriteRequired -> "网关上的库和本机不一样，已暂停上传，确认后才覆盖网关"
         Busy -> "网关上的库一直在变，稍后再同步"
         Unauthorized -> "这台手机在网关上的授权已失效"
         is Failed -> "同步失败，已保留本地库：$reason"
@@ -73,6 +76,9 @@ sealed interface SyncResult {
 class VaultSyncer(private val repo: VaultRepository) {
     private var boundTo = ""
     private var rev: RemoteRev = RemoteRev.Unknown
+    private var seenReplaceEpoch = repo.vaultReplaceEpoch()
+    /** 进程里换过库（新建/导入），还没和网关核对或确认覆盖。 */
+    private var localVaultReplaced = false
     /** 已知网关上那份与之等价的 (blob, wrap)；本地没再变就不必再传。 */
     private var lastPushed: Pair<String, String>? = null
     /** 最近从网关拉到的 password.wrap：本机没设密码时原样带回，不把别端设的密码包清掉。 */
@@ -88,9 +94,26 @@ class VaultSyncer(private val repo: VaultRepository) {
         if (rev !is RemoteRev.Known) sync(remote, CONFLICT_ROUNDS, null) else upload(remote, CONFLICT_ROUNDS, null)
     }
 
+    /**
+     * 用户明确确认「用本机库覆盖网关」后才调用：不再合并，先拉当前版本，再带 expected_rev
+     * 把本机整份密文推上去；并发写入回 409 就重新拉版本再试，不盲盖。
+     */
+    @Synchronized
+    fun overwriteRemote(remoteKey: String, remote: VaultRemote): SyncResult = guarded(remoteKey) {
+        overwrite(remote, CONFLICT_ROUNDS)
+    }
+
     private fun guarded(remoteKey: String, block: () -> SyncResult): SyncResult {
         if (remoteKey != boundTo) {
             boundTo = remoteKey
+            rev = RemoteRev.Unknown
+            lastPushed = null
+            remoteWrap = ""
+        }
+        val epoch = repo.vaultReplaceEpoch()
+        if (epoch != seenReplaceEpoch) {
+            seenReplaceEpoch = epoch
+            localVaultReplaced = true
             rev = RemoteRev.Unknown
             lastPushed = null
             remoteWrap = ""
@@ -117,9 +140,12 @@ class VaultSyncer(private val repo: VaultRepository) {
                 RemoteMerge.Locked -> SyncResult.Locked
                 RemoteMerge.Rejected -> {
                     rev = RemoteRev.Unknown
-                    SyncResult.Rejected
+                    // 刚换过库时网关上多半还是旧库，解不开不是「别处换了钥匙」，而是等用户
+                    // 决定要不要覆盖；没换过库才沿用原来的拒收 + 远端上锁判定。
+                    if (localVaultReplaced) SyncResult.OverwriteRequired else SyncResult.Rejected
                 }
                 is RemoteMerge.Merged -> {
+                    localVaultReplaced = false
                     rev = pulled.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
                     remoteWrap = pulled.wrap
                     val total = (carried ?: MergeStats()) + merged.stats
@@ -143,11 +169,34 @@ class VaultSyncer(private val repo: VaultRepository) {
                 rev = sent.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
                 lastPushed = payload
                 remoteWrap = payload.second
+                localVaultReplaced = false
                 done(carried)
             }
             is VaultPush.Conflict -> {
                 rev = RemoteRev.Unknown
                 if (rounds <= 1) SyncResult.Busy else sync(remote, rounds - 1, carried)
+            }
+        }
+    }
+
+    private fun overwrite(remote: VaultRemote, rounds: Int): SyncResult {
+        if (!repo.isUnlocked()) return SyncResult.Locked
+        when (val pulled = remote.fetch(null)) {
+            VaultPull.Missing, VaultPull.NotModified -> rev = RemoteRev.Unknown
+            is VaultPull.Fetched -> rev = pulled.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
+        }
+        val payload = outgoing(repo.exportPayloadIfUnlocked() ?: return SyncResult.Locked)
+        return when (val sent = remote.upload(payload.first, payload.second, (rev as? RemoteRev.Known)?.value)) {
+            is VaultPush.Stored -> {
+                rev = sent.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
+                lastPushed = payload
+                remoteWrap = payload.second
+                localVaultReplaced = false
+                SyncResult.Synced(MergeStats())
+            }
+            is VaultPush.Conflict -> {
+                rev = RemoteRev.Unknown
+                if (rounds <= 1) SyncResult.Busy else overwrite(remote, rounds - 1)
             }
         }
     }

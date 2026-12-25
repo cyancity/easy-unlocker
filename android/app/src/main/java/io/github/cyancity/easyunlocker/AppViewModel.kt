@@ -112,6 +112,7 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     pairCodeRole = "",
     joinLinkUrl = "",
     vaultImportPrompt = false,
+    vaultOverwritePrompt = false,
     leases = emptyList(),
     diskWriteEvents = emptyList(),
     legacyRecoverySheetOpen = false,
@@ -174,6 +175,8 @@ data class UiState(
     val lastExportAt: String = "",
     /** 已选好备份文件、等输恢复码；备份字节在 VM 里，不进 state。 */
     val vaultImportPrompt: Boolean = false,
+    /** 导入/新建的另一份库和网关上的对不上，等用户确认是否覆盖网关。 */
+    val vaultOverwritePrompt: Boolean = false,
     val autoCloseSeconds: Int = 3,
     val autoLock: AutoLockTimeout = AutoLockTimeout.DEFAULT,
     val history: List<HistoryEntry> = emptyList(),
@@ -1448,6 +1451,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 手动刷新 / 开库 / 回前台：从网关拉库按条目合并，网络失败保留本地库。 */
     fun syncVault() = runVaultSync(VaultSyncer::pull)
 
+    /** 用户确认「用本机库覆盖网关」：只有这一步会跳过合并整份上传。 */
+    fun confirmVaultOverwrite() {
+        _state.value = _state.value.copy(vaultOverwritePrompt = false)
+        runVaultSync(VaultSyncer::overwriteRemote)
+    }
+
+    fun cancelVaultOverwrite() {
+        _state.value = _state.value.copy(vaultOverwritePrompt = false)
+    }
+
     /** 不走 bg{}——同步失败不该弹全局错误、更不该锁库。 */
     private fun runVaultSync(op: VaultSyncer.(String, VaultRemote) -> SyncResult) {
         val pairing = _state.value.activePairing ?: return
@@ -1461,6 +1474,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 // 同步期间锁过库：结果（含状态文案）一律丢弃，不把锁前的信息带到锁后界面。
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                if (result == SyncResult.OverwriteRequired) {
+                    _state.value = _state.value.copy(
+                        vaultSync = result.label(),
+                        vaultOverwritePrompt = true,
+                        items = repo.items(),
+                    )
+                    return@post
+                }
                 if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank()) return@post
                 _state.value = _state.value.copy(vaultSync = result.label(), items = repo.items())
             }
