@@ -18,6 +18,15 @@ interface VaultKeyWrap {
     fun unwrap(): ByteArray
     fun clear() {}
     fun prepareKey() {}
+
+    /** 当前封存文件内容摘要，用来分清“旧封存”和用户后来新设的封存；拿不到返回 null。 */
+    fun contentDigest(): String? = null
+
+    /** 清理旧封存并确认文件真没了；删不掉返回 false。 */
+    fun clearAndVerify(): Boolean {
+        clear()
+        return !hasWrap()
+    }
 }
 
 class KeystoreWrap(private val wrapFile: File) : VaultKeyWrap {
@@ -25,6 +34,18 @@ class KeystoreWrap(private val wrapFile: File) : VaultKeyWrap {
 
     override fun clear() {
         wrapFile.delete()
+    }
+
+    override fun contentDigest(): String? = runCatching {
+        if (!wrapFile.exists()) return null
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(wrapFile.readBytes())
+            .joinToString("") { "%02x".format(it) }
+    }.getOrNull()
+
+    override fun clearAndVerify(): Boolean {
+        runCatching { wrapFile.delete() }
+        return !wrapFile.exists()
     }
 
     override fun prepareKey() {

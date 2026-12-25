@@ -97,6 +97,22 @@ class PasswordChangeSecurityTest {
         pushVaultOverrideForTest = { pushCounter.incrementAndGet() }
     }
 
+    /** 每个子场景前清掉应用沙箱里的旧库文件，相当于换一个新仓库目录（create 不再允许覆盖已有库）。 */
+    private fun clearAppVaultFiles() {
+        app.filesDir.listFiles().orEmpty().forEach { f ->
+            if (f.isFile && (
+                    f.name == "vault.eu1" ||
+                        f.name == "password.wrap" ||
+                        f.name == "vault.wrap" ||
+                        f.name == "vault.import.pending" ||
+                        f.name.endsWith(".tmp")
+                    )
+            ) {
+                f.delete()
+            }
+        }
+    }
+
     private fun awaitUntil(what: String, timeoutMs: Long = 60_000, cond: () -> Boolean) {
         val end = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < end) {
@@ -339,6 +355,7 @@ class PasswordChangeSecurityTest {
     fun firstTimePasswordSetupRequiresDeviceCredentialOrRecoveryWhileOnboardingStillWorks() {
         // 先测试正常建库后 onboarding 不被挡住
         VaultSession.resetForTests()
+        clearAppVaultFiles()
         val freshCode = VaultCrypto.newRecoveryCode()
         val freshRepo = VaultSession.repo(app)
         val pushes = AtomicInteger(0)
@@ -358,6 +375,7 @@ class PasswordChangeSecurityTest {
 
         // 再测试：跳过 onboarding 后无密码状态，无认证必须被拒；有系统锁屏可设，无系统锁屏可走恢复码
         VaultSession.resetForTests()
+        clearAppVaultFiles()
         val code2 = VaultCrypto.newRecoveryCode()
         val repo2 = VaultSession.repo(app)
         repo2.create(code2, sealBiometric = false)
