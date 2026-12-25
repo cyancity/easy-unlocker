@@ -30,11 +30,8 @@ enum class LegacyRecoveryAccess {
     REQUIRE_VAULT_UNLOCK,
     /** 锁着且没密码没指纹：走本机认证（无锁屏设备维持带说明的放行）。 */
     REQUIRE_LOCAL_AUTH,
-}
-
-sealed class LegacyMigrationDecision {
-    data class Allow(val noLockscreenNote: Boolean) : LegacyMigrationDecision()
-    data class Reject(val reason: String) : LegacyMigrationDecision()
+    /** 没密码时系统锁屏状态查询报错/不明：不放行，提示稍后再试。 */
+    REQUIRE_DEVICE_CREDENTIAL_CHECK_FAILED,
 }
 
 /**
@@ -46,20 +43,27 @@ sealed class LegacyMigrationDecision {
 object RecoveryStorage {
     const val EXTERNAL_FILENAME = "easy-unlocker-recovery.txt"
     const val LEGACY_INTERNAL_FILENAME = "recovery.txt"
-    const val AUTH_BIOMETRIC = "biometric"
-    const val AUTH_DEVICE_CREDENTIAL = "device_credential"
-    const val AUTH_NONE = ""
 
+    /**
+     * 查看旧恢复码该走哪道验身。系统锁屏状态按三态判断：只有系统明确回答「没设锁屏」
+     * （NOT_SET_UP）才允许无认证直接放行；查询报错/不明（UNKNOWN）一律不放行。
+     */
     fun evaluateLegacyAccess(
         isUnlocked: Boolean,
         hasPassword: Boolean,
         canFingerprint: Boolean,
-        canDeviceCredential: Boolean = true,
+        deviceCredentialStatus: DeviceCredentialStatus = DeviceCredentialStatus.AVAILABLE,
     ): LegacyRecoveryAccess = when {
         isUnlocked && hasPassword -> LegacyRecoveryAccess.REQUIRE_OLD_PASSWORD_OR_BIOMETRIC
-        isUnlocked && canDeviceCredential -> LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL
+        isUnlocked && deviceCredentialStatus == DeviceCredentialStatus.AVAILABLE ->
+            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL
+        isUnlocked && deviceCredentialStatus == DeviceCredentialStatus.UNKNOWN ->
+            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL_CHECK_FAILED
         isUnlocked -> LegacyRecoveryAccess.ALLOW_DIRECT
         hasPassword || canFingerprint -> LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK
+        deviceCredentialStatus == DeviceCredentialStatus.UNKNOWN ->
+            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL_CHECK_FAILED
+        deviceCredentialStatus == DeviceCredentialStatus.NOT_SET_UP -> LegacyRecoveryAccess.ALLOW_DIRECT
         else -> LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH
     }
 
@@ -76,32 +80,6 @@ object RecoveryStorage {
         biometricWeak or deviceCredential
     } else {
         biometricStrong or deviceCredential
-    }
-
-    /**
-     * 仅处理“锁着且没密码没指纹”这一条老路径的字符串结果；已解锁时绝不因为 isUnlocked 放行，
-     * 也不信外部 via 字符串——已解锁的查看必须走仓库颁发的一次性验身凭证。
-     */
-    fun resolveLegacyMigrationDecision(
-        isUnlocked: Boolean,
-        hasPassword: Boolean,
-        canFingerprint: Boolean,
-        authVia: String,
-    ): LegacyMigrationDecision {
-        if (isUnlocked) {
-            return LegacyMigrationDecision.Reject(
-                if (hasPassword) "查看旧恢复码需要先验证旧密码或强指纹"
-                else "查看旧恢复码需要先验证系统锁屏",
-            )
-        }
-        if (hasPassword || canFingerprint) {
-            return LegacyMigrationDecision.Reject("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")
-        }
-        return when (authVia) {
-            AUTH_BIOMETRIC, AUTH_DEVICE_CREDENTIAL -> LegacyMigrationDecision.Allow(noLockscreenNote = false)
-            AUTH_NONE -> LegacyMigrationDecision.Allow(noLockscreenNote = true)
-            else -> LegacyMigrationDecision.Reject("本机认证未通过，无法查看旧恢复码")
-        }
     }
 
     fun inspectLegacyPlaintextFiles(internalDir: File, externalDocsDir: File?): LegacyRecoveryStatus {

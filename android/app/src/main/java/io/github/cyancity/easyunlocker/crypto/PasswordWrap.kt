@@ -23,7 +23,7 @@ class PasswordWrap(private val wrapFile: File) {
      * 模拟临时文件写失败。
      */
     internal var createStagingFile: (File) -> File = { dir ->
-        File.createTempFile("password.wrap.", ".tmp", dir)
+        File.createTempFile(TMP_PREFIX, TMP_SUFFIX, dir)
     }
 
     /** 单测注入点：临时文件已 fsync、改名替换之前被调；测试可在这里模拟中途被杀/失败。 */
@@ -74,6 +74,12 @@ class PasswordWrap(private val wrapFile: File) {
         val target = wrapFile.absoluteFile
         val dir = target.parentFile ?: throw IOException("password.wrap 没有所在目录")
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("无法创建目录：${dir.path}")
+        // 顺手清掉上次进程被杀等原因残留的同前缀旧临时文件；只认自己造的名字，别的一概不碰。
+        runCatching {
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith(TMP_PREFIX) && f.name.endsWith(TMP_SUFFIX)) runCatching { f.delete() }
+            }
+        }
         val tmp = createStagingFile(dir)
         if (tmp.absoluteFile.parentFile != dir) {
             runCatching { tmp.delete() }
@@ -148,6 +154,8 @@ class PasswordWrap(private val wrapFile: File) {
     }
 
     companion object {
+        private const val TMP_PREFIX = "password.wrap."
+        private const val TMP_SUFFIX = ".tmp"
         private const val OPS = 3
         private const val MEM_KIB = 64 * 1024
         private val AAD = "easy-unlocker-password-wrap".toByteArray(Charsets.UTF_8)

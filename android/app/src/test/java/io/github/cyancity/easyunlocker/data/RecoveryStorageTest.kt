@@ -177,38 +177,19 @@ class RecoveryStorageTest {
 
     @Test
     fun lockedVaultWithPasswordOrFingerprintRejectsLegacyRecoveryViewing() {
-        assertEquals(
-            LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK,
-            RecoveryStorage.evaluateLegacyAccess(isUnlocked = false, hasPassword = true, canFingerprint = false),
-        )
-        assertEquals(
-            LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK,
-            RecoveryStorage.evaluateLegacyAccess(isUnlocked = false, hasPassword = false, canFingerprint = true),
-        )
-        assertTrue(
-            RecoveryStorage.resolveLegacyMigrationDecision(
-                isUnlocked = false,
-                hasPassword = true,
-                canFingerprint = false,
-                authVia = RecoveryStorage.AUTH_BIOMETRIC,
-            ) is LegacyMigrationDecision.Reject,
-        )
-        assertTrue(
-            RecoveryStorage.resolveLegacyMigrationDecision(
-                isUnlocked = false,
-                hasPassword = true,
-                canFingerprint = false,
-                authVia = RecoveryStorage.AUTH_NONE,
-            ) is LegacyMigrationDecision.Reject,
-        )
-        assertTrue(
-            RecoveryStorage.resolveLegacyMigrationDecision(
-                isUnlocked = false,
-                hasPassword = false,
-                canFingerprint = true,
-                authVia = RecoveryStorage.AUTH_DEVICE_CREDENTIAL,
-            ) is LegacyMigrationDecision.Reject,
-        )
+        // 锁着且有密码/指纹：不管系统锁屏三态是什么，都必须先解锁保险库，绝不因系统认证字符串放行。
+        for (status in DeviceCredentialStatus.entries) {
+            assertEquals(
+                "hasPassword status=$status",
+                LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK,
+                RecoveryStorage.evaluateLegacyAccess(isUnlocked = false, hasPassword = true, canFingerprint = false, deviceCredentialStatus = status),
+            )
+            assertEquals(
+                "canFingerprint status=$status",
+                LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK,
+                RecoveryStorage.evaluateLegacyAccess(isUnlocked = false, hasPassword = false, canFingerprint = true, deviceCredentialStatus = status),
+            )
+        }
     }
 
     @Test
@@ -313,46 +294,36 @@ class RecoveryStorageTest {
 
     @Test
     fun lockedVaultWithOnlyRecoveryAllowsLocalAuthOrNoLockscreenFallbackWithNote() {
+        // 锁着、没密码、没指纹：有可用系统锁屏走本机认证；系统明确回答没设锁屏才允许无认证直接放行（并带无锁屏说明）。
         assertEquals(
             LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH,
-            RecoveryStorage.evaluateLegacyAccess(isUnlocked = false, hasPassword = false, canFingerprint = false),
-        )
-        assertEquals(
-            LegacyMigrationDecision.Allow(noLockscreenNote = false),
-            RecoveryStorage.resolveLegacyMigrationDecision(
+            RecoveryStorage.evaluateLegacyAccess(
                 isUnlocked = false,
                 hasPassword = false,
                 canFingerprint = false,
-                authVia = RecoveryStorage.AUTH_BIOMETRIC,
+                deviceCredentialStatus = DeviceCredentialStatus.AVAILABLE,
             ),
         )
         assertEquals(
-            LegacyMigrationDecision.Allow(noLockscreenNote = false),
-            RecoveryStorage.resolveLegacyMigrationDecision(
+            LegacyRecoveryAccess.ALLOW_DIRECT,
+            RecoveryStorage.evaluateLegacyAccess(
                 isUnlocked = false,
                 hasPassword = false,
                 canFingerprint = false,
-                authVia = RecoveryStorage.AUTH_DEVICE_CREDENTIAL,
+                deviceCredentialStatus = DeviceCredentialStatus.NOT_SET_UP,
             ),
         )
+        // 锁屏状态查询报错/不明：绝不当成没锁屏放行，要求稍后再试。
         assertEquals(
-            LegacyMigrationDecision.Allow(noLockscreenNote = true),
-            RecoveryStorage.resolveLegacyMigrationDecision(
+            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL_CHECK_FAILED,
+            RecoveryStorage.evaluateLegacyAccess(
                 isUnlocked = false,
                 hasPassword = false,
                 canFingerprint = false,
-                authVia = RecoveryStorage.AUTH_NONE,
+                deviceCredentialStatus = DeviceCredentialStatus.UNKNOWN,
             ),
         )
-        assertTrue(
-            RecoveryStorage.resolveLegacyMigrationDecision(
-                isUnlocked = false,
-                hasPassword = false,
-                canFingerprint = false,
-                authVia = "unexpected",
-            ) is LegacyMigrationDecision.Reject,
-        )
-        // 已解锁不再直接放行：有密码要验旧密码或强指纹；没密码要验系统锁屏；没可用系统认证才维持现状。
+        // 已解锁不再直接放行：有密码要验旧密码或强指纹；没密码要验系统锁屏；明确没设锁屏才维持现状。
         assertEquals(
             LegacyRecoveryAccess.REQUIRE_OLD_PASSWORD_OR_BIOMETRIC,
             RecoveryStorage.evaluateLegacyAccess(isUnlocked = true, hasPassword = true, canFingerprint = true),
@@ -363,27 +334,50 @@ class RecoveryStorageTest {
         )
         assertEquals(
             LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL,
-            RecoveryStorage.evaluateLegacyAccess(isUnlocked = true, hasPassword = false, canFingerprint = false, canDeviceCredential = true),
-        )
-        assertEquals(
-            LegacyRecoveryAccess.ALLOW_DIRECT,
-            RecoveryStorage.evaluateLegacyAccess(isUnlocked = true, hasPassword = false, canFingerprint = false, canDeviceCredential = false),
-        )
-        assertTrue(
-            RecoveryStorage.resolveLegacyMigrationDecision(
-                isUnlocked = true,
-                hasPassword = true,
-                canFingerprint = true,
-                authVia = RecoveryStorage.AUTH_NONE,
-            ) is LegacyMigrationDecision.Reject,
-        )
-        assertTrue(
-            RecoveryStorage.resolveLegacyMigrationDecision(
+            RecoveryStorage.evaluateLegacyAccess(
                 isUnlocked = true,
                 hasPassword = false,
                 canFingerprint = false,
-                authVia = RecoveryStorage.AUTH_DEVICE_CREDENTIAL,
-            ) is LegacyMigrationDecision.Reject,
+                deviceCredentialStatus = DeviceCredentialStatus.AVAILABLE,
+            ),
+        )
+        assertEquals(
+            LegacyRecoveryAccess.ALLOW_DIRECT,
+            RecoveryStorage.evaluateLegacyAccess(
+                isUnlocked = true,
+                hasPassword = false,
+                canFingerprint = false,
+                deviceCredentialStatus = DeviceCredentialStatus.NOT_SET_UP,
+            ),
+        )
+        assertEquals(
+            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL_CHECK_FAILED,
+            RecoveryStorage.evaluateLegacyAccess(
+                isUnlocked = true,
+                hasPassword = false,
+                canFingerprint = false,
+                deviceCredentialStatus = DeviceCredentialStatus.UNKNOWN,
+            ),
+        )
+    }
+
+    @Test
+    fun deviceCredentialStatusIsThreeStateAndNeverTreatsErrorsAsNoLockscreen() {
+        // 只有系统明确回答「没设锁屏」才是 NOT_SET_UP；其余错误码、状态不明和抛异常都是 UNKNOWN。
+        assertEquals(DeviceCredentialStatus.AVAILABLE, BiometricCheck.deviceCredentialStatusFrom(0))
+        assertEquals(DeviceCredentialStatus.NOT_SET_UP, BiometricCheck.deviceCredentialStatusFrom(11))
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(1)) // HW_UNAVAILABLE
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(12)) // NO_HARDWARE
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(15)) // SECURITY_UPDATE_REQUIRED
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(-1)) // STATUS_UNKNOWN
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(-2)) // UNSUPPORTED
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusFrom(999))
+        assertEquals(DeviceCredentialStatus.AVAILABLE, BiometricCheck.deviceCredentialStatusOf { 0 })
+        assertEquals(DeviceCredentialStatus.NOT_SET_UP, BiometricCheck.deviceCredentialStatusOf { 11 })
+        assertEquals(DeviceCredentialStatus.UNKNOWN, BiometricCheck.deviceCredentialStatusOf { 1 })
+        assertEquals(
+            DeviceCredentialStatus.UNKNOWN,
+            BiometricCheck.deviceCredentialStatusOf { throw IllegalStateException("系统服务异常") },
         )
     }
 }

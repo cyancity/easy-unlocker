@@ -128,6 +128,43 @@ class VaultRepository internal constructor(
 
     /** 单测钩子：锁外计算新密码包（Argon2id）之前被调，用来复现算到一半取消/锁库。 */
     internal var wrapComputeGateForTest: (() -> Unit)? = null
+    /** 单测钩子：新包已算好、回锁内提交之前被调（不持仓库锁），用来复现「算完还没提交时取消/锁库」。 */
+    internal var preparedWrapGateForTest: (() -> Unit)? = null
+
+    /**
+     * 只读校验：这份恢复码能不能解开当前盘上的 vault.eu1（用库文件自己的盐、参数派生后实际解密）。
+     * 用于「没密码、没锁屏直接查看旧明文恢复码」前核对旧恢复码确实属于当前库，不写任何文件、不改库状态；
+     * 库文件不存在、格式不对或解不开都返回 false。Argon2id 耗时，别在主线程调。派生钥匙与明文用完清零。
+     */
+    fun verifyRecoveryCodeForCurrentVault(code: String): Boolean {
+        if (!file.exists()) return false
+        val parsed = runCatching { readFile() }.getOrNull() ?: return false
+        val recovery = try {
+            VaultCrypto.normalizeRecovery(code)
+        } catch (e: Exception) {
+            return false
+        }
+        val derived = try {
+            VaultCrypto.deriveKey(recovery, VaultCrypto.unb64(parsed.salt), parsed.ops, parsed.memKiB)
+        } catch (e: Exception) {
+            return false
+        } finally {
+            recovery.fill(0)
+        }
+        return try {
+            val plain = VaultCrypto.decryptVault(
+                derived,
+                VaultCrypto.unb64(parsed.nonce),
+                VaultCrypto.unb64(parsed.ciphertext),
+            )
+            plain.fill(0)
+            true
+        } catch (e: Exception) {
+            false
+        } finally {
+            derived.fill(0)
+        }
+    }
 
     /**
      * 颁发查看旧明文恢复码用的一次性验身凭证。类型必须与当前库状态匹配，伪造不了也跨不过锁库：
@@ -219,6 +256,15 @@ class VaultRepository internal constructor(
     /** 仅在已通过上述一次性凭证验证后由仓库自身读取旧明文恢复码；仓库外请走验证流程。 */
     internal fun readLegacyRecoveryAfterVerifiedAccess(): String? =
         RecoveryStorage.readLegacyPlaintextRecovery(filesDir, externalDocsDir)
+
+    /**
+     * 只读核对：盘上旧明文恢复码文件里的恢复码能不能解开当前 vault.eu1。
+     * 用于「没密码、没锁屏直接查看旧明文恢复码」前确认它确实属于当前库；明文不离开仓库、不写任何文件。
+     */
+    fun legacyRecoveryBelongsToCurrentVault(): Boolean {
+        val code = RecoveryStorage.readLegacyPlaintextRecovery(filesDir, externalDocsDir) ?: return false
+        return verifyRecoveryCodeForCurrentVault(code)
+    }
 
     fun deleteLegacyRecoveryFiles(): RecoveryCleanupResult =
         RecoveryStorage.purgeLegacyPlaintextFiles(filesDir, externalDocsDir)
@@ -340,6 +386,7 @@ class VaultRepository internal constructor(
             wrapComputeGateForTest?.invoke()
             // 锁外只算新包（Argon2id + AES-GCM），不碰磁盘。
             val prepared = passwordWrap.encrypt(start.keyCopy, password)
+            preparedWrapGateForTest?.invoke()
             return synchronized(this) {
                 check(onboardingPasswordAllowed && !passwordWrap.hasWrap()) {
                     "当前状态不能直接设置解锁密码，请先完成身份验证"
@@ -397,6 +444,7 @@ class VaultRepository internal constructor(
             // 新包（Argon2id + AES-GCM）同样在锁外算好，不持锁跑 KDF、不碰磁盘。
             wrapComputeGateForTest?.invoke()
             val prepared = passwordWrap.encrypt(start.keyCopy, newPassword)
+            preparedWrapGateForTest?.invoke()
             return synchronized(this) {
                 check(passwordWrap.hasWrap()) { "当前未设置解锁密码" }
                 commitPreparedWrapLocked(start, prepared, shouldCommit)
@@ -472,6 +520,7 @@ class VaultRepository internal constructor(
             }
             wrapComputeGateForTest?.invoke()
             val prepared = passwordWrap.encrypt(start.keyCopy, newPassword)
+            preparedWrapGateForTest?.invoke()
             return synchronized(this) {
                 check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }
                 commitPreparedWrapLocked(start, prepared, shouldCommit)
@@ -506,6 +555,7 @@ class VaultRepository internal constructor(
         try {
             wrapComputeGateForTest?.invoke()
             val prepared = passwordWrap.encrypt(start.keyCopy, newPassword)
+            preparedWrapGateForTest?.invoke()
             return synchronized(this) {
                 if (challenge.kind == PasswordOsAuthKind.DEVICE_CREDENTIAL) {
                     check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }

@@ -45,6 +45,7 @@ import io.github.cyancity.easyunlocker.data.BiometricCheck
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
 import io.github.cyancity.easyunlocker.data.BundleWire
+import io.github.cyancity.easyunlocker.data.DeviceCredentialStatus
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryAccess
 import io.github.cyancity.easyunlocker.data.LegacyRecoveryVaultAuthKind
 import io.github.cyancity.easyunlocker.data.RecoveryStorage
@@ -215,18 +216,21 @@ class MainActivity : FragmentActivity() {
                             LegacyRecoveryAccess.REQUIRE_VAULT_UNLOCK ->
                                 vm.toast("请先用解锁密码或指纹解锁保险库，解锁后再从横幅查看或清理旧恢复码")
                             LegacyRecoveryAccess.REQUIRE_LOCAL_AUTH -> {
-                                if (vm.usableDeviceCredential()) {
-                                    startLegacyRecoverySystemAuth(
+                                when (vm.deviceCredentialStatusNow()) {
+                                    DeviceCredentialStatus.AVAILABLE -> startLegacyRecoverySystemAuth(
                                         LegacyRecoveryVaultAuthKind.LOCAL_AUTH,
                                         title = "验证本人以查看旧恢复码",
                                         requireBiometric = false,
                                         passedVia = { via -> via == ApprovalPolicy.VIA_BIOMETRIC || via == ApprovalPolicy.VIA_DEVICE_CREDENTIAL },
                                     )
-                                } else {
-                                    // 锁着、没密码、没指纹、设备也没锁屏：维持现状直接放行并带说明。
-                                    vm.openLegacyRecoveryWithoutAuth()
+                                    // 锁着、没密码、没指纹、设备明确没设锁屏：先核对旧恢复码属于当前库再放行并带说明。
+                                    DeviceCredentialStatus.NOT_SET_UP -> vm.openLegacyRecoveryWithoutAuth()
+                                    // 锁屏状态查询报错/不明：不当成没锁屏，提示稍后再试。
+                                    DeviceCredentialStatus.UNKNOWN -> vm.toast("暂时无法确认系统锁屏状态，请稍后再试")
                                 }
                             }
+                            LegacyRecoveryAccess.REQUIRE_DEVICE_CREDENTIAL_CHECK_FAILED ->
+                                vm.toast("暂时无法确认系统锁屏状态，请稍后再试")
                         }
                     },
                     onCloseLegacyRecovery = vm::closeLegacyRecoveryMigration,
@@ -655,7 +659,7 @@ class MainActivity : FragmentActivity() {
             requireBiometric = requireBiometric,
             onUnavailable = {
                 if (kind == LegacyRecoveryVaultAuthKind.LOCAL_AUTH) {
-                    // 系统没有可用认证：取消这次挑战，维持现状直接放行并带无锁屏说明。
+                    // 系统没有可用认证：取消这次挑战，按三态再判断——明确没设锁屏才走核对后放行。
                     vm.cancelLegacyRecoveryAuth(requestId)
                     vm.openLegacyRecoveryWithoutAuth()
                 } else {

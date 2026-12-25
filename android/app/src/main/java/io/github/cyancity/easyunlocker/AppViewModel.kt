@@ -18,6 +18,7 @@ import io.github.cyancity.easyunlocker.data.BiometricCheck
 import io.github.cyancity.easyunlocker.data.BiometricSealOutcome
 import io.github.cyancity.easyunlocker.data.BitwardenAdapter
 import io.github.cyancity.easyunlocker.data.BrokerClient
+import io.github.cyancity.easyunlocker.data.DeviceCredentialStatus
 import io.github.cyancity.easyunlocker.data.BundleGrantInput
 import io.github.cyancity.easyunlocker.data.BundleRowState
 import io.github.cyancity.easyunlocker.data.BundleWire
@@ -121,6 +122,7 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     legacyRecoveryAuthError = "",
     legacyRecoveryAuthBusy = false,
     legacyRecoveryCanBiometric = false,
+    legacyRecoveryChecking = false,
     autoLockPasswordTarget = null,
     autoLockPasswordError = "",
     passwordSheetOpen = false,
@@ -176,6 +178,8 @@ data class UiState(
     val legacyRecoveryAuthError: String = "",
     val legacyRecoveryAuthBusy: Boolean = false,
     val legacyRecoveryCanBiometric: Boolean = false,
+    /** 正在后台核对旧明文恢复码是否属于当前库（没密码没锁屏直接放行前）。 */
+    val legacyRecoveryChecking: Boolean = false,
     val incoming: Boolean = false,
     val fromNotification: Boolean = false,
     val loading: Boolean = false,
@@ -260,12 +264,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     internal var usableBiometric: () -> Boolean = { BiometricCheck.strongAvailable(getApplication()) }
     /** 这台手机有没有开启系统锁屏/生物识别：仅用于「尚未设密码且无强指纹」时的首次设密码验身。 */
     internal var usableDeviceCredential: () -> Boolean = { BiometricCheck.deviceCredentialAvailable(getApplication()) }
+    /** 系统锁屏/生物识别的三态查询：旧恢复码的「没密码没锁屏直接放行」只认明确没设锁屏（NOT_SET_UP）。 */
+    internal var deviceCredentialStatus: () -> DeviceCredentialStatus = { BiometricCheck.deviceCredentialStatus(getApplication()) }
     /** 单测钩子：精准拦截放宽自动上锁后台校验时机，复现验证途中取消/锁库/换档位。 */
     internal var autoLockVerifyGateForTest: (() -> Unit)? = null
     /** 单测钩子：观察是否触发了静默推库（验收旧密码验错不推送）。 */
     internal var pushVaultOverrideForTest: (() -> Unit)? = null
     /** 单测钩子：拦截 approveRequestWithPassword 的密码校验时机，复现验证途中锁库。 */
     internal var approvePasswordGateForTest: (() -> Unit)? = null
+    /** 单测钩子：密码写盘已有结果、回主线程提示之前被调，复现写成功后、提示前取消/锁库。 */
+    internal var passwordWriteDoneGateForTest: (() -> Unit)? = null
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
     private val autoLockChange = AutoLockChanger(
@@ -473,8 +481,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         isUnlocked = repo.isUnlocked(),
         hasPassword = repo.hasPassword(),
         canFingerprint = repo.canFingerprint(),
-        canDeviceCredential = usableDeviceCredential(),
+        deviceCredentialStatus = deviceCredentialStatus(),
     )
+
+    /** 给界面用的当前系统锁屏三态（锁着没密码没指纹时的本机认证分支）。 */
+    internal fun deviceCredentialStatusNow(): DeviceCredentialStatus = deviceCredentialStatus()
 
     /** 已解锁且有密码：打开“验证旧密码 / 强指纹”小弹层。 */
     fun promptLegacyRecoveryAuth() {
@@ -639,13 +650,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (message.isNotBlank()) failLegacyAuth(message)
     }
 
-    /** 锁着且没密码没指纹、设备也没可用系统锁屏：维持现状直接放行并带无锁屏说明。 */
+    /**
+     * 没密码、系统明确回答没设锁屏（NOT_SET_UP）时，查看旧明文恢复码前的最后一道核对：
+     * 先在后台用当前库文件自己的盐和参数派生、实际解密，确认旧恢复码确实能解开当前这个库；
+     * 解不开就不显示、也不许删（弹层保持关闭，恢复码绝不进 state），只提示「这份旧恢复码不属于当前的库」。
+     * 系统锁屏状态查询不明（UNKNOWN）时不放行，提示稍后再试。Argon2id 在后台线程跑，回主线程前核对锁库代次与库状态。
+     */
     fun openLegacyRecoveryWithoutAuth() {
+        if (_state.value.legacyRecoveryChecking) return
         val unlocked = repo.isUnlocked()
-        val allowed = (!unlocked && !repo.hasPassword() && !repo.canFingerprint()) ||
-            (unlocked && !repo.hasPassword() && !usableDeviceCredential())
-        if (!allowed) return
-        openLegacyRecoveryAfterVerifiedAuth(noLockscreenNote = true)
+        val status = deviceCredentialStatus()
+        val stateOk = !repo.hasPassword() &&
+            if (unlocked) true else !repo.canFingerprint()
+        if (!stateOk) return
+        if (status == DeviceCredentialStatus.UNKNOWN) {
+            toast("暂时无法确认系统锁屏状态，请稍后再试")
+            return
+        }
+        if (status != DeviceCredentialStatus.NOT_SET_UP) return
+        val gen = lockGen.get()
+        val seq = legacyRecoveryReqSeq.incrementAndGet()
+        _state.value = _state.value.copy(
+            legacyRecoverySheetOpen = false,
+            legacyRecoveryCodeRevealed = "",
+            legacyRecoveryNoLockscreenNote = false,
+            legacyRecoveryChecking = true,
+        )
+        bg {
+            val legacy = repo.inspectLegacyRecoveryFiles()
+            val belongs = if (!legacy.hasLegacyFiles) true else repo.legacyRecoveryBelongsToCurrentVault()
+            main.post {
+                val stillSame = lockGen.get() == gen &&
+                    legacyRecoveryReqSeq.get() == seq &&
+                    repo.isUnlocked() == unlocked &&
+                    !repo.hasPassword() &&
+                    (unlocked || !repo.canFingerprint())
+                if (!stillSame) {
+                    if (legacyRecoveryReqSeq.get() == seq) {
+                        _state.value = _state.value.copy(legacyRecoveryChecking = false)
+                    }
+                    return@post
+                }
+                _state.value = _state.value.copy(legacyRecoveryChecking = false)
+                if (!belongs) {
+                    _state.value = _state.value.copy(
+                        legacyRecoverySheetOpen = false,
+                        legacyRecoveryCodeRevealed = "",
+                        legacyRecoveryNoLockscreenNote = false,
+                        toast = "这份旧恢复码不属于当前的库",
+                    )
+                    return@post
+                }
+                openLegacyRecoveryAfterVerifiedAuth(noLockscreenNote = true)
+            }
+        }
     }
 
     private fun openLegacyRecoveryAfterVerifiedAuth(noLockscreenNote: Boolean) {
@@ -660,6 +718,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 legacyRecoveryAuthPromptOpen = false,
                 legacyRecoveryAuthError = "",
                 legacyRecoveryAuthBusy = false,
+                legacyRecoveryChecking = false,
                 toast = "未发现旧版明文恢复码文件",
             )
             return
@@ -672,6 +731,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             legacyRecoveryAuthPromptOpen = false,
             legacyRecoveryAuthError = "",
             legacyRecoveryAuthBusy = false,
+            legacyRecoveryChecking = false,
             legacyRecoverySheetOpen = true,
         )
     }
@@ -804,6 +864,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             legacyRecoveryAuthPromptOpen = false,
             legacyRecoveryAuthError = "",
             legacyRecoveryAuthBusy = false,
+            legacyRecoveryChecking = false,
             recoveryPreview = if (!repo.exists()) _state.value.recoveryPreview.ifBlank { VaultCrypto.newRecoveryCode() } else "",
         )
     }
@@ -1082,6 +1143,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * 密码已真的写盘成功：不再看弹层序号或锁库代次，如实提示并更新 hasPassword、收掉弹层、清错误/busy。
+     * 已锁库时弹层早已被锁库清理收掉，这里只落地提示与 hasPassword，绝不把解锁态的东西写回来。
+     */
+    private fun landPasswordWriteSuccess(toast: String, hasPassword: Boolean) {
+        clearPendingPasswordOsAuth()
+        _state.value = _state.value.copy(
+            hasPassword = hasPassword,
+            passwordSheetOpen = false,
+            passwordSheetError = "",
+            passwordSheetBusy = false,
+            toast = toast,
+        )
+    }
+
+    /** 密码写盘失败：仍解锁且还是同一个弹层就在弹层里报错，否则（已锁库/弹层已换）只 toast。 */
+    private fun landPasswordWriteFailure(gen: Int, seq: Long, message: String) {
+        val sameSession = VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get()) &&
+            passwordSheetReqSeq.get() == seq &&
+            _state.value.passwordSheetOpen
+        if (sameSession) {
+            _state.value = _state.value.copy(passwordSheetError = message, passwordSheetBusy = false)
+        } else {
+            toast(message)
+        }
+    }
+
+    /**
      * 验旧密码后更换解锁密码。验证与写入在 [VaultRepository] 里连着完成；
      * 旧密码验错、取消或中途锁库时本地 password.wrap 纹丝不动且不触发推送。
      */
@@ -1113,28 +1201,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             val committed = res.getOrNull() == true
-            if (committed && lockGen.get() == gen && passwordSheetReqSeq.get() == seq) {
+            passwordWriteDoneGateForTest?.invoke()
+            if (committed && repo.isUnlocked() && lockGen.get() == gen) {
                 pushVaultQuiet()
             }
             main.post {
-                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
-                if (passwordSheetReqSeq.get() != seq) return@post
                 res.fold(
                     onSuccess = { ok ->
-                        if (!ok) return@fold
-                        _state.value = _state.value.copy(
-                            hasPassword = true,
-                            passwordSheetOpen = false,
-                            passwordSheetError = "",
-                            passwordSheetBusy = false,
-                            toast = "解锁密码已更新",
-                        )
+                        if (!ok) {
+                            if (VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get()) &&
+                                passwordSheetReqSeq.get() == seq
+                            ) {
+                                _state.value = _state.value.copy(passwordSheetBusy = false)
+                            }
+                            return@fold
+                        }
+                        landPasswordWriteSuccess("解锁密码已更新", hasPassword = true)
                     },
                     onFailure = { err ->
-                        _state.value = _state.value.copy(
-                            passwordSheetError = err.message ?: VaultRepository.WRONG_OLD_PASSWORD,
-                            passwordSheetBusy = false,
-                        )
+                        landPasswordWriteFailure(gen, seq, err.message ?: VaultRepository.WRONG_OLD_PASSWORD)
                     },
                 )
             }
@@ -1167,28 +1252,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             val committed = res.getOrNull() == true
-            if (committed && lockGen.get() == gen && passwordSheetReqSeq.get() == seq) {
+            passwordWriteDoneGateForTest?.invoke()
+            if (committed && repo.isUnlocked() && lockGen.get() == gen) {
                 pushVaultQuiet()
             }
             main.post {
-                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
-                if (passwordSheetReqSeq.get() != seq) return@post
                 res.fold(
                     onSuccess = { ok ->
-                        if (!ok) return@fold
-                        _state.value = _state.value.copy(
-                            hasPassword = false,
-                            passwordSheetOpen = false,
-                            passwordSheetError = "",
-                            passwordSheetBusy = false,
-                            toast = "解锁密码已清除",
-                        )
+                        if (!ok) {
+                            if (VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get()) &&
+                                passwordSheetReqSeq.get() == seq
+                            ) {
+                                _state.value = _state.value.copy(passwordSheetBusy = false)
+                            }
+                            return@fold
+                        }
+                        landPasswordWriteSuccess("解锁密码已清除", hasPassword = false)
                     },
                     onFailure = { err ->
-                        _state.value = _state.value.copy(
-                            passwordSheetError = err.message ?: VaultRepository.WRONG_OLD_PASSWORD,
-                            passwordSheetBusy = false,
-                        )
+                        landPasswordWriteFailure(gen, seq, err.message ?: VaultRepository.WRONG_OLD_PASSWORD)
                     },
                 )
             }
@@ -1224,28 +1306,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             val committed = res.getOrNull() == true
-            if (committed && lockGen.get() == gen && passwordSheetReqSeq.get() == seq) {
+            passwordWriteDoneGateForTest?.invoke()
+            if (committed && repo.isUnlocked() && lockGen.get() == gen) {
                 pushVaultQuiet()
             }
             main.post {
-                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
-                if (passwordSheetReqSeq.get() != seq) return@post
                 res.fold(
                     onSuccess = { ok ->
-                        if (!ok) return@fold
-                        _state.value = _state.value.copy(
-                            hasPassword = true,
-                            passwordSheetOpen = false,
-                            passwordSheetError = "",
-                            passwordSheetBusy = false,
-                            toast = "解锁密码已设置",
-                        )
+                        if (!ok) {
+                            if (VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get()) &&
+                                passwordSheetReqSeq.get() == seq
+                            ) {
+                                _state.value = _state.value.copy(passwordSheetBusy = false)
+                            }
+                            return@fold
+                        }
+                        landPasswordWriteSuccess("解锁密码已设置", hasPassword = true)
                     },
                     onFailure = { err ->
-                        _state.value = _state.value.copy(
-                            passwordSheetError = err.message ?: VaultRepository.WRONG_RECOVERY_CODE,
-                            passwordSheetBusy = false,
-                        )
+                        landPasswordWriteFailure(gen, seq, err.message ?: VaultRepository.WRONG_RECOVERY_CODE)
                     },
                 )
             }
@@ -1368,33 +1447,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             val committed = res.getOrNull() == true
-            if (committed && lockGen.get() == gen && passwordSheetReqSeq.get() == seq) {
+            passwordWriteDoneGateForTest?.invoke()
+            if (committed && repo.isUnlocked() && lockGen.get() == gen) {
                 pushVaultQuiet()
             }
             main.post {
-                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
-                if (passwordSheetReqSeq.get() != seq) return@post
                 res.fold(
                     onSuccess = { ok ->
-                        if (!ok) return@fold
+                        if (!ok) {
+                            if (VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get()) &&
+                                passwordSheetReqSeq.get() == seq
+                            ) {
+                                _state.value = _state.value.copy(passwordSheetBusy = false)
+                            }
+                            return@fold
+                        }
                         val cleared = pending.action is PasswordOsAction.Clear
-                        _state.value = _state.value.copy(
-                            hasPassword = !cleared,
-                            passwordSheetOpen = false,
-                            passwordSheetError = "",
-                            passwordSheetBusy = false,
+                        landPasswordWriteSuccess(
                             toast = when {
                                 cleared -> "解锁密码已清除"
                                 hadPassword -> "解锁密码已更新"
                                 else -> "解锁密码已设置"
                             },
+                            hasPassword = !cleared,
                         )
                     },
                     onFailure = { err ->
-                        _state.value = _state.value.copy(
-                            passwordSheetError = err.message ?: "身份验证已失效，请重试",
-                            passwordSheetBusy = false,
-                        )
+                        landPasswordWriteFailure(gen, seq, err.message ?: "身份验证已失效，请重试")
                     },
                 )
             }
