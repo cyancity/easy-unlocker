@@ -47,6 +47,7 @@ import io.github.cyancity.easyunlocker.data.VaultRemote
 import io.github.cyancity.easyunlocker.data.VaultReplaceMarkers
 import io.github.cyancity.easyunlocker.data.VaultSyncer
 import io.github.cyancity.easyunlocker.data.deviceDate
+import io.github.cyancity.easyunlocker.data.migratePending
 import io.github.cyancity.easyunlocker.data.normalizeGatewayUrl
 import org.json.JSONObject
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -581,11 +582,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val gen = lockGen.get()
         bg {
             val sealOutcome = repo.create(code, sealBiometric = authSucceeded)
+            markAllGatewaysPending()
             if (lockGen.get() != gen) {
                 repo.lock()
                 return@bg
             }
-            markAllGatewaysPending()
             val decision = VaultAuthFlow.decideAfterCreate(
                 sealOutcome = sealOutcome,
                 authSucceeded = authSucceeded,
@@ -1034,24 +1035,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun confirmVaultImport(code: String) {
         val raw = pendingVaultBytes ?: return
         val gen = lockGen.get()
+        val previousOverwriteRequest = pendingOverwriteRequest
         bg {
             repo.importBytes(raw, code)
+            markAllGatewaysPending()
             if (lockGen.get() != gen) {
                 repo.lock()
                 return@bg
             }
-            markAllGatewaysPending()
             val decision = VaultAuthFlow.decideAfterImport(
                 canFingerprint = repo.canFingerprint(),
                 hasPassword = repo.hasPassword(),
             )
             main.post {
                 pendingVaultBytes = null
-                pendingOverwriteRequest = null
+                // 只有弹层/确认还是导入前那一个才关；同步结果若先到并弹了新确认，不能把它关掉。
+                val stillOldOverwrite = pendingOverwriteRequest === previousOverwriteRequest
+                if (stillOldOverwrite) pendingOverwriteRequest = null
                 val activeKey = _state.value.activePairing?.let(::pairingRemoteKey)
                 _state.value = _state.value.copy(
                     vaultImportPrompt = false,
-                    vaultOverwritePrompt = false,
+                    vaultOverwritePrompt = if (stillOldOverwrite) false else _state.value.vaultOverwritePrompt,
                     vaultOverwriteAvailable = activeKey != null && replaceMarkers.pendingToken(activeKey) != null,
                 )
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
@@ -1209,6 +1213,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val entry = existing?.copy(name = label, url = cleanUrl, deviceToken = deviceToken)
                     ?: Pairing(UUID.randomUUID().toString(), label, cleanUrl, deviceToken, System.currentTimeMillis())
+                if (existing != null) {
+                    replaceMarkers.migratePending(pairingRemoteKey(existing), pairingRemoteKey(entry))
+                }
                 val next = if (existing == null) _state.value.pairings + entry
                 else _state.value.pairings.map { if (it.id == existing.id) entry else it }
                 pairingStore.save(next)
@@ -1595,11 +1602,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     return@post
                 }
                 if (markerToken == null) pendingOverwriteRequest = null
-                if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank()) return@post
+                val overwritePrompt = if (markerToken == null) false else _state.value.vaultOverwritePrompt
+                val overwriteAvailable = stillActive && markerToken != null
+                if (result == SyncResult.UpToDate && _state.value.vaultSync.isNotBlank()) {
+                    _state.value = _state.value.copy(
+                        vaultOverwritePrompt = overwritePrompt,
+                        vaultOverwriteAvailable = overwriteAvailable,
+                    )
+                    return@post
+                }
                 _state.value = _state.value.copy(
                     vaultSync = result.label(),
-                    vaultOverwritePrompt = if (markerToken == null) false else _state.value.vaultOverwritePrompt,
-                    vaultOverwriteAvailable = stillActive && markerToken != null,
+                    vaultOverwritePrompt = overwritePrompt,
+                    vaultOverwriteAvailable = overwriteAvailable,
                     items = repo.items(),
                 )
             }

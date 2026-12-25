@@ -59,3 +59,13 @@ class MemoryVaultReplaceMarkers : VaultReplaceMarkers {
     @Synchronized
     override fun pendingKeys(): Set<String> = entries.keys.toSet()
 }
+
+/** 同一配对改地址/规范化后把待确认标记迁到新 key，保留「已自动弹过」状态。 */
+fun VaultReplaceMarkers.migratePending(fromKey: String, toKey: String) {
+    if (fromKey == toKey) return
+    val token = pendingToken(fromKey) ?: return
+    val prompted = wasAutoPrompted(fromKey, token)
+    markPending(toKey, token)
+    if (prompted) markAutoPrompted(toKey, token)
+    clearPending(fromKey)
+}

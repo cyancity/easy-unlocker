@@ -230,6 +230,7 @@ class VaultSyncer(
         rounds: Int,
         expectedReplaceToken: String,
         expectedMarkerToken: String,
+        carried: MergeStats = MergeStats(),
     ): SyncResult {
         if (!repo.isUnlocked()) return SyncResult.Locked
         val currentToken = adoptReplacementIfChanged()
@@ -237,9 +238,44 @@ class VaultSyncer(
             rev = RemoteRev.Unknown
             return SyncResult.OverwriteRequired
         }
-        when (val pulled = remote.fetch(null)) {
+        val pulled = remote.fetch(null)
+        var mergedStats = carried
+        when (pulled) {
             VaultPull.Missing, VaultPull.NotModified -> rev = RemoteRev.Unknown
-            is VaultPull.Fetched -> rev = pulled.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
+            is VaultPull.Fetched -> {
+                rev = pulled.rev?.let { RemoteRev.Known(it) } ?: RemoteRev.Legacy
+                when (val merged = repo.mergeRemote(pulled.blob)) {
+                    RemoteMerge.Locked -> return SyncResult.Locked
+                    is RemoteMerge.Rejected -> {
+                        if (merged.replaceToken != currentToken) {
+                            adoptReplacementIfChanged()
+                            rev = RemoteRev.Unknown
+                            lastPushed = null
+                            remoteWrap = ""
+                            return SyncResult.OverwriteRequired
+                        }
+                        // 网关上的库解不开或不是同一个库：才真的整份覆盖。
+                    }
+                    is RemoteMerge.Merged -> {
+                        if (merged.replaceToken != currentToken) {
+                            adoptReplacementIfChanged()
+                            rev = RemoteRev.Unknown
+                            lastPushed = null
+                            remoteWrap = ""
+                            return SyncResult.OverwriteRequired
+                        }
+                        // 同一个库能合并：按正常合并处理，保留网关上的条目。
+                        mergedStats = carried + merged.stats
+                        remoteWrap = pulled.wrap
+                        val local = outgoing(merged.snapshot)
+                        if (!merged.remoteBehind && local.second == pulled.wrap) {
+                            lastPushed = local
+                            markers.clearPending(boundTo)
+                            return SyncResult.Synced(mergedStats)
+                        }
+                    }
+                }
+            }
         }
         val exported = repo.exportIfUnlocked() ?: return SyncResult.Locked
         if (exported.replaceToken != expectedReplaceToken) {
@@ -258,7 +294,7 @@ class VaultSyncer(
                     lastPushed = payload
                     remoteWrap = payload.second
                     markers.clearPending(boundTo)
-                    SyncResult.Synced(MergeStats())
+                    SyncResult.Synced(mergedStats)
                 } else {
                     adoptReplacementIfChanged()
                     rev = RemoteRev.Unknown
@@ -268,7 +304,7 @@ class VaultSyncer(
             is VaultPush.Conflict -> {
                 rev = RemoteRev.Unknown
                 if (rounds <= 1) SyncResult.Busy
-                else overwrite(remote, rounds - 1, expectedReplaceToken, expectedMarkerToken)
+                else overwrite(remote, rounds - 1, expectedReplaceToken, expectedMarkerToken, mergedStats)
             }
         }
     }

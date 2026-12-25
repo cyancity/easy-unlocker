@@ -716,6 +716,80 @@ class VaultSyncTest {
     }
 
     @Test
+    fun manualOverwriteAfterOfflineSyncStillMergesSameVaultInsteadOfOverwriting() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone))
+        val markers = MemoryVaultReplaceMarkers()
+        val syncer = VaultSyncer(phone, markers)
+        syncer.pull("gw", broker)
+        val olderBackup = phone.exportBytes()
+        val desk = desk(broker.blob!!)
+        clock = 2_000
+        desk.add("openai", "sk")
+        broker.overwrite(blobOf(desk))
+        phone.importBytes(olderBackup, code)
+        broker.offline = true
+        assertTrue(syncer.push("gw", broker) is SyncResult.Failed)
+        broker.offline = false
+
+        val result = syncer.overwriteRemote(
+            "gw", broker, phone.vaultReplaceToken(), markers.pendingToken("gw")!!,
+        )
+
+        assertEquals(SyncResult.Synced(MergeStats(added = 1)), result)
+        assertEquals(setOf("github", "openai"), namesIn(broker.blob!!).keys)
+        assertEquals(setOf("github", "openai"), phone.items().map { it.name }.toSet())
+        assertNull(markers.pendingToken("gw"))
+    }
+
+    @Test
+    fun overwriteConflictRetriesByMergingSameVaultEachRound() {
+        val phone = phone()
+        phone.add("github", "gh")
+        val broker = FakeBroker(blobOf(phone))
+        val markers = MemoryVaultReplaceMarkers()
+        val syncer = VaultSyncer(phone, markers)
+        syncer.pull("gw", broker)
+        val olderBackup = phone.exportBytes()
+        val desk = desk(broker.blob!!)
+        clock = 2_000
+        desk.add("openai", "sk")
+        broker.overwrite(blobOf(desk))
+        phone.importBytes(olderBackup, code)
+        clock = 3_000
+        phone.add("mine", "local")
+        broker.offline = true
+        assertTrue(syncer.push("gw", broker) is SyncResult.Failed)
+        broker.offline = false
+        clock = 4_000
+        desk.add("stripe", "ss")
+        broker.racingWrites += blobOf(desk)
+
+        val result = syncer.overwriteRemote(
+            "gw", broker, phone.vaultReplaceToken(), markers.pendingToken("gw")!!,
+        )
+
+        assertEquals(SyncResult.Synced(MergeStats(added = 2)), result)
+        assertEquals(setOf("github", "openai", "stripe", "mine"), namesIn(broker.blob!!).keys)
+        assertEquals(setOf("github", "openai", "stripe", "mine"), phone.items().map { it.name }.toSet())
+        assertNull(markers.pendingToken("gw"))
+    }
+
+    @Test
+    fun changingGatewayUrlMigratesPendingMarkerAndPromptedFlag() {
+        val markers = MemoryVaultReplaceMarkers()
+        markers.markPending("id|https://old.example", "replace-1")
+        markers.markAutoPrompted("id|https://old.example", "replace-1")
+
+        markers.migratePending("id|https://old.example", "id|https://new.example")
+
+        assertNull(markers.pendingToken("id|https://old.example"))
+        assertEquals("replace-1", markers.pendingToken("id|https://new.example"))
+        assertTrue(markers.wasAutoPrompted("id|https://new.example", "replace-1"))
+    }
+
+    @Test
     fun autoPromptedFlagIsOncePerReplacement() {
         val markers = MemoryVaultReplaceMarkers()
         markers.markPending("gw", "replace-1")
