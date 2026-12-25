@@ -826,7 +826,8 @@ class VaultSyncTest {
     fun explicitPasswordClearIsPropagated() {
         val phone = phone()
         phone.add("github", "gh")
-        phone.clearPassword()
+        phone.setInitialPasswordInOnboarding("long-enough-pass")
+        phone.clearPasswordWithOldPassword("long-enough-pass")
         val broker = FakeBroker(blobOf(phone), wrap = "{\"wrapped\":\"old\"}")
 
         VaultSyncer(phone).pull("gw", broker)

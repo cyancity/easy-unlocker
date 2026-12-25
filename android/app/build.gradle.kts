@@ -26,6 +26,8 @@ android {
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.15" }
+    // 改自动上锁那道闸要真走 AppViewModel（SharedPreferences、Handler 主线程回调），用 Robolectric 在 JVM 上跑。
+    testOptions { unitTests.isIncludeAndroidResources = true }
 }
 
 dependencies {
@@ -52,6 +54,12 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    testImplementation("androidx.test:core:1.5.0")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    // 密码弹层里的错误字要在弹层层级里断言得到，不靠 Toast。
+    testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
 if (file("google-services.json").exists()) {

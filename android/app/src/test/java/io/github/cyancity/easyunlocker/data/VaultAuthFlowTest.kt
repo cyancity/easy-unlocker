@@ -103,7 +103,7 @@ class VaultAuthFlowTest {
         val createOutcome = repo.create(code, sealBiometric = false)
         assertEquals(BiometricSealOutcome.NotAttempted, createOutcome)
         assertFalse(repo.canFingerprint())
-        repo.setPassword("secret123")
+        repo.setInitialPasswordInOnboarding("secret123")
         repo.lock()
 
         // Password unlock without prior biometric auth must NOT pretend wrap succeeded.
@@ -160,7 +160,7 @@ class VaultAuthFlowTest {
         val repo2 = VaultRepository(dir2, null, wrap2, PasswordWrap(File(dir2, "password.wrap")))
         val code2 = VaultCrypto.newRecoveryCode()
         repo2.create(code2)
-        repo2.setPassword("oldpass123")
+        repo2.setInitialPasswordInOnboarding("oldpass123")
         assertTrue(repo2.canFingerprint())
         assertTrue(repo2.hasPassword())
 
@@ -192,12 +192,12 @@ class VaultAuthFlowTest {
         // Simulate biometric auth + password setup completion.
         wrap2.authenticated = true
         assertEquals(BiometricSealOutcome.Sealed, repo2.sealBiometricWrap())
-        repo2.setPassword("newpass123")
+        repo2.setInitialPasswordInOnboarding("newpass123")
         assertTrue(repo2.canFingerprint())
         assertTrue(repo2.hasPassword())
 
         // Recovery unlock without password (non-notification) also routes to onboarding + auto seal.
-        repo2.clearPassword()
+        repo2.clearPasswordWithOldPassword("newpass123")
         wrap2.clear()
         repo2.lock()
         repo2.unlock(code1)
@@ -289,7 +289,7 @@ class VaultAuthFlowTest {
         assertTrue(repo.sealBiometricWrap() is BiometricSealOutcome.Failed)
         assertFalse(repo.canFingerprint())
         assertThrows(IllegalStateException::class.java) {
-            repo.setPassword("secret123")
+            repo.setInitialPasswordInOnboarding("secret123")
         }
         assertFalse(repo.hasPassword())
     }
