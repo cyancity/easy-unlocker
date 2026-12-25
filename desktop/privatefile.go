@@ -60,6 +60,14 @@ func writePrivateFile(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(name)
 		return errors.New("无法替换文件")
 	}
+	// Fsync the directory so the rename itself survives a power loss, not
+	// just a process crash (best-effort: some filesystems reject dir sync).
+	if runtime.GOOS != "windows" {
+		if dirFile, err := os.Open(dir); err == nil {
+			_ = dirFile.Sync()
+			_ = dirFile.Close()
+		}
+	}
 	return nil
 }
 
