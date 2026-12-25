@@ -158,6 +158,7 @@ fun SetupPane(
 fun LegacyRecoveryNoticeBanner(
     paths: List<String>,
     failedPaths: List<String>,
+    checking: Boolean = false,
     onManage: () -> Unit,
 ) {
     val failed = failedPaths.isNotEmpty()
@@ -202,14 +203,27 @@ fun LegacyRecoveryNoticeBanner(
                 .padding(top = 10.dp)
                 .clip(RoundedCornerShape(999.dp))
                 .border(1.dp, borderColor, RoundedCornerShape(999.dp))
-                .clickable(role = Role.Button, onClick = onManage)
+                .clickable(enabled = !checking, role = Role.Button, onClick = onManage)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
             Text(
-                if (failed) "查看并重试删除" else "查看 / 导出并清理",
+                when {
+                    checking -> "正在核对…"
+                    failed -> "查看并重试删除"
+                    else -> "查看 / 导出并清理"
+                },
                 color = textColor,
                 fontSize = 12.sp,
                 fontWeight = W650,
+            )
+        }
+        if (checking) {
+            Text(
+                "正在核对旧恢复码是否属于当前的库，请稍候…",
+                color = textColor,
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                modifier = Modifier.padding(top = 6.dp),
             )
         }
     }
@@ -220,6 +234,7 @@ fun LegacyRecoveryMigrationSheet(
     code: String,
     paths: List<String>,
     failedPaths: List<String>,
+    foreignPaths: List<String> = emptyList(),
     noLockscreenNote: Boolean = false,
     onCopy: (String) -> Unit,
     onExport: () -> Unit,
@@ -301,6 +316,21 @@ fun LegacyRecoveryMigrationSheet(
             fontSize = 11.sp,
             lineHeight = 16.sp,
             modifier = Modifier.padding(top = 8.dp),
+        )
+    }
+    if (foreignPaths.isNotEmpty()) {
+        Text(
+            "有旧恢复码文件不属于当前的库，未删除，请核对后手动处理：\n${foreignPaths.joinToString("\n")}",
+            color = Tokens.warnText,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Tokens.warnQuiet)
+                .border(1.dp, Tokens.warn, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
         )
     }
     Row(

@@ -15,6 +15,7 @@ import android.os.PersistableBundle
 import android.os.SystemClock
 import android.util.Log
 import io.github.cyancity.easyunlocker.data.AutoLockController
+import io.github.cyancity.easyunlocker.data.AutoLockTimeout
 import io.github.cyancity.easyunlocker.data.ClipGuard
 import io.github.cyancity.easyunlocker.data.LockSteps
 import io.github.cyancity.easyunlocker.data.RemoteLockLatch
@@ -54,6 +55,20 @@ object VaultSession {
 
     fun detach(lock: () -> Unit) {
         listeners -= lock
+    }
+
+    /**
+     * 单测用：这是一个进程级单例，而测试 JVM 里多个用例共用同一个应用沙箱。
+     * 每个用例都要一块新库、一套新的上锁计时，不能让上一个用例的库和监听留在里面。
+     */
+    internal fun resetForTests() {
+        listeners.clear()
+        main.removeCallbacks(fire)
+        repo = null
+        app = null
+        autoLock.clearHolds()
+        autoLock.setPicking(false)
+        autoLock.timeout = AutoLockTimeout.DEFAULT
     }
 
     /**
