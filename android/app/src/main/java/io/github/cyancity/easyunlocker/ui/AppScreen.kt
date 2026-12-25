@@ -122,6 +122,9 @@ fun AppScreen(
     onImport: () -> Unit,
     onConfirmVaultImport: (String) -> Unit,
     onCancelVaultImport: () -> Unit,
+    onConfirmVaultOverwrite: () -> Unit,
+    onCancelVaultOverwrite: () -> Unit,
+    onRequestVaultOverwrite: () -> Unit,
     onToggleImport: (Int) -> Unit,
     onToggleAllImport: (List<Int>) -> Unit,
     onConfirmImport: () -> Unit,
@@ -163,8 +166,9 @@ fun AppScreen(
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
 
-    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoveryAuthPromptOpen || state.legacyRecoverySheetOpen || state.itemLeasePrompt != null || state.autoLockPasswordTarget != null || state.passwordSheetOpen) {
+    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoveryAuthPromptOpen || state.legacyRecoverySheetOpen || state.vaultOverwritePrompt || state.itemLeasePrompt != null || state.autoLockPasswordTarget != null || state.passwordSheetOpen) {
         when {
+            state.vaultOverwritePrompt -> onCancelVaultOverwrite()
             state.itemLeasePrompt != null -> onDismissItemLeasePrompt()
             state.legacyRecoveryAuthPromptOpen -> onCloseLegacyRecoveryAuth()
             state.legacyRecoverySheetOpen -> onCloseLegacyRecovery()
@@ -245,7 +249,10 @@ fun AppScreen(
                     onClearError = onClearFormError,
                 )
                 Screen.Unlock -> UnlockPane(state, skipUnlockVisual, onFingerprint, onUnlock, onUnlockPassword)
-                Screen.Vault -> VaultPane(state, vaultScroll, onOpenItem, onSyncVault, onLock) { onStartEdit(null) }
+                Screen.Vault -> VaultPane(
+                    state, vaultScroll, onOpenItem, onSyncVault, onLock,
+                    onOverwriteVault = onRequestVaultOverwrite,
+                ) { onStartEdit(null) }
                 Screen.Item -> {
                     if (openItem != null) {
                         ItemPane(
@@ -256,7 +263,10 @@ fun AppScreen(
                             onCopy = onCopy,
                         )
                     } else {
-                        VaultPane(state, vaultScroll, onOpenItem, onSyncVault, onLock) { onStartEdit(null) }
+                        VaultPane(
+                            state, vaultScroll, onOpenItem, onSyncVault, onLock,
+                            onOverwriteVault = onRequestVaultOverwrite,
+                        ) { onStartEdit(null) }
                     }
                 }
                 Screen.Edit -> EditPane(
@@ -536,6 +546,16 @@ fun AppScreen(
                         overwriting = state.screen != Screen.Setup,
                         onConfirm = onConfirmVaultImport,
                         onCancel = onCancelVaultImport,
+                    )
+                }
+            }
+        }
+        if (state.vaultOverwritePrompt) {
+            Box(Modifier.fillMaxSize()) {
+                SheetScrim(onDismiss = onCancelVaultOverwrite) {
+                    OverwriteVaultSheet(
+                        onConfirm = onConfirmVaultOverwrite,
+                        onCancel = onCancelVaultOverwrite,
                     )
                 }
             }

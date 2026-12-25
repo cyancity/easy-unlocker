@@ -787,6 +787,38 @@ fun ImportVaultSheet(overwriting: Boolean, onConfirm: (String) -> Unit, onCancel
     QuietButton("取消", onClick = onCancel)
 }
 
+/**
+ * 导入/新建的另一份库和网关对不上（网关上存着旧库或解不开）：整份覆盖是不可逆的，
+ * 必须用户点确认才上传，避免把网关原来的库悄悄盖掉。
+ */
+@Composable
+fun OverwriteVaultSheet(onConfirm: () -> Unit, onCancel: () -> Unit) {
+    Text(
+        "覆盖网关上的库？",
+        color = Tokens.fg, fontSize = 17.sp, fontWeight = W650, lineHeight = 24.sp,
+        modifier = Modifier.padding(horizontal = 6.dp),
+    )
+    Text(
+        "网关上的库和本机这份不一样（可能打不开，或者不是同一个库）。继续会把你本机这份库整份上传，盖掉网关上原来的那份；其它设备下次同步也会跟着变。",
+        color = Tokens.warnText, fontSize = 12.sp, lineHeight = 18.sp,
+        modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 18.dp),
+    )
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(Dimens.mainButton)
+            .clip(RoundedCornerShape(Dimens.rButton))
+            .background(Tokens.danger)
+            .clickable(role = Role.Button, onClick = onConfirm)
+            .focusRing(Dimens.rButton),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text("覆盖网关", color = Tokens.onDanger, fontSize = 16.sp, fontWeight = W650)
+    }
+    Spacer(Modifier.height(10.dp))
+    QuietButton("先不覆盖", onClick = onCancel)
+}
+
 /** 显示用：去掉协议头，空值给个占位。 */
 fun gatewayHost(url: String): String =
     url.removePrefix("https://").removePrefix("http://").trimEnd('/').ifBlank { "未设置" }

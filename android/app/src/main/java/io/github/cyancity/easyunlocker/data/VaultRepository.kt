@@ -10,6 +10,9 @@ import io.github.cyancity.easyunlocker.crypto.VaultKeyWrap
 import java.io.File
 import java.util.UUID
 
+/** 已解锁时原子读出的密文原文与换库令牌（同一把 repo 锁里取出，用于上传前比对代次）。 */
+data class VaultExport(val blob: String, val wrap: String, val replaceToken: String)
+
 enum class PasswordOsAuthKind {
     /** 强生物识别（BIOMETRIC_STRONG）：可用于首次设置、更换或清除解锁密码。 */
     STRONG_BIOMETRIC,
@@ -84,6 +87,16 @@ class VaultRepository internal constructor(
     /** 本次进程里用户主动清过解锁密码：同步时才把网关上的 password.wrap 也清掉。 */
     @Volatile
     private var passwordClearedHere = false
+
+    /**
+     * 新建或导入换库时换成新的随机令牌。VaultSyncer 看到令牌变了就丢掉旧版本号和
+     * 「上次推过」缓存，下次同步先拉取核对，避免拿旧 rev 把网关上另一份库直接盖掉。
+     * 导出时与密文在同一把锁里一起取出；解锁同一个库不变。
+     */
+    @Volatile
+    private var vaultReplaceToken: String = UUID.randomUUID().toString()
+
+    fun vaultReplaceToken(): String = vaultReplaceToken
 
     /** 解锁代次：每次锁库或重新开库都会递增，所有此前颁发的密码变更认证句柄立即作废。 */
     @Volatile
@@ -410,6 +423,7 @@ class VaultRepository internal constructor(
             recovery.fill(0)
         }
         val fresh = VaultPlaintext(vaultId = UUID.randomUUID().toString())
+        vaultReplaceToken = UUID.randomUUID().toString()
         try {
             persist(derived, salt, 3, 64 * 1024, fresh)
         } catch (e: Throwable) {
@@ -879,10 +893,13 @@ class VaultRepository internal constructor(
 
     /** 已解锁时原子读出 (vault.eu1, password.wrap) 密文原文；锁着或没有库返回 null，锁库后绝不外传。 */
     @Synchronized
-    fun exportPayloadIfUnlocked(): Pair<String, String>? {
+    fun exportIfUnlocked(): VaultExport? {
         if (key == null || !file.exists()) return null
-        return file.readText() to passwordWrap.wrapJson()
+        return VaultExport(file.readText(), passwordWrap.wrapJson(), vaultReplaceToken)
     }
+
+    fun exportPayloadIfUnlocked(): Pair<String, String>? =
+        exportIfUnlocked()?.let { it.blob to it.wrap }
 
     /**
      * 把远端密文库按条目合并进本地。全程在 repo 锁内：lock() 会等它做完再清钥匙和缓存，
@@ -893,13 +910,14 @@ class VaultRepository internal constructor(
     fun mergeRemote(blob: String): RemoteMerge {
         val k = key ?: return RemoteMerge.Locked
         val local = cache ?: return RemoteMerge.Locked
+        val token = vaultReplaceToken
         val remote = try {
             decryptBlob(k, blob)
         } catch (e: Exception) {
-            return RemoteMerge.Rejected
+            return RemoteMerge.Rejected(token)
         }
         if (remote.vaultId.isNotBlank() && local.vaultId.isNotBlank() && remote.vaultId != local.vaultId) {
-            return RemoteMerge.Rejected
+            return RemoteMerge.Rejected(token)
         }
         val merged = VaultMerger.merge(local, remote)
         val localChanged = !VaultMerger.sameContent(merged.result, local)
@@ -909,6 +927,7 @@ class VaultRepository internal constructor(
             localChanged = localChanged,
             remoteBehind = !VaultMerger.sameContent(merged.result, remote),
             snapshot = file.readText() to passwordWrap.wrapJson(),
+            replaceToken = token,
         )
     }
 
@@ -965,6 +984,7 @@ class VaultRepository internal constructor(
         wrap.clear()
         key?.fill(0)
         key = derived
+        vaultReplaceToken = UUID.randomUUID().toString()
         unlockEpoch++
         onboardingPasswordAllowed = true
         if (decoded.vaultId.isBlank()) {
