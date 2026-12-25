@@ -40,7 +40,7 @@ class AutoLockLoosenPasswordFallbackTest {
         VaultSession.resetForTests()
         val repo = VaultSession.repo(app)
         repo.create(VaultCrypto.newRecoveryCode(), sealBiometric = false)
-        repo.setPassword(password)
+        repo.setInitialPasswordInOnboarding(password)
         assertTrue(repo.isUnlocked())
         Prefs(app).autoLock = AutoLockTimeout.FIVE_MINUTES
     }

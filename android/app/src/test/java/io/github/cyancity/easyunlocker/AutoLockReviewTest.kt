@@ -131,10 +131,10 @@ class AutoLockReviewTest {
         val dir = tmp.newFolder("vault")
         val repo = VaultRepository(dir, null, FakeKeyWrap(), PasswordWrap(File(dir, "password.wrap")))
         repo.create(VaultCrypto.newRecoveryCode(), sealBiometric = false)
-        repo.setPassword("long-enough-pass")
+        repo.setInitialPasswordInOnboarding("long-enough-pass")
         repo.lock()
         try {
-            repo.clearPassword()
+            repo.clearPasswordWithOldPassword("long-enough-pass")
             fail("锁着清密码必须被拒绝")
         } catch (_: IllegalStateException) {
         }

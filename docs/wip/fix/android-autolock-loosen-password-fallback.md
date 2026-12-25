@@ -40,6 +40,20 @@
 
 这个 App 的解锁页本来就没有连续输错限流（全仓库没有 attempts / 冷却相关代码），密码这条路也就沿用现状：不限。`noRateLimitToday` 用 5 次连错后仍可输对来钉住这个事实，将来加了限流这条测试会失败提醒改这里。
 
+## 安全审查修复（按审查意见补齐）
+
+- **换/清/首次设置解锁密码强制验身（封死无指纹下覆写密码绕过放宽自动上锁与 `approveRequestWithPassword`）**：
+  - 移除 `VaultRepository` 与 `AppViewModel` 上无验身的裸 `setPassword` / `clearPassword`；
+  - 更换/清除已有解锁密码：必须验旧密码或强指纹（忘了旧密码可通过强指纹清除后重设）；**恢复码不能绕过旧密码**（换/清界面不再提供恢复码入口，仓储层同样拒绝），无可用强指纹时只认旧密码；系统锁屏绝不可用于更换或清除已有密码；
+  - 尚未设密码的首次设置：须通过**强指纹**、**系统锁屏**（无锁屏设备 fail-closed 不放行）或**恢复码**；
+  - `approveRequestWithPassword` 校验途中锁库（哪怕随后重新解锁）作废，不再拿旧校验结果去批准；
+  - `completeOnboardingWithPassword` 仅限 `Screen.SetupSecurity` 且尚未设密码时放行，已有密码必须走验证；
+  - 建库 / 导入 `.eu1` / 恢复码解锁无密码库后的 `Screen.SetupSecurity` 引导流程（`completeOnboardingWithPassword`）由 `VaultRepository.setInitialPasswordInOnboarding` 单独放行，并在设完、跳过或锁库时立即撤回授权；
+  - 验证与写入在 `VaultRepository` 层原子衔接，引入 `unlockEpoch` 与一次性 `PasswordOsAuthChallenge`（不靠外部 `via` 字符串传凭据），中途锁库、取消或验错绝不写 `password.wrap`、绝不触发 `pushVaultQuiet()`；
+  - `password.wrap` v1 JSON 格式与 `VaultSyncer` 多设备同步协议完全不变。
+- **放宽自动上锁异步竞态修复**：
+  - `confirmAutoLockPassword` 落地前同时校验 `repo.isUnlocked()`、`lockGen`、`autoLockPasswordTarget == target` 以及请求序号 `autoLockPasswordReqSeq`；验证途中取消、锁库或换目标档位一律静默丢弃。
+
 ## 验证
 - `cd android && ./gradlew :app:testDebugUnitTest`：195 个用例全过，`failures=0`（含新加的弹层层级用例）。
 - 新增 `AutoLockPasswordSheetTest`（2 个，Robolectric + Compose UI test）：弹层层级里真能查到「密码不对，请再试一次」那行字，没错时不显示。之前它在 state 之外、走 Toast，已经被端到端验收判过。

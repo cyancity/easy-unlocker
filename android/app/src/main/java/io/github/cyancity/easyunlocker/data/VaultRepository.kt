@@ -10,6 +10,30 @@ import io.github.cyancity.easyunlocker.crypto.VaultKeyWrap
 import java.io.File
 import java.util.UUID
 
+enum class PasswordOsAuthKind {
+    /** 强生物识别（BIOMETRIC_STRONG）：可用于首次设置、更换或清除解锁密码。 */
+    STRONG_BIOMETRIC,
+    /** 系统锁屏凭证（PIN/图案/锁屏密码）：仅允许用于无密码时的首次设置，绝不能用于更换或清除已有密码。 */
+    DEVICE_CREDENTIAL,
+}
+
+/**
+ * 由 [VaultRepository.issuePasswordOsAuthChallenge] 颁发的一次性认证挑战句柄。
+ *
+ * 绑定具体的 [repo] 实例、认证类型与 [epoch]（解锁代次）：
+ * - 外部无法伪造构造；
+ * - 中途任何一次锁库（哪怕随后重新解锁）都会递增 epoch，旧挑战立刻作废；
+ * - 成功或取消后立即标记 consumed，不可重放。
+ */
+class PasswordOsAuthChallenge internal constructor(
+    internal val repo: VaultRepository,
+    internal val kind: PasswordOsAuthKind,
+    internal val epoch: Long,
+) {
+    @Volatile
+    internal var consumed: Boolean = false
+}
+
 class VaultRepository internal constructor(
     private val filesDir: File,
     private val externalDocsDir: File?,
@@ -35,6 +59,14 @@ class VaultRepository internal constructor(
     /** 本次进程里用户主动清过解锁密码：同步时才把网关上的 password.wrap 也清掉。 */
     @Volatile
     private var passwordClearedHere = false
+
+    /** 解锁代次：每次锁库或重新开库都会递增，所有此前颁发的密码变更认证句柄立即作废。 */
+    @Volatile
+    private var unlockEpoch = 0L
+
+    /** 仅在刚建库、刚用恢复码导入或刚用恢复码解锁无密码库时允许一次 onboarding 设密码；锁库/跳过/设完立即撤回。 */
+    @Volatile
+    private var onboardingPasswordAllowed = false
 
     fun exists(): Boolean = file.exists()
     fun canFingerprint(): Boolean = wrap.hasWrap()
@@ -80,9 +112,16 @@ class VaultRepository internal constructor(
         key?.fill(0)
         key = null
         cache = null
+        unlockEpoch++
+        onboardingPasswordAllowed = false
     }
 
     fun isUnlocked(): Boolean = key != null
+
+    @Synchronized
+    fun revokeOnboardingPasswordGrant() {
+        onboardingPasswordAllowed = false
+    }
 
     @Synchronized
     fun create(recoveryCode: String, sealBiometric: Boolean = true): BiometricSealOutcome {
@@ -103,18 +142,21 @@ class VaultRepository internal constructor(
         key?.fill(0)
         key = derived
         cache = fresh
+        unlockEpoch++
+        onboardingPasswordAllowed = true
         passwordWrap.clear()
         wrap.clear()
         return if (sealBiometric) sealBiometricWrap() else BiometricSealOutcome.NotAttempted
     }
 
     fun unlock(recoveryCode: String) {
-        openWithDerived(unlockFromRecovery(recoveryCode))
+        val derived = unlockFromRecovery(recoveryCode)
+        openWithDerived(derived, allowOnboardingIfNoPassword = true)
     }
 
     fun unlockWithFingerprint() {
         if (wrap.hasWrap()) {
-            openWithDerived(wrap.unwrap())
+            openWithDerived(wrap.unwrap(), allowOnboardingIfNoPassword = false)
             return
         }
         error("还没有指纹封存，请用恢复码或解锁密码解锁一次")
@@ -122,24 +164,206 @@ class VaultRepository internal constructor(
 
     fun hasPassword(): Boolean = passwordWrap.hasWrap()
 
-    /** 设/改解锁密码：只重包内存里的 vault key，不重加密条目，所以要先解锁。 */
-    @Synchronized
-    fun setPassword(password: String) {
-        val k = key ?: error("locked")
+    private fun validateNewPassword(password: String) {
         require(password.isNotBlank()) { "密码不能为空" }
         require(password.length >= VaultAuthFlow.MIN_PASSWORD_LENGTH) {
             "解锁密码至少 ${VaultAuthFlow.MIN_PASSWORD_LENGTH} 位"
         }
-        passwordWrap.wrap(k, password)
-        passwordClearedHere = false
     }
 
-    /** 清解锁密码同样要先解锁：锁屏上残留的弹层不能删掉密码包。 */
+    /**
+     * 仅限建库、恢复码导入或恢复码解锁无密码库后的引导流程设置首个解锁密码。
+     * 离开引导或中途锁库即失效；已有密码时直接拒绝。
+     */
     @Synchronized
-    fun clearPassword() {
+    fun setInitialPasswordInOnboarding(
+        password: String,
+        shouldCommit: () -> Boolean = { true },
+    ): Boolean {
+        val k = key ?: error("库已上锁，请先解锁")
+        check(onboardingPasswordAllowed && !passwordWrap.hasWrap()) {
+            "当前状态不能直接设置解锁密码，请先完成身份验证"
+        }
+        validateNewPassword(password)
+        if (!shouldCommit()) return false
+        passwordWrap.wrap(k, password)
+        passwordClearedHere = false
+        onboardingPasswordAllowed = false
+        return true
+    }
+
+    /**
+     * 颁发一次性系统认证（强指纹 / 首次设置系统锁屏）挑战。
+     * 系统锁屏仅允许用于尚未设过密码的首次设置，绝不能用于更换或清除已有密码。
+     */
+    @Synchronized
+    fun issuePasswordOsAuthChallenge(kind: PasswordOsAuthKind): PasswordOsAuthChallenge {
         key ?: error("库已上锁，请先解锁")
+        if (kind == PasswordOsAuthKind.DEVICE_CREDENTIAL) {
+            check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码、强指纹或恢复码验证" }
+        }
+        return PasswordOsAuthChallenge(repo = this, kind = kind, epoch = unlockEpoch)
+    }
+
+    /**
+     * 验旧密码后更换解锁密码。Argon2id 在锁外跑，随后在 repo 锁内校验解出的钥匙与当前解锁代次，
+     * 通过且 [shouldCommit] 仍成立时立即写入新 password.wrap；验错或中途锁库绝不写盘。
+     */
+    fun changePasswordWithOldPassword(
+        oldPassword: String,
+        newPassword: String,
+        shouldCommit: () -> Boolean = { true },
+    ): Boolean {
+        val startEpoch = synchronized(this) {
+            key ?: error("库已上锁，请先解锁")
+            check(passwordWrap.hasWrap()) { "当前未设置解锁密码" }
+            unlockEpoch
+        }
+        if (oldPassword.isEmpty()) throw IllegalArgumentException(WRONG_OLD_PASSWORD)
+        validateNewPassword(newPassword)
+        val unwrapped = try {
+            passwordWrap.unwrap(oldPassword)
+        } catch (e: Exception) {
+            throw IllegalArgumentException(WRONG_OLD_PASSWORD)
+        }
+        return try {
+            synchronized(this) {
+                val k = key ?: error("库已上锁，请先解锁")
+                check(unlockEpoch == startEpoch) { "库已上锁，请重新验证" }
+                if (!passwordWrap.hasWrap() || !java.security.MessageDigest.isEqual(unwrapped, k)) {
+                    throw IllegalArgumentException(WRONG_OLD_PASSWORD)
+                }
+                if (!shouldCommit()) return false
+                passwordWrap.wrap(k, newPassword)
+                passwordClearedHere = false
+                onboardingPasswordAllowed = false
+                true
+            }
+        } finally {
+            unwrapped.fill(0)
+        }
+    }
+
+    /** 验旧密码后清除解锁密码；验错或中途锁库绝不清盘。 */
+    fun clearPasswordWithOldPassword(
+        oldPassword: String,
+        shouldCommit: () -> Boolean = { true },
+    ): Boolean {
+        val startEpoch = synchronized(this) {
+            key ?: error("库已上锁，请先解锁")
+            check(passwordWrap.hasWrap()) { "当前未设置解锁密码" }
+            unlockEpoch
+        }
+        if (oldPassword.isEmpty()) throw IllegalArgumentException(WRONG_OLD_PASSWORD)
+        val unwrapped = try {
+            passwordWrap.unwrap(oldPassword)
+        } catch (e: Exception) {
+            throw IllegalArgumentException(WRONG_OLD_PASSWORD)
+        }
+        return try {
+            synchronized(this) {
+                val k = key ?: error("库已上锁，请先解锁")
+                check(unlockEpoch == startEpoch) { "库已上锁，请重新验证" }
+                if (!passwordWrap.hasWrap() || !java.security.MessageDigest.isEqual(unwrapped, k)) {
+                    throw IllegalArgumentException(WRONG_OLD_PASSWORD)
+                }
+                if (!shouldCommit()) return false
+                passwordWrap.clear()
+                passwordClearedHere = true
+                onboardingPasswordAllowed = false
+                true
+            }
+        } finally {
+            unwrapped.fill(0)
+        }
+    }
+
+    /**
+     * 验恢复码后首次设置解锁密码：只允许尚未设密码的库（无指纹/无锁屏设备首次设密的出口）。
+     * 已有解锁密码时必须先验旧密码或强指纹，恢复码不能当万能钥匙绕过；中途锁库或恢复码错误绝不写盘。
+     */
+    fun changePasswordWithRecoveryCode(
+        recoveryCode: String,
+        newPassword: String,
+        shouldCommit: () -> Boolean = { true },
+    ): Boolean {
+        val startEpoch = synchronized(this) {
+            key ?: error("库已上锁，请先解锁")
+            check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }
+            unlockEpoch
+        }
+        if (recoveryCode.isBlank()) throw IllegalArgumentException(WRONG_RECOVERY_CODE)
+        validateNewPassword(newPassword)
+        val derived = try {
+            unlockFromRecovery(recoveryCode)
+        } catch (e: Exception) {
+            throw IllegalArgumentException(WRONG_RECOVERY_CODE)
+        }
+        return try {
+            synchronized(this) {
+                val k = key ?: error("库已上锁，请先解锁")
+                check(unlockEpoch == startEpoch) { "库已上锁，请重新验证" }
+                check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码或强指纹验证" }
+                if (!java.security.MessageDigest.isEqual(derived, k)) {
+                    throw IllegalArgumentException(WRONG_RECOVERY_CODE)
+                }
+                if (!shouldCommit()) return false
+                passwordWrap.wrap(k, newPassword)
+                passwordClearedHere = false
+                onboardingPasswordAllowed = false
+                true
+            }
+        } finally {
+            derived.fill(0)
+        }
+    }
+
+    /**
+     * 消费一次性系统认证挑战并设置/更换密码。
+     * - [PasswordOsAuthKind.STRONG_BIOMETRIC]：可用于首次设置或更换已有密码；
+     * - [PasswordOsAuthKind.DEVICE_CREDENTIAL]：仅允许当前无密码时的首次设置。
+     */
+    @Synchronized
+    fun changePasswordWithOsAuth(
+        challenge: PasswordOsAuthChallenge,
+        newPassword: String,
+        shouldCommit: () -> Boolean = { true },
+    ): Boolean {
+        val k = key ?: error("库已上锁，请先解锁")
+        check(challenge.repo === this && !challenge.consumed && challenge.epoch == unlockEpoch) {
+            "身份验证已失效，请重新验证"
+        }
+        if (challenge.kind == PasswordOsAuthKind.DEVICE_CREDENTIAL) {
+            check(!passwordWrap.hasWrap()) { "已有解锁密码，请使用旧密码、强指纹或恢复码验证" }
+        }
+        validateNewPassword(newPassword)
+        challenge.consumed = true
+        if (!shouldCommit()) return false
+        passwordWrap.wrap(k, newPassword)
+        passwordClearedHere = false
+        onboardingPasswordAllowed = false
+        return true
+    }
+
+    /** 消费一次性强指纹认证挑战并清除密码（绝不接受系统锁屏凭证）。 */
+    @Synchronized
+    fun clearPasswordWithOsAuth(
+        challenge: PasswordOsAuthChallenge,
+        shouldCommit: () -> Boolean = { true },
+    ): Boolean {
+        check(key != null) { "库已上锁，请先解锁" }
+        check(challenge.kind == PasswordOsAuthKind.STRONG_BIOMETRIC) {
+            "清除解锁密码需要旧密码、强指纹或恢复码验证"
+        }
+        check(challenge.repo === this && !challenge.consumed && challenge.epoch == unlockEpoch) {
+            "身份验证已失效，请重新验证"
+        }
+        challenge.consumed = true
+        if (!shouldCommit()) return false
         passwordWrap.clear()
         passwordClearedHere = true
+        onboardingPasswordAllowed = false
+        return true
     }
 
     fun passwordClearedExplicitly(): Boolean = passwordClearedHere
@@ -150,7 +374,7 @@ class VaultRepository internal constructor(
         } catch (e: Exception) {
             error("密码不对")
         }
-        openWithDerived(derived)
+        openWithDerived(derived, allowOnboardingIfNoPassword = false)
     }
 
     /**
@@ -181,7 +405,7 @@ class VaultRepository internal constructor(
     }
 
     @Synchronized
-    private fun openWithDerived(derived: ByteArray) {
+    private fun openWithDerived(derived: ByteArray, allowOnboardingIfNoPassword: Boolean) {
         val parsed = readFile()
         val plain = try {
             VaultCrypto.decryptVault(derived, VaultCrypto.unb64(parsed.nonce), VaultCrypto.unb64(parsed.ciphertext))
@@ -199,6 +423,8 @@ class VaultRepository internal constructor(
         }
         key?.fill(0)
         key = derived
+        unlockEpoch++
+        onboardingPasswordAllowed = allowOnboardingIfNoPassword && !passwordWrap.hasWrap()
         // 老库没有 vault_id：解锁时补一个并落盘，之后配对就能声明租户。
         if (decoded.vaultId.isBlank()) {
             decoded = decoded.copy(vaultId = UUID.randomUUID().toString())
@@ -435,6 +661,8 @@ class VaultRepository internal constructor(
         wrap.clear()
         key?.fill(0)
         key = derived
+        unlockEpoch++
+        onboardingPasswordAllowed = true
         if (decoded.vaultId.isBlank()) {
             val withId = decoded.copy(vaultId = UUID.randomUUID().toString())
             save(withId)
@@ -465,4 +693,9 @@ class VaultRepository internal constructor(
     }
 
     private fun readFile(): VaultFile = VaultCodec.parseFile(file.readText())
+
+    companion object {
+        const val WRONG_OLD_PASSWORD = "旧密码不对，请再试一次"
+        const val WRONG_RECOVERY_CODE = "恢复码不对，请检查后重试"
+    }
 }

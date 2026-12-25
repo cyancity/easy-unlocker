@@ -34,6 +34,8 @@ import io.github.cyancity.easyunlocker.data.OnboardingSource
 import io.github.cyancity.easyunlocker.data.PairedDevice
 import io.github.cyancity.easyunlocker.data.Pairing
 import io.github.cyancity.easyunlocker.data.PairingStore
+import io.github.cyancity.easyunlocker.data.PasswordOsAuthChallenge
+import io.github.cyancity.easyunlocker.data.PasswordOsAuthKind
 import io.github.cyancity.easyunlocker.data.PendingRequest
 import io.github.cyancity.easyunlocker.data.PendingSelection
 import io.github.cyancity.easyunlocker.data.PostAuthDecision
@@ -58,6 +60,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class Screen {
     Setup, SetupSecurity, Unlock, Vault, Item, Edit, Pair, Pairings, Settings, Pending, Approved,
@@ -114,6 +117,9 @@ internal fun scrubForLock(s: UiState): UiState = s.copy(
     legacyRecoveryCodeRevealed = "",
     autoLockPasswordTarget = null,
     autoLockPasswordError = "",
+    passwordSheetOpen = false,
+    passwordSheetError = "",
+    passwordSheetBusy = false,
 )
 
 /**
@@ -184,6 +190,12 @@ data class UiState(
      * 不能用 Toast：弹层盖着，主机的端到端验收里四帧都看不到。
      */
     val autoLockPasswordError: String = "",
+    /** 设置页「解锁密码」弹层开关与状态；只放 UI 提示，密码与恢复码明文绝不进 state。 */
+    val passwordSheetOpen: Boolean = false,
+    val passwordSheetError: String = "",
+    val passwordSheetBusy: Boolean = false,
+    val passwordSheetCanBiometric: Boolean = false,
+    val passwordSheetCanDeviceCredential: Boolean = false,
     val history: List<HistoryEntry> = emptyList(),
     val openHistoryId: String? = null,
     val importOptions: List<ImportOption> = emptyList(),
@@ -231,10 +243,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val syncer = VaultSyncer(repo)
     private val main = Handler(Looper.getMainLooper())
     /**
-     * 这台手机能不能用强指纹：放宽自动上锁时决定走指纹还是解锁密码。
+     * 这台手机能不能用强指纹：放宽自动上锁与密码变更时决定是否走强指纹。
      * 和指纹弹层（MainActivity）问的是同一个判断；单测里换掉它。
      */
     internal var usableBiometric: () -> Boolean = { BiometricCheck.strongAvailable(getApplication()) }
+    /** 这台手机有没有开启系统锁屏/生物识别：仅用于「尚未设密码且无强指纹」时的首次设密码验身。 */
+    internal var usableDeviceCredential: () -> Boolean = { BiometricCheck.deviceCredentialAvailable(getApplication()) }
+    /** 单测钩子：精准拦截放宽自动上锁后台校验时机，复现验证途中取消/锁库/换档位。 */
+    internal var autoLockVerifyGateForTest: (() -> Unit)? = null
+    /** 单测钩子：观察是否触发了静默推库（验收旧密码验错不推送）。 */
+    internal var pushVaultOverrideForTest: (() -> Unit)? = null
     private val _state = MutableStateFlow(initial())
     val state = _state.asStateFlow()
     private val autoLockChange = AutoLockChanger(
@@ -242,6 +260,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         hasBiometric = { usableBiometric() },
         // 解锁页那条校验：密码解一层 password.wrap，和内存里的库钥匙常数时间比对。
         verifyPassword = { repo.verifyPassword(it) },
+    )
+    private val autoLockPasswordReqSeq = AtomicLong(0L)
+    private val passwordSheetReqSeq = AtomicLong(0L)
+    private val passwordOsAuthSeq = AtomicLong(0L)
+    private val pendingPasswordOsAuthLock = Any()
+    private var pendingPasswordOsAuth: PendingPasswordOsAuth? = null
+
+    private sealed interface PasswordOsAction {
+        data class Set(val newPassword: String) : PasswordOsAction
+        data object Clear : PasswordOsAction
+    }
+
+    private data class PendingPasswordOsAuth(
+        val id: Long,
+        val challenge: PasswordOsAuthChallenge,
+        val action: PasswordOsAction,
+        val lockGen: Int,
+        val sheetSeq: Long,
     )
     private var watching = false
     /** 已经为哪台网关拉过设备表：设置页那行不该等到点进设备页才有内容，但也不必每次 onStart 都拉。 */
@@ -530,6 +566,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 库已锁（任一路径）：清界面上所有解锁后才有的东西。 */
     private fun applyLocked() {
         lockGen.incrementAndGet()
+        autoLockPasswordReqSeq.incrementAndGet()
+        passwordSheetReqSeq.incrementAndGet()
+        clearPendingPasswordOsAuth()
         repo.lock()
         clearImport()
         pendingVaultBytes?.fill(0)
@@ -688,6 +727,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun completeOnboardingWithPassword(password: String, confirm: String) {
+        if (!repo.isUnlocked() || _state.value.screen != Screen.SetupSecurity || repo.hasPassword()) {
+            _state.value = _state.value.copy(formError = "当前不在首次安全引导中，请在「设置 → 解锁密码」验证后设置")
+            return
+        }
         VaultAuthFlow.validatePassword(password, confirm)?.let { err ->
             _state.value = _state.value.copy(formError = err)
             return
@@ -695,17 +738,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(formError = "")
         val gen = lockGen.get()
         bg {
-            repo.setPassword(password)
-            if (lockGen.get() != gen) return@bg
-            pushVaultQuiet()
+            val res = runCatching {
+                repo.setInitialPasswordInOnboarding(password) {
+                    lockGen.get() == gen && _state.value.screen == Screen.SetupSecurity
+                }
+            }
+            val committed = res.getOrNull() == true
+            if (committed && lockGen.get() == gen) {
+                pushVaultQuiet()
+            }
             val hasBio = repo.canFingerprint()
             main.post {
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
-                openVault(Screen.Vault)
-                _state.value = _state.value.copy(
-                    hasPassword = true,
-                    canFingerprint = hasBio,
-                    toast = if (hasBio) "保险库已就绪：已启用指纹和解锁密码" else "解锁密码已设置（可随时开启指纹封存）",
+                res.fold(
+                    onSuccess = { ok ->
+                        if (!ok) return@fold
+                        openVault(Screen.Vault)
+                        _state.value = _state.value.copy(
+                            hasPassword = true,
+                            canFingerprint = hasBio,
+                            toast = if (hasBio) "保险库已就绪：已启用指纹和解锁密码" else "解锁密码已设置（可随时开启指纹封存）",
+                        )
+                    },
+                    onFailure = { err ->
+                        _state.value = _state.value.copy(formError = err.message ?: "设置解锁密码失败")
+                    },
                 )
             }
         }
@@ -713,6 +770,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun skipOnboardingPassword() {
         if (!repo.isUnlocked()) return
+        repo.revokeOnboardingPasswordGrant()
         val hasBio = repo.canFingerprint()
         openVault(Screen.Vault)
         _state.value = _state.value.copy(
@@ -759,29 +817,394 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    /** 解锁密码：批准时的兜底认证。设/改只在已解锁状态下进行。 */
-    fun setPassword(password: String) {
+    private fun clearPendingPasswordOsAuth(onlyIfId: Long? = null) {
+        synchronized(pendingPasswordOsAuthLock) {
+            val cur = pendingPasswordOsAuth ?: return
+            if (onlyIfId != null && cur.id != onlyIfId) return
+            cur.challenge.consumed = true
+            pendingPasswordOsAuth = null
+        }
+    }
+
+    /** 打开设置页「解锁密码」弹层，刷新本机可用的强指纹 / 系统锁屏能力。 */
+    fun openPasswordSheet() {
+        if (!repo.isUnlocked()) return
+        clearPendingPasswordOsAuth()
+        passwordSheetReqSeq.incrementAndGet()
+        _state.value = _state.value.copy(
+            passwordSheetOpen = true,
+            passwordSheetError = "",
+            passwordSheetBusy = false,
+            passwordSheetCanBiometric = usableBiometric(),
+            passwordSheetCanDeviceCredential = usableDeviceCredential(),
+        )
+    }
+
+    /** 关闭「解锁密码」弹层：取消任何飞行中的密码变更校验和未完成的系统认证挑战。 */
+    fun closePasswordSheet() {
+        clearPendingPasswordOsAuth()
+        passwordSheetReqSeq.incrementAndGet()
+        if (!_state.value.passwordSheetOpen && _state.value.passwordSheetError.isBlank() && !_state.value.passwordSheetBusy) return
+        _state.value = _state.value.copy(
+            passwordSheetOpen = false,
+            passwordSheetError = "",
+            passwordSheetBusy = false,
+        )
+    }
+
+    fun clearPasswordSheetError() {
+        if (_state.value.passwordSheetError.isBlank()) return
+        _state.value = _state.value.copy(passwordSheetError = "")
+    }
+
+    private fun failPasswordSheet(message: String) {
+        if (_state.value.passwordSheetOpen) {
+            _state.value = _state.value.copy(passwordSheetError = message, passwordSheetBusy = false)
+        } else {
+            toast(message)
+        }
+    }
+
+    /**
+     * 验旧密码后更换解锁密码。验证与写入在 [VaultRepository] 里连着完成；
+     * 旧密码验错、取消或中途锁库时本地 password.wrap 纹丝不动且不触发推送。
+     */
+    fun changePasswordWithOldPassword(oldPassword: String, newPassword: String, confirm: String) {
+        if (!repo.isUnlocked()) {
+            closePasswordSheet()
+            return
+        }
+        if (!repo.hasPassword()) {
+            failPasswordSheet("当前还没有设置解锁密码")
+            return
+        }
+        if (oldPassword.isEmpty()) {
+            failPasswordSheet("请先输入当前解锁密码")
+            return
+        }
+        VaultAuthFlow.validatePassword(newPassword, confirm)?.let { err ->
+            failPasswordSheet(err)
+            return
+        }
+        clearPendingPasswordOsAuth()
         val gen = lockGen.get()
+        val seq = passwordSheetReqSeq.incrementAndGet()
+        _state.value = _state.value.copy(passwordSheetError = "", passwordSheetBusy = true)
         bg {
-            repo.setPassword(password)
-            if (lockGen.get() != gen) return@bg
-            // password.wrap 是 wrap 文件不是 vault 写——persist 不会触发 onSaved，得手推。
-            pushVaultQuiet()
+            val res = runCatching {
+                repo.changePasswordWithOldPassword(oldPassword, newPassword) {
+                    lockGen.get() == gen && passwordSheetReqSeq.get() == seq && _state.value.passwordSheetOpen
+                }
+            }
+            val committed = res.getOrNull() == true
+            if (committed && lockGen.get() == gen && passwordSheetReqSeq.get() == seq) {
+                pushVaultQuiet()
+            }
             main.post {
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
-                _state.value = _state.value.copy(hasPassword = true, toast = "解锁密码已设置")
+                if (passwordSheetReqSeq.get() != seq) return@post
+                res.fold(
+                    onSuccess = { ok ->
+                        if (!ok) return@fold
+                        _state.value = _state.value.copy(
+                            hasPassword = true,
+                            passwordSheetOpen = false,
+                            passwordSheetError = "",
+                            passwordSheetBusy = false,
+                            toast = "解锁密码已更新",
+                        )
+                    },
+                    onFailure = { err ->
+                        _state.value = _state.value.copy(
+                            passwordSheetError = err.message ?: VaultRepository.WRONG_OLD_PASSWORD,
+                            passwordSheetBusy = false,
+                        )
+                    },
+                )
             }
         }
     }
 
-    fun clearPassword() {
+    /** 验旧密码后清除解锁密码。 */
+    fun clearPasswordWithOldPassword(oldPassword: String) {
         if (!repo.isUnlocked()) {
-            _state.value = _state.value.copy(toast = "库已上锁，请先解锁")
+            closePasswordSheet()
+            toast("库已上锁，请先解锁")
             return
         }
-        repo.clearPassword()
-        pushVaultQuiet()
-        _state.value = _state.value.copy(hasPassword = false, toast = "解锁密码已清除")
+        if (!repo.hasPassword()) {
+            failPasswordSheet("当前还没有设置解锁密码")
+            return
+        }
+        if (oldPassword.isEmpty()) {
+            failPasswordSheet("请先输入当前解锁密码")
+            return
+        }
+        clearPendingPasswordOsAuth()
+        val gen = lockGen.get()
+        val seq = passwordSheetReqSeq.incrementAndGet()
+        _state.value = _state.value.copy(passwordSheetError = "", passwordSheetBusy = true)
+        bg {
+            val res = runCatching {
+                repo.clearPasswordWithOldPassword(oldPassword) {
+                    lockGen.get() == gen && passwordSheetReqSeq.get() == seq && _state.value.passwordSheetOpen
+                }
+            }
+            val committed = res.getOrNull() == true
+            if (committed && lockGen.get() == gen && passwordSheetReqSeq.get() == seq) {
+                pushVaultQuiet()
+            }
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                if (passwordSheetReqSeq.get() != seq) return@post
+                res.fold(
+                    onSuccess = { ok ->
+                        if (!ok) return@fold
+                        _state.value = _state.value.copy(
+                            hasPassword = false,
+                            passwordSheetOpen = false,
+                            passwordSheetError = "",
+                            passwordSheetBusy = false,
+                            toast = "解锁密码已清除",
+                        )
+                    },
+                    onFailure = { err ->
+                        _state.value = _state.value.copy(
+                            passwordSheetError = err.message ?: VaultRepository.WRONG_OLD_PASSWORD,
+                            passwordSheetBusy = false,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    /** 验恢复码后首次设置解锁密码（仅限尚未设密码的库；已有密码必须先验旧密码或强指纹）。 */
+    fun changePasswordWithRecoveryCode(recoveryCode: String, newPassword: String, confirm: String) {
+        if (!repo.isUnlocked()) {
+            closePasswordSheet()
+            return
+        }
+        if (repo.hasPassword()) {
+            failPasswordSheet("已有解锁密码，请使用旧密码或强指纹验证")
+            return
+        }
+        if (recoveryCode.isBlank()) {
+            failPasswordSheet("请先输入恢复码")
+            return
+        }
+        VaultAuthFlow.validatePassword(newPassword, confirm)?.let { err ->
+            failPasswordSheet(err)
+            return
+        }
+        clearPendingPasswordOsAuth()
+        val gen = lockGen.get()
+        val seq = passwordSheetReqSeq.incrementAndGet()
+        _state.value = _state.value.copy(passwordSheetError = "", passwordSheetBusy = true)
+        bg {
+            val res = runCatching {
+                repo.changePasswordWithRecoveryCode(recoveryCode, newPassword) {
+                    lockGen.get() == gen && passwordSheetReqSeq.get() == seq && _state.value.passwordSheetOpen
+                }
+            }
+            val committed = res.getOrNull() == true
+            if (committed && lockGen.get() == gen && passwordSheetReqSeq.get() == seq) {
+                pushVaultQuiet()
+            }
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                if (passwordSheetReqSeq.get() != seq) return@post
+                res.fold(
+                    onSuccess = { ok ->
+                        if (!ok) return@fold
+                        _state.value = _state.value.copy(
+                            hasPassword = true,
+                            passwordSheetOpen = false,
+                            passwordSheetError = "",
+                            passwordSheetBusy = false,
+                            toast = "解锁密码已设置",
+                        )
+                    },
+                    onFailure = { err ->
+                        _state.value = _state.value.copy(
+                            passwordSheetError = err.message ?: VaultRepository.WRONG_RECOVERY_CODE,
+                            passwordSheetBusy = false,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    /** 已有解锁密码时必须先验旧密码或强指纹：恢复码不能用来清除密码。 */
+    fun clearPasswordWithRecoveryCode(@Suppress("UNUSED_PARAMETER") recoveryCode: String) {
+        if (!repo.isUnlocked()) {
+            closePasswordSheet()
+            toast("库已上锁，请先解锁")
+            return
+        }
+        if (!repo.hasPassword()) {
+            failPasswordSheet("当前还没有设置解锁密码")
+            return
+        }
+        failPasswordSheet("清除解锁密码需要先验证旧密码或强指纹")
+    }
+
+    /**
+     * 发起强指纹认证挑战以设置或更换解锁密码。
+     * 新密码暂存在内存私有字段（绝不进 UiState），挑战取消、完成或锁库时立即清除。
+     */
+    fun beginPasswordBiometricChange(newPassword: String, confirm: String): Long? {
+        if (!repo.isUnlocked() || !_state.value.passwordSheetOpen) return null
+        if (!usableBiometric()) {
+            failPasswordSheet("这台手机没有可用指纹，请改用旧密码或恢复码验证")
+            return null
+        }
+        VaultAuthFlow.validatePassword(newPassword, confirm)?.let { err ->
+            failPasswordSheet(err)
+            return null
+        }
+        return startPendingPasswordOsAuth(PasswordOsAuthKind.STRONG_BIOMETRIC, PasswordOsAction.Set(newPassword))
+    }
+
+    /** 发起强指纹认证挑战以清除解锁密码。 */
+    fun beginPasswordBiometricClear(): Long? {
+        if (!repo.isUnlocked() || !_state.value.passwordSheetOpen) return null
+        if (!repo.hasPassword()) {
+            failPasswordSheet("当前还没有设置解锁密码")
+            return null
+        }
+        if (!usableBiometric()) {
+            failPasswordSheet("这台手机没有可用指纹，请改用旧密码或恢复码验证")
+            return null
+        }
+        return startPendingPasswordOsAuth(PasswordOsAuthKind.STRONG_BIOMETRIC, PasswordOsAction.Clear)
+    }
+
+    /** 发起系统锁屏认证挑战以首次设置解锁密码（仅限当前未设密码的设备）。 */
+    fun beginFirstPasswordDeviceAuth(newPassword: String, confirm: String): Long? {
+        if (!repo.isUnlocked() || !_state.value.passwordSheetOpen) return null
+        if (repo.hasPassword()) {
+            failPasswordSheet("已有解锁密码，请使用旧密码、指纹或恢复码验证")
+            return null
+        }
+        if (!usableDeviceCredential()) {
+            failPasswordSheet("当前设备未开启系统锁屏，请改用恢复码验证")
+            return null
+        }
+        VaultAuthFlow.validatePassword(newPassword, confirm)?.let { err ->
+            failPasswordSheet(err)
+            return null
+        }
+        return startPendingPasswordOsAuth(PasswordOsAuthKind.DEVICE_CREDENTIAL, PasswordOsAction.Set(newPassword))
+    }
+
+    private fun startPendingPasswordOsAuth(kind: PasswordOsAuthKind, action: PasswordOsAction): Long? {
+        clearPendingPasswordOsAuth()
+        val challenge = runCatching { repo.issuePasswordOsAuthChallenge(kind) }.getOrElse { err ->
+            failPasswordSheet(err.message ?: "无法发起身份验证")
+            return null
+        }
+        val id = passwordOsAuthSeq.incrementAndGet()
+        val gen = lockGen.get()
+        val seq = passwordSheetReqSeq.incrementAndGet()
+        synchronized(pendingPasswordOsAuthLock) {
+            pendingPasswordOsAuth = PendingPasswordOsAuth(
+                id = id,
+                challenge = challenge,
+                action = action,
+                lockGen = gen,
+                sheetSeq = seq,
+            )
+        }
+        _state.value = _state.value.copy(passwordSheetError = "")
+        return id
+    }
+
+    /**
+     * 系统 BiometricPrompt 认证通过后由 MainActivity 回调消费一次性挑战。
+     * 不接收外部 via 字符串：权限类型、动作与解锁代次均在发起挑战时锁定。
+     */
+    internal fun confirmPendingPasswordOsAuth(challengeId: Long) {
+        val pending = synchronized(pendingPasswordOsAuthLock) {
+            val cur = pendingPasswordOsAuth
+            if (cur == null || cur.id != challengeId) return
+            pendingPasswordOsAuth = null
+            cur
+        }
+        if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), pending.lockGen, lockGen.get()) ||
+            !_state.value.passwordSheetOpen ||
+            passwordSheetReqSeq.get() != pending.sheetSeq
+        ) {
+            pending.challenge.consumed = true
+            return
+        }
+        when (pending.challenge.kind) {
+            PasswordOsAuthKind.STRONG_BIOMETRIC -> if (!usableBiometric()) {
+                pending.challenge.consumed = true
+                failPasswordSheet("这台手机没有可用指纹，请改用旧密码或恢复码验证")
+                return
+            }
+            PasswordOsAuthKind.DEVICE_CREDENTIAL -> if (repo.hasPassword() || !usableDeviceCredential()) {
+                pending.challenge.consumed = true
+                failPasswordSheet("当前状态不能使用系统锁屏验证，请改用旧密码、指纹或恢复码")
+                return
+            }
+        }
+        val hadPassword = repo.hasPassword()
+        val gen = pending.lockGen
+        val seq = pending.sheetSeq
+        _state.value = _state.value.copy(passwordSheetError = "", passwordSheetBusy = true)
+        bg {
+            val res = runCatching {
+                val shouldCommit = {
+                    lockGen.get() == gen && passwordSheetReqSeq.get() == seq && _state.value.passwordSheetOpen
+                }
+                when (val act = pending.action) {
+                    is PasswordOsAction.Set -> repo.changePasswordWithOsAuth(pending.challenge, act.newPassword, shouldCommit)
+                    PasswordOsAction.Clear -> repo.clearPasswordWithOsAuth(pending.challenge, shouldCommit)
+                }
+            }
+            val committed = res.getOrNull() == true
+            if (committed && lockGen.get() == gen && passwordSheetReqSeq.get() == seq) {
+                pushVaultQuiet()
+            }
+            main.post {
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                if (passwordSheetReqSeq.get() != seq) return@post
+                res.fold(
+                    onSuccess = { ok ->
+                        if (!ok) return@fold
+                        val cleared = pending.action is PasswordOsAction.Clear
+                        _state.value = _state.value.copy(
+                            hasPassword = !cleared,
+                            passwordSheetOpen = false,
+                            passwordSheetError = "",
+                            passwordSheetBusy = false,
+                            toast = when {
+                                cleared -> "解锁密码已清除"
+                                hadPassword -> "解锁密码已更新"
+                                else -> "解锁密码已设置"
+                            },
+                        )
+                    },
+                    onFailure = { err ->
+                        _state.value = _state.value.copy(
+                            passwordSheetError = err.message ?: "身份验证已失效，请重试",
+                            passwordSheetBusy = false,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    /** 取消或失败的系统认证挑战：立即作废挑战并清除内存中的待设新密码。 */
+    fun cancelPendingPasswordOsAuth(challengeId: Long? = null, errorMessage: String = "") {
+        clearPendingPasswordOsAuth(onlyIfId = challengeId)
+        if (errorMessage.isNotBlank() && _state.value.passwordSheetOpen) {
+            _state.value = _state.value.copy(passwordSheetError = errorMessage, passwordSheetBusy = false)
+        }
     }
 
     /** 批准兜底：密码校验过才走正常批准；错密码只提示，不动库。 */
@@ -809,10 +1232,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             is ApprovalValidation.Allowed -> {}
         }
+        val gen = lockGen.get()
         bg {
+            // 校验和批准用同一次校验结果；途中锁库（哪怕随后重新解锁）作废，不能拿验证结果去批。
             val ok = repo.verifyPassword(password)
             main.post {
-                if (ok) approveRequest(expectedRequestId, via = ApprovalPolicy.VIA_PASSWORD) else _state.value = _state.value.copy(toast = "密码不对")
+                if (!ok) {
+                    _state.value = _state.value.copy(toast = "密码不对")
+                    return@post
+                }
+                if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                approveRequest(expectedRequestId, via = ApprovalPolicy.VIA_PASSWORD)
             }
         }
     }
@@ -1462,7 +1892,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 库落盘后静默同步到当前网关：blob 全程密文，broker 不解读。 */
-    private fun pushVaultQuiet() = runVaultSync(VaultSyncer::push)
+    private fun pushVaultQuiet() {
+        pushVaultOverrideForTest?.let {
+            it()
+            return
+        }
+        runVaultSync(VaultSyncer::push)
+    }
 
     /** 手动刷新 / 开库 / 回前台：从网关拉库按条目合并，网络失败保留本地库。 */
     fun syncVault() = runVaultSync(VaultSyncer::pull)
@@ -1980,10 +2416,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(toast = "这台手机没有可用指纹，也还没设解锁密码：先到设置里设一个解锁密码")
             return
         }
+        autoLockPasswordReqSeq.incrementAndGet()
         _state.value = _state.value.copy(autoLockPasswordTarget = value, autoLockPasswordError = "")
     }
 
     fun cancelAutoLockPassword() {
+        autoLockPasswordReqSeq.incrementAndGet()
         if (_state.value.autoLockPasswordTarget == null && _state.value.autoLockPasswordError.isBlank()) return
         _state.value = _state.value.copy(autoLockPasswordTarget = null, autoLockPasswordError = "")
     }
@@ -1998,19 +2436,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 没可用指纹时，密码验过了才改档位；摸不对就把错误字写在弹层里（不靠 Toast，它会被盖住），
      * 框留着、档位不动。密码只在 [bg] 那个线程里传给保险库现有的解锁校验，用完就没有引用。
      * 验过之后直接落地，不经 `blockedReason`：那里不认“密码”这张凭据。
+     * 回来落地前同时核对：未锁库、弹层目标仍等于 [target]、且请求序号未被取消/重开打断。
      */
     fun confirmAutoLockPassword(password: String) {
         val target = _state.value.autoLockPasswordTarget ?: return
         if (!repo.isUnlocked()) {
+            autoLockPasswordReqSeq.incrementAndGet()
             _state.value = _state.value.copy(autoLockPasswordTarget = null, autoLockPasswordError = "")
             return
         }
         val gen = lockGen.get()
+        val seq = autoLockPasswordReqSeq.get()
         val changer = autoLockChange
+        val gate = autoLockVerifyGateForTest
         bg {
+            gate?.invoke()
             val reason = changer.passwordError(target, password)
             main.post {
                 if (!VaultAuthFlow.shouldApplyUnlockedUiUpdate(repo.isUnlocked(), gen, lockGen.get())) return@post
+                if (_state.value.autoLockPasswordTarget != target || autoLockPasswordReqSeq.get() != seq) return@post
                 if (reason == null) {
                     commitAutoLock(target)
                 } else {
@@ -2737,6 +3181,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 库会话是进程级的，不跟着 ViewModel 走；只把指向本 VM 的回调摘掉，别人的不动。
         VaultSession.detach(onVaultLocked)
         if (repo.onSaved === onVaultSaved) repo.onSaved = null
+        clearPendingPasswordOsAuth()
         // 待导入的明文密码随 ViewModel 一起丢掉。
         pendingImport = emptyList()
         super.onCleared()

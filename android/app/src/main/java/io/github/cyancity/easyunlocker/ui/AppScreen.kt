@@ -38,7 +38,6 @@ private sealed class Sheet {
     data class PendingAdd(val requestId: String, val prefill: String, val forCA: Boolean, val rowIndex: Int = -1) : Sheet()
     data object AutoClose : Sheet()
     data object AutoLock : Sheet()
-    data object Password : Sheet()
     data object Export : Sheet()
     data class Menu(val id: String) : Sheet()
     data class Confirm(val id: String, val name: String) : Sheet()
@@ -136,8 +135,16 @@ fun AppScreen(
     onAutoLockPasswordTyped: () -> Unit,
     onLock: () -> Unit,
     onUnlockPassword: (String) -> Unit,
-    onSetPassword: (String) -> Unit,
-    onClearPassword: () -> Unit,
+    onOpenPasswordSheet: () -> Unit,
+    onClosePasswordSheet: () -> Unit,
+    onClearPasswordSheetError: () -> Unit,
+    onChangePasswordWithOld: (String, String, String) -> Unit,
+    onClearPasswordWithOld: (String) -> Unit,
+    onChangePasswordWithBiometric: (String, String) -> Unit,
+    onClearPasswordWithBiometric: () -> Unit,
+    onSetFirstPasswordWithDeviceCredential: (String, String) -> Unit,
+    onChangePasswordWithRecovery: (String, String, String) -> Unit,
+    onClearPasswordWithRecovery: (String) -> Unit,
     onToastShown: () -> Unit,
     onApprovedClose: () -> Unit,
 ) {
@@ -153,11 +160,12 @@ fun AppScreen(
     val openItem = state.items.firstOrNull { it.id == state.openItemId }
     val editItem = state.items.firstOrNull { it.id == state.editingId }
 
-    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoverySheetOpen || state.itemLeasePrompt != null || state.autoLockPasswordTarget != null) {
+    BackHandler(enabled = state.screen == Screen.Item || state.screen == Screen.Edit || state.screen == Screen.Pair || state.screen == Screen.Pairings || state.screen == Screen.Approved || state.screen == Screen.History || state.screen == Screen.HistoryDetail || state.screen == Screen.Import || state.screen == Screen.Devices || state.screen == Screen.Scan || state.screen == Screen.Leases || state.screen == Screen.DiskWrites || state.screen == Screen.DiskWriteDetail || sheet != Sheet.None || state.legacyRecoverySheetOpen || state.itemLeasePrompt != null || state.autoLockPasswordTarget != null || state.passwordSheetOpen) {
         when {
             state.itemLeasePrompt != null -> onDismissItemLeasePrompt()
             state.legacyRecoverySheetOpen -> onCloseLegacyRecovery()
             state.autoLockPasswordTarget != null -> onCancelAutoLockPassword()
+            state.passwordSheetOpen -> onClosePasswordSheet()
             sheet != Sheet.None -> sheet = Sheet.None
             state.screen == Screen.Import -> onCancelImport()
             state.screen == Screen.Devices || state.screen == Screen.Leases || state.screen == Screen.DiskWrites -> onGo(Screen.Settings)
@@ -339,7 +347,7 @@ fun AppScreen(
                     onAutoClose = { sheet = Sheet.AutoClose },
                     onAutoLock = { sheet = Sheet.AutoLock },
                     onEnableBiometricSeal = onEnableBiometricSeal,
-                    onPassword = { sheet = Sheet.Password },
+                    onPassword = onOpenPasswordSheet,
                 )
                 Screen.Import -> ImportPane(
                     state = state,
@@ -452,18 +460,6 @@ fun AppScreen(
                             },
                             onCancel = { sheet = Sheet.None },
                         )
-                        Sheet.Password -> PasswordSheet(
-                            hasPassword = state.hasPassword,
-                            onSet = {
-                                onSetPassword(it)
-                                sheet = Sheet.None
-                            },
-                            onClear = {
-                                onClearPassword()
-                                sheet = Sheet.None
-                            },
-                            onCancel = { sheet = Sheet.None },
-                        )
                         is Sheet.Confirm -> ConfirmDeleteSheet(
                             name = s.name,
                             onConfirm = {
@@ -534,6 +530,28 @@ fun AppScreen(
                         overwriting = state.screen != Screen.Setup,
                         onConfirm = onConfirmVaultImport,
                         onCancel = onCancelVaultImport,
+                    )
+                }
+            }
+        }
+        if (sheetsAllowed && state.passwordSheetOpen) {
+            Box(Modifier.fillMaxSize()) {
+                SheetScrim(onDismiss = onClosePasswordSheet) {
+                    PasswordSheet(
+                        hasPassword = state.hasPassword,
+                        canBiometric = state.passwordSheetCanBiometric,
+                        canDeviceCredential = state.passwordSheetCanDeviceCredential,
+                        error = state.passwordSheetError,
+                        busy = state.passwordSheetBusy,
+                        onTyping = onClearPasswordSheetError,
+                        onChangeWithOldPassword = onChangePasswordWithOld,
+                        onClearWithOldPassword = onClearPasswordWithOld,
+                        onChangeWithBiometric = onChangePasswordWithBiometric,
+                        onClearWithBiometric = onClearPasswordWithBiometric,
+                        onSetFirstWithDeviceCredential = onSetFirstPasswordWithDeviceCredential,
+                        onChangeWithRecoveryCode = onChangePasswordWithRecovery,
+                        onClearWithRecoveryCode = onClearPasswordWithRecovery,
+                        onCancel = onClosePasswordSheet,
                     )
                 }
             }

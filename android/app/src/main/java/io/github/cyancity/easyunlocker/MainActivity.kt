@@ -356,8 +356,85 @@ class MainActivity : FragmentActivity() {
                     onCancelAutoLockPassword = vm::cancelAutoLockPassword,
                     onAutoLockPasswordTyped = vm::clearAutoLockPasswordError,
                     onLock = vm::lockNow,
-                    onSetPassword = { pw -> vm.setPassword(pw) },
-                    onClearPassword = { vm.clearPassword() },
+                    onOpenPasswordSheet = vm::openPasswordSheet,
+                    onClosePasswordSheet = vm::closePasswordSheet,
+                    onClearPasswordSheetError = vm::clearPasswordSheetError,
+                    onChangePasswordWithOld = vm::changePasswordWithOldPassword,
+                    onClearPasswordWithOld = vm::clearPasswordWithOldPassword,
+                    onChangePasswordWithBiometric = { newPw, confirm ->
+                        if (!authenticating) {
+                            val challengeId = vm.beginPasswordBiometricChange(newPw, confirm)
+                            if (challengeId != null) {
+                                confirmBiometric(
+                                    title = if (vm.state.value.hasPassword) "更换解锁密码" else "设置解锁密码",
+                                    subtitle = "验证指纹后生效",
+                                    requireBiometric = true,
+                                    onMissingBiometric = {
+                                        vm.cancelPendingPasswordOsAuth(challengeId, "这台手机没有可用指纹，请改用旧密码或恢复码验证")
+                                    },
+                                    onError = { err ->
+                                        vm.cancelPendingPasswordOsAuth(challengeId, err.ifBlank { "指纹验证未完成" })
+                                    },
+                                ) { via ->
+                                    if (via == ApprovalPolicy.VIA_BIOMETRIC) {
+                                        vm.confirmPendingPasswordOsAuth(challengeId)
+                                    } else {
+                                        vm.cancelPendingPasswordOsAuth(challengeId, "需要通过强指纹验证")
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    onClearPasswordWithBiometric = {
+                        if (!authenticating) {
+                            val challengeId = vm.beginPasswordBiometricClear()
+                            if (challengeId != null) {
+                                confirmBiometric(
+                                    title = "清除解锁密码",
+                                    subtitle = "验证指纹后清除解锁密码",
+                                    requireBiometric = true,
+                                    onMissingBiometric = {
+                                        vm.cancelPendingPasswordOsAuth(challengeId, "这台手机没有可用指纹，请改用旧密码或恢复码验证")
+                                    },
+                                    onError = { err ->
+                                        vm.cancelPendingPasswordOsAuth(challengeId, err.ifBlank { "指纹验证未完成" })
+                                    },
+                                ) { via ->
+                                    if (via == ApprovalPolicy.VIA_BIOMETRIC) {
+                                        vm.confirmPendingPasswordOsAuth(challengeId)
+                                    } else {
+                                        vm.cancelPendingPasswordOsAuth(challengeId, "需要通过强指纹验证")
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    onSetFirstPasswordWithDeviceCredential = { newPw, confirm ->
+                        if (!authenticating) {
+                            val challengeId = vm.beginFirstPasswordDeviceAuth(newPw, confirm)
+                            if (challengeId != null) {
+                                confirmBiometric(
+                                    title = "设置解锁密码",
+                                    subtitle = "请先通过系统锁屏验证",
+                                    requireBiometric = false,
+                                    onUnavailable = {
+                                        vm.cancelPendingPasswordOsAuth(challengeId, "当前设备未开启系统锁屏，请改用恢复码验证")
+                                    },
+                                    onError = { err ->
+                                        vm.cancelPendingPasswordOsAuth(challengeId, err.ifBlank { "系统锁屏验证未完成" })
+                                    },
+                                ) { via ->
+                                    if (via == ApprovalPolicy.VIA_BIOMETRIC || via == ApprovalPolicy.VIA_DEVICE_CREDENTIAL) {
+                                        vm.confirmPendingPasswordOsAuth(challengeId)
+                                    } else {
+                                        vm.cancelPendingPasswordOsAuth(challengeId, "未通过系统锁屏验证，请改用恢复码验证")
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    onChangePasswordWithRecovery = vm::changePasswordWithRecoveryCode,
+                    onClearPasswordWithRecovery = vm::clearPasswordWithRecoveryCode,
                     onToastShown = vm::clearToast,
                     onApprovedClose = {
                         if (vm.state.value.screen == Screen.Approved) finish()
@@ -538,12 +615,7 @@ class MainActivity : FragmentActivity() {
             // 和 ViewModel 的闸问同一个常量，免得一边说有一边说没有。
             BiometricCheck.strongAuthenticators
         } else {
-            RecoveryStorage.localAuthAuthenticatorsForSdk(
-                sdkInt = Build.VERSION.SDK_INT,
-                biometricStrong = BiometricManager.Authenticators.BIOMETRIC_STRONG,
-                biometricWeak = BiometricManager.Authenticators.BIOMETRIC_WEAK,
-                deviceCredential = BiometricManager.Authenticators.DEVICE_CREDENTIAL,
-            )
+            BiometricCheck.deviceCredentialAuthenticators(Build.VERSION.SDK_INT)
         }
         val can = manager.canAuthenticate(authenticators)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {

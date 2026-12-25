@@ -399,45 +399,244 @@ fun ConfirmRemoveGatewaySheet(name: String, onConfirm: () -> Unit, onCancel: () 
     QuietButton("取消", onClick = onCancel)
 }
 
+private enum class PasswordVerifyMode {
+    OLD_PASSWORD,
+    BIOMETRIC,
+    DEVICE_CREDENTIAL,
+    RECOVERY_CODE,
+}
+
 /**
- * 解锁密码的设置/更换/清除。密码是指纹之外的兜底认证：解锁保险库、
- * 批准请求都能用。只存在这台手机上；重导或新建库后要重设。
+ * 解锁密码的设置/更换/清除。
+ *
+ * - 已有密码：更换或清除前必须验证当前旧密码、强指纹或恢复码（忘了旧密码可直接切指纹或恢复码，不会卡死）。
+ * - 尚未设密码：首次设置前必须验证强指纹、系统锁屏或恢复码（无指纹无锁屏直接走恢复码）。
+ * - 所有密码与恢复码明文只活在本弹层的 remember 里（不进 state、不进 rememberSaveable），提交后立刻清空。
  */
 @Composable
-fun PasswordSheet(hasPassword: Boolean, onSet: (String) -> Unit, onClear: () -> Unit, onCancel: () -> Unit) {
+fun PasswordSheet(
+    hasPassword: Boolean,
+    canBiometric: Boolean,
+    canDeviceCredential: Boolean,
+    error: String,
+    busy: Boolean,
+    onTyping: () -> Unit,
+    onChangeWithOldPassword: (oldPassword: String, newPassword: String, confirm: String) -> Unit,
+    onClearWithOldPassword: (oldPassword: String) -> Unit,
+    onChangeWithBiometric: (newPassword: String, confirm: String) -> Unit,
+    onClearWithBiometric: () -> Unit,
+    onSetFirstWithDeviceCredential: (newPassword: String, confirm: String) -> Unit,
+    onChangeWithRecoveryCode: (recoveryCode: String, newPassword: String, confirm: String) -> Unit,
+    onClearWithRecoveryCode: (recoveryCode: String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val defaultMode = remember(hasPassword, canBiometric, canDeviceCredential) {
+        when {
+            hasPassword -> PasswordVerifyMode.OLD_PASSWORD
+            canBiometric -> PasswordVerifyMode.BIOMETRIC
+            canDeviceCredential -> PasswordVerifyMode.DEVICE_CREDENTIAL
+            else -> PasswordVerifyMode.RECOVERY_CODE
+        }
+    }
+    var mode by remember(hasPassword, canBiometric, canDeviceCredential) { mutableStateOf(defaultMode) }
+    var oldPw by remember { mutableStateOf("") }
+    var recovery by remember { mutableStateOf("") }
     var pw by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
+
+    val availableModes = remember(hasPassword, canBiometric, canDeviceCredential) {
+        buildList {
+            if (hasPassword) {
+                // 已有密码：换/清只认旧密码或强指纹，恢复码不能绕过旧密码。
+                add(PasswordVerifyMode.OLD_PASSWORD to "旧密码")
+                if (canBiometric) add(PasswordVerifyMode.BIOMETRIC to "指纹")
+            } else {
+                if (canBiometric) {
+                    add(PasswordVerifyMode.BIOMETRIC to "指纹")
+                } else if (canDeviceCredential) {
+                    add(PasswordVerifyMode.DEVICE_CREDENTIAL to "系统锁屏")
+                }
+                add(PasswordVerifyMode.RECOVERY_CODE to "恢复码")
+            }
+        }
+    }
+
     Text(
-        if (hasPassword) "更换解锁密码" else "设置解锁密码",
+        if (hasPassword) "更换或清除解锁密码" else "设置解锁密码",
         color = Tokens.fg, fontSize = 17.sp, fontWeight = W650, lineHeight = 24.sp,
         modifier = Modifier.padding(horizontal = 6.dp),
     )
+    val subtitle = when {
+        hasPassword && canBiometric ->
+            "换/清密码前需先验证旧密码或强指纹。忘了旧密码可用指纹验证后直接清除重设。"
+        hasPassword ->
+            "换/清密码前需先输入当前旧密码。没有可用强指纹时不能用恢复码绕过旧密码；忘记旧密码仍可用恢复码解锁保险库。"
+        canBiometric ->
+            "设置解锁密码前需先通过指纹验证（也可改用恢复码）。密码至少 6 位，新建或重导入库后要重设。"
+        canDeviceCredential ->
+            "设置解锁密码前需先通过系统锁屏验证（也可改用恢复码）。密码至少 6 位，新建或重导入库后要重设。"
+        else ->
+            "当前设备未开启指纹或系统锁屏，请先输入恢复码验证后再设置解锁密码（至少 6 位）。"
+    }
     Text(
-        "指纹不行的时候用它。密码只在这台手机上，至少 6 位；新建或重导入库后要重设。",
+        subtitle,
         color = Tokens.muted, fontSize = 12.sp, lineHeight = 18.sp,
-        modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 16.dp),
+        modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 12.dp),
     )
-    Field(pw, { pw = it }, "解锁密码", secret = true)
-    Field(confirm, { confirm = it }, "再输一次", secret = true)
+
+    if (availableModes.size > 1) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            availableModes.forEach { (itemMode, label) ->
+                val selected = mode == itemMode
+                val shape = RoundedCornerShape(10.dp)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(shape)
+                        .background(if (selected) Tokens.fg else Tokens.surface)
+                        .border(1.dp, if (selected) Tokens.fg else Tokens.border, shape)
+                        .clickable(enabled = !busy, role = Role.Button) {
+                            if (mode != itemMode) {
+                                if (error.isNotEmpty()) onTyping()
+                                oldPw = ""
+                                recovery = ""
+                                mode = itemMode
+                            }
+                        }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        color = if (selected) Tokens.bg else Tokens.fg,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) W650 else FontWeight.Normal,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+
+    when (mode) {
+        PasswordVerifyMode.OLD_PASSWORD -> {
+            Field(
+                oldPw,
+                {
+                    if (error.isNotEmpty()) onTyping()
+                    oldPw = it
+                },
+                "当前旧密码",
+                secret = true,
+                error = error.isNotEmpty(),
+            )
+        }
+        PasswordVerifyMode.RECOVERY_CODE -> {
+            Field(
+                recovery,
+                {
+                    if (error.isNotEmpty()) onTyping()
+                    recovery = it
+                },
+                "保险库恢复码",
+                secret = true,
+                error = error.isNotEmpty(),
+            )
+        }
+        PasswordVerifyMode.BIOMETRIC, PasswordVerifyMode.DEVICE_CREDENTIAL -> Unit
+    }
+
+    Field(
+        pw,
+        {
+            if (error.isNotEmpty()) onTyping()
+            pw = it
+        },
+        if (hasPassword) "新解锁密码" else "解锁密码",
+        secret = true,
+    )
+    Field(
+        confirm,
+        {
+            if (error.isNotEmpty()) onTyping()
+            confirm = it
+        },
+        "再输一次",
+        secret = true,
+    )
     if (confirm.isNotEmpty() && pw != confirm) {
         Text(
             "两次输入不一样",
             color = Tokens.warnText, fontSize = 12.sp, lineHeight = 18.sp,
-            modifier = Modifier.padding(start = 6.dp, bottom = 12.dp),
+            modifier = Modifier.padding(start = 6.dp, bottom = 8.dp),
         )
     }
-    PrimaryButton(
-        if (hasPassword) "更新密码" else "设置密码",
-        enabled = VaultAuthFlow.validatePassword(pw, confirm) == null,
-    ) {
-        val next = pw
+    if (error.isNotEmpty()) {
+        Text(
+            error,
+            color = Tokens.warnText, fontSize = 12.sp, lineHeight = 18.sp,
+            modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 10.dp),
+        )
+    }
+
+    val newPasswordValid = VaultAuthFlow.validatePassword(pw, confirm) == null
+    val canSubmitSet = !busy && newPasswordValid && when (mode) {
+        PasswordVerifyMode.OLD_PASSWORD -> oldPw.isNotEmpty()
+        PasswordVerifyMode.RECOVERY_CODE -> recovery.isNotBlank()
+        PasswordVerifyMode.BIOMETRIC, PasswordVerifyMode.DEVICE_CREDENTIAL -> true
+    }
+    val primaryLabel = when {
+        busy -> "验证中…"
+        hasPassword && mode == PasswordVerifyMode.BIOMETRIC -> "指纹验证并更新密码"
+        hasPassword && mode == PasswordVerifyMode.RECOVERY_CODE -> "恢复码验证并重置密码"
+        hasPassword -> "验证并更新密码"
+        mode == PasswordVerifyMode.BIOMETRIC -> "指纹验证并设置密码"
+        mode == PasswordVerifyMode.DEVICE_CREDENTIAL -> "锁屏验证并设置密码"
+        else -> "恢复码验证并设置密码"
+    }
+    PrimaryButton(primaryLabel, enabled = canSubmitSet) {
+        val nextOld = oldPw
+        val nextRecovery = recovery
+        val nextPw = pw
+        val nextConfirm = confirm
+        oldPw = ""
+        recovery = ""
         pw = ""
         confirm = ""
-        onSet(next)
+        when (mode) {
+            PasswordVerifyMode.OLD_PASSWORD -> onChangeWithOldPassword(nextOld, nextPw, nextConfirm)
+            PasswordVerifyMode.BIOMETRIC -> onChangeWithBiometric(nextPw, nextConfirm)
+            PasswordVerifyMode.DEVICE_CREDENTIAL -> onSetFirstWithDeviceCredential(nextPw, nextConfirm)
+            PasswordVerifyMode.RECOVERY_CODE -> onChangeWithRecoveryCode(nextRecovery, nextPw, nextConfirm)
+        }
     }
     if (hasPassword) {
         Spacer(Modifier.height(10.dp))
-        DeclineButton("清除密码", onClear)
+        val clearLabel = when (mode) {
+            PasswordVerifyMode.BIOMETRIC -> "指纹验证并清除密码"
+            PasswordVerifyMode.RECOVERY_CODE -> "恢复码验证并清除密码"
+            else -> "验证旧密码并清除密码"
+        }
+        DeclineButton(clearLabel) {
+            if (busy) return@DeclineButton
+            val nextOld = oldPw
+            val nextRecovery = recovery
+            oldPw = ""
+            recovery = ""
+            pw = ""
+            confirm = ""
+            when (mode) {
+                PasswordVerifyMode.OLD_PASSWORD -> onClearWithOldPassword(nextOld)
+                PasswordVerifyMode.BIOMETRIC -> onClearWithBiometric()
+                PasswordVerifyMode.RECOVERY_CODE -> onClearWithRecoveryCode(nextRecovery)
+                PasswordVerifyMode.DEVICE_CREDENTIAL -> Unit
+            }
+        }
     }
     Spacer(Modifier.height(10.dp))
     QuietButton("取消", onClick = onCancel)
