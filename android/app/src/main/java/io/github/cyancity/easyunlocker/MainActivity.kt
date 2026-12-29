@@ -88,7 +88,9 @@ class MainActivity : FragmentActivity() {
         picking = false
         if (uri == null) return@registerForActivityResult
         runCatching {
-            contentResolver.openOutputStream(uri)?.use { it.write(vm.exportVault()) } ?: error("打不开这个位置")
+            // 先取并校验备份内容，成功后才打开目标位置，避免校验失败把旧备份清空/留下空文件。
+            val bytes = vm.exportVault()
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("打不开这个位置")
         }.onFailure { vm.toast(it.message ?: "保存失败") }
     }
     private val saveRecovery = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
@@ -609,8 +611,9 @@ class MainActivity : FragmentActivity() {
 
     private fun exportBackup() {
         runCatching {
+            val bytes = vm.exportVault()
             val file = File(cacheDir, "easy-unlocker-backup.eu1")
-            file.writeBytes(vm.exportVault())
+            file.writeBytes(bytes)
             val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
             startActivity(Intent(Intent.ACTION_SEND).apply {
                 type = "application/octet-stream"

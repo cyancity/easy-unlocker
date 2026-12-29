@@ -134,6 +134,20 @@ class PasswordWrap(private val wrapFile: File) {
         wrapFile.delete()
     }
 
+    /** 单测注入点：模拟旧密码包暂时删不掉（调用后文件仍在即可）。 */
+    internal var clearAndVerifyHookForTest: (() -> Unit)? = null
+
+    /** 清理旧密码包并确认文件真没了；删不掉返回 false，调用方保留导入标记下次重试。 */
+    internal fun clearAndVerify(): Boolean {
+        val hook = clearAndVerifyHookForTest
+        if (hook != null) {
+            runCatching { hook() }
+        } else {
+            runCatching { wrapFile.delete() }
+        }
+        return !wrapFile.exists()
+    }
+
     /** wrap 文件原文（JSON 密文），同步给桌面端做本地解锁用；没有密码时给空串。 */
     fun wrapJson(): String = if (wrapFile.exists()) wrapFile.readText() else ""
 
